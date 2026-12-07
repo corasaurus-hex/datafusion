@@ -3,6 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 mod grouping_sets;
+mod ordered;
 mod quantified;
 mod scalar;
 
@@ -23,7 +24,7 @@ use datafusion_expr::{
     Aggregate, Expr, ExprSchemable, Join, JoinConstraint, JoinType, LogicalPlan,
     LogicalPlanBuilder, MaterializedCteBuilder, Operator as BinaryOperator, Subquery,
     SubqueryAlias, binary_expr, case, expr::SetQuantifier, expr_rewriter::NamePreserver,
-    lit, when,
+    lit, logical_plan::FetchType, when,
 };
 
 use crate::analyzer::AnalyzerRule;
@@ -149,6 +150,13 @@ impl ScalarCardinality {
                 _ => break,
             };
         }
+        if matches!(source, LogicalPlan::Limit(limit)
+            if matches!(limit.get_fetch_type(), Ok(FetchType::Literal(Some(0 | 1)))))
+            || matches!(source, LogicalPlan::Sort(sort) if matches!(sort.fetch, Some(0 | 1)))
+        {
+            return Self::AtMostOne;
+        }
+
         // Only use a bound from operators whose transfer preserves it per
         // binding. In particular, a global aggregate retains its empty group.
         let preserves_bound = match source {
@@ -791,10 +799,32 @@ impl Rewriter {
             let expressions = bind_expressions(&plan, &outer_references, Some(domain))?;
             return self.rewrite_aggregate(aggregate, input, expressions, domain);
         }
+        if let Some(domain) = domain {
+            match &plan {
+                LogicalPlan::Window(window) => {
+                    let [input] = inputs.try_into().expect("window has one input");
+                    let expressions =
+                        bind_expressions(&plan, &outer_references, Some(domain))?;
+                    return self.rewrite_window(window, input, expressions, domain);
+                }
+                LogicalPlan::Limit(limit) => {
+                    let [input] = inputs.try_into().expect("limit has one input");
+                    return self.rewrite_limit(limit, input, domain);
+                }
+                LogicalPlan::Sort(sort) if sort.fetch.is_some() => {
+                    let [input] = inputs.try_into().expect("sort has one input");
+                    let expressions =
+                        bind_expressions(&plan, &outer_references, Some(domain))?;
+                    return self.rewrite_sort_fetch(sort, input, expressions, domain);
+                }
+                _ => {}
+            }
+        }
         if domain.is_some()
             && !matches!(
                 plan,
                 LogicalPlan::Projection(_)
+                    | LogicalPlan::Sort(_)
                     | LogicalPlan::Filter(_)
                     | LogicalPlan::SubqueryAlias(_)
             )

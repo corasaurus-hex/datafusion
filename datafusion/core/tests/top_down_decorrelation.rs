@@ -14,6 +14,7 @@ use datafusion::logical_expr::{
     Accumulator, Aggregate, Distinct, Expr, JoinType, LogicalPlan, LogicalPlanBuilder,
     MaterializedCtePlan, Volatility, create_udaf, create_udf,
 };
+use datafusion::physical_plan::displayable;
 use datafusion::prelude::{SessionConfig, SessionContext};
 
 type Row = Vec<ScalarValue>;
@@ -881,5 +882,127 @@ async fn scalar_lossy_cast_matches_per_binding_execution() -> Result<()> {
         );
         assert_row_bag(dataframe_rows(query).await?, &expected);
     }
+    Ok(())
+}
+
+async fn ordered_context() -> Result<SessionContext> {
+    let ctx =
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
+    for sql in [
+        "SET datafusion.optimizer.enable_top_down_decorrelation = true",
+        "CREATE TABLE ordered_keys(k INT) AS VALUES (1), (1), (2), (3), (4), (NULL)",
+        "CREATE TABLE ordered_rows(k INT, p INT, score INT, v INT) AS VALUES
+            (1, NULL, 8, 10), (1, NULL, 8, 11), (1, NULL, NULL, 12), (1, 9, 8, 13),
+            (2, NULL, 5, 20), (2, NULL, 2, 21), (3, NULL, 7, 30),
+            (NULL, NULL, 6, 40), (NULL, NULL, 5, 41)",
+    ] {
+        query_rows(&ctx, sql, &[]).await?;
+    }
+    Ok(ctx)
+}
+
+#[tokio::test]
+async fn ordered_subqueries_match_per_binding_execution() -> Result<()> {
+    let ctx = ordered_context().await?;
+    for inner in [
+        "SELECT i.v FROM ordered_rows i WHERE i.k IS NOT DISTINCT FROM $1
+         ORDER BY i.score DESC NULLS FIRST, i.v DESC LIMIT 2 OFFSET 1",
+        "SELECT sum(i.v) OVER (PARTITION BY i.p ORDER BY i.score ASC NULLS LAST
+            RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS v
+         FROM ordered_rows i WHERE i.k IS NOT DISTINCT FROM $1",
+        "SELECT sum(i.v) OVER (PARTITION BY i.p ORDER BY i.score DESC NULLS FIRST
+            GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) AS v
+         FROM ordered_rows i WHERE i.k IS NOT DISTINCT FROM $1",
+        "SELECT sum(count(*)) OVER () AS v
+         FROM ordered_rows i WHERE i.k IS NOT DISTINCT FROM $1",
+    ] {
+        let sql = format!(
+            "SELECT o.k, x.v FROM ordered_keys o LEFT JOIN LATERAL ({}) x ON true",
+            inner.replace("$1", "o.k")
+        );
+        let query = ctx.sql(&sql).await?;
+        let schema = query.schema().clone();
+        let optimized = query.clone().into_optimized_plan()?;
+        assert!(optimized.schema().iter().eq(schema.iter()));
+        optimized.apply_with_subqueries(|plan| {
+            assert!(!matches!(plan, LogicalPlan::Subquery(_)));
+            assert!(!plan.contains_outer_reference());
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+
+        let mut expected = Vec::new();
+        for key in query_rows(&ctx, "SELECT k FROM ordered_keys", &[]).await? {
+            let rows = query_rows(&ctx, inner, &key).await?;
+            if rows.is_empty() {
+                expected.push(vec![
+                    key[0].clone(),
+                    ScalarValue::try_from(schema.field(1).data_type())?,
+                ]);
+            } else {
+                expected.extend(
+                    rows.into_iter()
+                        .map(|row| vec![key[0].clone(), row[0].clone()]),
+                );
+            }
+        }
+        assert_row_bag(dataframe_rows(query).await?, &expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sort_fetch_uses_binding_partitions() -> Result<()> {
+    let ctx = ordered_context().await?;
+    let query = ctx
+        .sql(
+            "SELECT o.k, (SELECT i.v FROM ordered_rows i
+                          WHERE i.k IS NOT DISTINCT FROM o.k ORDER BY i.v DESC LIMIT 1) AS v
+             FROM ordered_keys o",
+        )
+        .await?;
+    let input = query.clone().into_unoptimized_plan();
+    let mut converted = false;
+    let sort_fetch = input
+        .transform_up_with_subqueries(|plan| {
+            let LogicalPlan::Limit(limit) = &plan else {
+                return Ok(Transformed::no(plan));
+            };
+            let LogicalPlan::Sort(sort) = limit.input.as_ref() else {
+                return Ok(Transformed::no(plan));
+            };
+            converted = true;
+            let mut sort = sort.clone();
+            sort.fetch = Some(1);
+            Ok(Transformed::yes(LogicalPlan::Sort(sort)))
+        })?
+        .data;
+    assert!(converted);
+
+    let sort_query = ctx.execute_logical_plan(sort_fetch).await?;
+    let plan = sort_query.clone().into_optimized_plan()?;
+    assert!(plan.schema().iter().eq(query.schema().iter()));
+    assert!(
+        plan.display_indent()
+            .to_string()
+            .contains("__df_binding_row_position() PARTITION BY [__df_exists_binding_"),
+        "{plan:?}"
+    );
+    let physical = sort_query.clone().create_physical_plan().await?;
+    let physical_text = displayable(physical.as_ref()).indent(false).to_string();
+    assert!(
+        physical_text.contains("BoundedWindowAggExec"),
+        "{physical_text}"
+    );
+    assert!(
+        physical_text.lines().any(|line| line.contains("SortExec:")
+            && line.contains("__df_exists_binding_")
+            && line.contains("v@")),
+        "{physical_text}"
+    );
+
+    assert_row_bag(
+        dataframe_rows(sort_query).await?,
+        &dataframe_rows(query).await?,
+    );
     Ok(())
 }
