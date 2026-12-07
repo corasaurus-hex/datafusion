@@ -361,10 +361,94 @@ FROM (SELECT k FROM aggregate_keys WHERE false) o CROSS JOIN LATERAL (
 ) x;
 ----
 
-query error top-down decorrelation through grouping sets
-SELECT o.k FROM aggregate_keys o WHERE EXISTS (
-    SELECT count(*) FROM aggregate_rows WHERE k = o.k GROUP BY GROUPING SETS ((v), ())
+statement ok
+CREATE TABLE grouping_keys(k INT) AS VALUES (1), (1), (2), (4), (5), (NULL);
+
+statement ok
+CREATE TABLE grouping_rows(k INT, j INT) AS
+VALUES (1, 10), (1, NULL), (2, 40), (5, 30), (NULL, 20);
+
+# A rollup supplies a grand total even for missing bindings (#25519).
+query IBB rowsort
+SELECT o.k,
+       EXISTS (SELECT 1 FROM grouping_rows i WHERE i.k = o.k GROUP BY ROLLUP(i.k)),
+       o.k IN (SELECT i.k FROM grouping_rows i WHERE i.k = o.k GROUP BY ROLLUP(i.k))
+FROM grouping_keys o;
+----
+1 true true
+1 true true
+2 true true
+4 true NULL
+5 true true
+NULL true NULL
+
+# A nonempty set can omit the column that participates in the correlation (#25708).
+query I rowsort
+SELECT o.k FROM grouping_keys o WHERE EXISTS (
+    SELECT 1 FROM grouping_rows i WHERE i.k = o.k
+    GROUP BY GROUPING SETS ((i.k), (i.j))
+    HAVING i.k IS NULL AND GROUPING(i.k) = 1
 );
+----
+1
+1
+2
+5
+
+query IIII rowsort
+SELECT o.k, x.j, x.g, x.n FROM grouping_keys o CROSS JOIN LATERAL (
+    SELECT i.j, GROUPING(i.j) AS g, count(*) AS n
+    FROM grouping_rows i WHERE i.k = o.k
+    GROUP BY GROUPING SETS ((i.j), (), (i.j), ())
+    HAVING count(*) < 2
+) x;
+----
+1 10 0 1
+1 10 0 1
+1 10 0 1
+1 10 0 1
+1 NULL 0 1
+1 NULL 0 1
+1 NULL 0 1
+1 NULL 0 1
+2 40 0 1
+2 40 0 1
+2 NULL 1 1
+2 NULL 1 1
+4 NULL 1 0
+4 NULL 1 0
+5 30 0 1
+5 30 0 1
+5 NULL 1 1
+5 NULL 1 1
+NULL NULL 1 0
+NULL NULL 1 0
+
+query II rowsort
+SELECT o.k, x.n FROM (VALUES (1), (4)) o(k) CROSS JOIN LATERAL (
+    SELECT count(*) AS n FROM grouping_rows i WHERE i.k = o.k
+    GROUP BY GROUPING SETS ((), ())
+) x;
+----
+1 2
+1 2
+4 0
+4 0
+
+# All eight user bits fit in UInt8 before the hidden binding is added.
+query IIIIII rowsort
+SELECT o.k, x.a, x.h, x.mask, x.partial, x.n
+FROM (VALUES (1), (2)) o(k) CROSS JOIN LATERAL (
+    SELECT a, h, GROUPING(a,b,c,d,e,f,g,h) AS mask, GROUPING(h,a) AS partial, count(*) AS n
+    FROM (VALUES (1, 10, 20, 30, 40, 50, 60, 70, 80)) i(k,a,b,c,d,e,f,g,h)
+    WHERE i.k = o.k
+    GROUP BY GROUPING SETS ((a,b,c,d,e,f,g,h), (h), ())
+) x;
+----
+1 10 80 0 0 1
+1 NULL 80 254 1 1
+1 NULL NULL 255 3 1
+2 NULL NULL 255 3 0
 
 statement ok
 CREATE TABLE days(d DATE) AS

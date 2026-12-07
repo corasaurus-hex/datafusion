@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+mod grouping_sets;
 mod quantified;
 mod scalar;
 
@@ -858,21 +859,14 @@ impl Rewriter {
         domain: &Domain,
     ) -> Result<LogicalPlan> {
         if matches!(aggregate.group_expr.as_slice(), [Expr::GroupingSet(_)]) {
-            return not_impl_err!("top-down decorrelation through grouping sets");
+            return self.rewrite_grouping_sets(aggregate, input, expressions, domain);
         }
         let group_count = aggregate.group_expr.len();
         let columns = aggregate.schema.columns();
         let expressions = expressions
             .into_iter()
             .zip(&columns)
-            .map(|(expr, column)| {
-                if expr.qualified_name() == (column.relation.clone(), column.name.clone())
-                {
-                    expr
-                } else {
-                    expr.alias_qualified(column.relation.clone(), &column.name)
-                }
-            })
+            .map(|(expr, column)| with_output_name(expr, column))
             .collect::<Vec<_>>();
 
         let input = self.rewrite(input, Some(domain))?;
@@ -884,7 +878,13 @@ impl Rewriter {
             .chain(keys.iter().cloned().map(Expr::Column))
             .collect();
         let (input, aggr_expr) = if group_count == 0 {
-            self.retain_empty_aggregate_groups(input, aggr_expr.to_vec(), domain, &keys)?
+            let (input, aggr_expr, _) = self.retain_empty_aggregate_groups(
+                input,
+                aggr_expr.to_vec(),
+                domain,
+                &keys,
+            )?;
+            (input, aggr_expr)
         } else {
             (input, aggr_expr.to_vec())
         };
@@ -894,18 +894,7 @@ impl Rewriter {
             aggr_expr,
         )?);
         let output = columns.into_iter().chain(keys).map(Expr::Column);
-        let result = LogicalPlanBuilder::from(result).project(output)?.build()?;
-        if !result
-            .schema()
-            .iter()
-            .take(aggregate.schema.fields().len())
-            .eq(aggregate.schema.iter())
-        {
-            return not_impl_err!(
-                "top-down decorrelation changed an aggregate output field"
-            );
-        }
-        Ok(result)
+        project_aggregate_output(aggregate, result, output)
     }
 
     fn retain_empty_aggregate_groups(
@@ -914,7 +903,7 @@ impl Rewriter {
         aggr_expr: Vec<Expr>,
         domain: &Domain,
         keys: &[Column],
-    ) -> Result<(LogicalPlan, Vec<Expr>)> {
+    ) -> Result<(LogicalPlan, Vec<Expr>, Column)> {
         let marker = self.new_name("aggregate_input");
         let actual_columns = input.schema().columns();
         let actual = LogicalPlanBuilder::from(input)
@@ -958,7 +947,8 @@ impl Rewriter {
 
         // Keep a group for a missing binding without passing the padding row
         // to an accumulator or evaluating an original filter on it.
-        let present = Expr::Column(Column::new_unqualified(marker)).is_not_null();
+        let marker = Column::new_unqualified(marker);
+        let present = Expr::Column(marker.clone()).is_not_null();
         let names = NamePreserver::new_for_projection();
         let aggr_expr = aggr_expr
             .into_iter()
@@ -996,7 +986,7 @@ impl Rewriter {
                 Ok(name.restore(expr))
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok((input, aggr_expr))
+        Ok((input, aggr_expr, marker))
     }
 
     fn rewrite_binary_join(
@@ -1407,6 +1397,31 @@ fn attach_scalar(
             NullEquality::NullEqualsNull,
         )?
         .build()
+}
+
+fn with_output_name(expr: Expr, column: &Column) -> Expr {
+    if expr.qualified_name() == (column.relation.clone(), column.name.clone()) {
+        expr
+    } else {
+        expr.alias_qualified(column.relation.clone(), &column.name)
+    }
+}
+
+fn project_aggregate_output(
+    aggregate: &Aggregate,
+    result: LogicalPlan,
+    output: impl IntoIterator<Item = Expr>,
+) -> Result<LogicalPlan> {
+    let result = LogicalPlanBuilder::from(result).project(output)?.build()?;
+    if !result
+        .schema()
+        .iter()
+        .take(aggregate.schema.fields().len())
+        .eq(aggregate.schema.iter())
+    {
+        return not_impl_err!("top-down decorrelation changed an aggregate output field");
+    }
+    Ok(result)
 }
 
 fn bind_expressions(

@@ -8,11 +8,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use datafusion::arrow::array::{ArrayRef, AsArray};
 use datafusion::arrow::datatypes::{DataType, Field, Int64Type};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{Result, ScalarValue, exec_err};
+use datafusion::common::{Column, Result, ScalarValue, exec_err};
 use datafusion::dataframe::DataFrame;
 use datafusion::logical_expr::{
-    Accumulator, Distinct, Expr, JoinType, LogicalPlan, MaterializedCtePlan, Volatility,
-    create_udaf, create_udf,
+    Accumulator, Aggregate, Distinct, Expr, JoinType, LogicalPlan, LogicalPlanBuilder,
+    MaterializedCtePlan, Volatility, create_udaf, create_udf,
 };
 use datafusion::prelude::{SessionConfig, SessionContext};
 
@@ -510,6 +510,168 @@ async fn aggregate_lateral_matches_reference() -> Result<()> {
         assert!(plan.schema().iter().eq(query.schema().iter()));
         assert_row_bag(dataframe_rows(query).await?, &expected);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn grouping_sets_match_per_binding_execution() -> Result<()> {
+    let ctx = aggregate_context().await?;
+    for clause in [
+        "CUBE(i.v, i.keep)",
+        "GROUPING SETS ((i.v), (), (i.keep, i.v), (i.v, i.keep), (i.v), ())",
+        "GROUPING SETS ((i.v), (i.keep))",
+    ] {
+        let reference = format!(
+            "SELECT i.v, i.keep, GROUPING(i.v) AS g, count(*) AS n,
+                    sum(DISTINCT i.v) FILTER (WHERE i.keep) AS total
+             FROM aggregate_rows i WHERE i.k IS NOT DISTINCT FROM $1
+             GROUP BY {clause}"
+        );
+        let right = reference.replace("$1", "o.k");
+        let sql = format!(
+            "SELECT o.k, x.v, x.keep, x.g, x.n, x.total
+             FROM aggregate_keys o CROSS JOIN LATERAL ({right}) x"
+        );
+        let mut expected = Vec::new();
+        for key in query_rows(&ctx, "SELECT k FROM aggregate_keys", &[]).await? {
+            for matched in query_rows(&ctx, &reference, &key).await? {
+                let mut row = key.clone();
+                row.extend(matched);
+                expected.push(row);
+            }
+        }
+        let query = ctx.sql(&sql).await?;
+        let inner = ctx
+            .sql(&reference)
+            .await?
+            .with_param_values(vec![ScalarValue::from(1_i32)])?;
+        let (state, plan) = query.clone().into_parts();
+        let analyzed = state.analyzer().execute_and_check(
+            plan,
+            state.config_options(),
+            |_, _| {},
+        )?;
+        let (state, plan) = inner.clone().into_parts();
+        let analyzed_inner = state.analyzer().execute_and_check(
+            plan,
+            state.config_options(),
+            |_, _| {},
+        )?;
+        assert_eq!(
+            &analyzed.schema().fields()[1..],
+            &analyzed_inner.schema().fields()[..],
+        );
+        let optimized = query.clone().into_optimized_plan()?;
+        let optimized_inner = inner.into_optimized_plan()?;
+        assert_eq!(
+            &optimized.schema().fields()[1..],
+            &optimized_inner.schema().fields()[..],
+        );
+        assert_row_bag(dataframe_rows(query).await?, &expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn grouping_sets_restore_id_type_and_skip_padding_expressions() -> Result<()> {
+    let ctx = aggregate_context().await?;
+    let sql = "SELECT o.k, x.g, x.n FROM (VALUES (1), (2)) o(k) CROSS JOIN LATERAL (
+        SELECT GROUPING(a,b,c,d,e,f,g,24 / coalesce(h, 0)) AS g,
+               count(1 / coalesce(h, 0)) FILTER (WHERE 2 / coalesce(h, 0) >= 0) AS n
+        FROM (VALUES (1, 10, 20, 30, 40, 50, 60, 70, 80)) i(k,a,b,c,d,e,f,g,h)
+        WHERE i.k = o.k
+        GROUP BY ROLLUP(a,b,c,d,e,f,g,24 / coalesce(h, 0))
+    ) x";
+    let query = ctx.sql(sql).await?;
+    let (state, plan) = query.clone().into_parts();
+    let analyzed =
+        state
+            .analyzer()
+            .execute_and_check(plan, state.config_options(), |_, _| {})?;
+    let mut restored = false;
+    let mut widened = false;
+    analyzed.apply(|plan| {
+        if let Ok(field) = plan.schema().field_with_unqualified_name("__grouping_id") {
+            match plan {
+                LogicalPlan::Aggregate(_) => {
+                    widened |= field.data_type() == &DataType::UInt16
+                }
+                LogicalPlan::Projection(_) => {
+                    restored |= field.data_type() == &DataType::UInt8
+                }
+                _ => {}
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert!(widened && restored);
+    let mut expected = (0..=8)
+        .map(|n| {
+            vec![
+                ScalarValue::from(1_i64),
+                ScalarValue::from((1_i32 << n) - 1),
+                ScalarValue::from(1_i64),
+            ]
+        })
+        .collect::<Vec<_>>();
+    expected.push(vec![
+        ScalarValue::from(2_i64),
+        ScalarValue::from(255_i32),
+        ScalarValue::from(0_i64),
+    ]);
+    assert_row_bag(dataframe_rows(query).await?, &expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn grouping_sets_restore_duplicate_ordinals() -> Result<()> {
+    let ctx = aggregate_context().await?;
+    let sql = "SELECT x.g FROM (VALUES (1), (2)) o(k) CROSS JOIN LATERAL (
+        SELECT GROUPING(v) AS g FROM (VALUES (1, NULL::INT)) i(k, v) WHERE i.k = o.k
+        GROUP BY GROUPING SETS ((v), (), (v), ())
+    ) x";
+    let (state, plan) = ctx.sql(sql).await?.into_parts();
+    let analyzed =
+        state
+            .analyzer()
+            .execute_and_check(plan, state.config_options(), |_, _| {})?;
+    let mut owner = None;
+    analyzed.apply(|plan| {
+        if let LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) = plan {
+            owner = Some(cte.clone());
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    let owner = owner.expect("the outer input is materialized");
+
+    let id = Column::new_unqualified(Aggregate::INTERNAL_GROUPING_ID);
+    let mut boundary = None;
+    owner.continuation().apply(|plan| {
+        if plan.schema().has_column(&id) && matches!(plan, LogicalPlan::Projection(_)) {
+            let binding = plan
+                .schema()
+                .columns()
+                .pop()
+                .expect("last field is the binding");
+            boundary = Some(
+                LogicalPlanBuilder::from(plan.clone())
+                    .project([Expr::Column(binding), Expr::Column(id.clone())])?
+                    .build()?,
+            );
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    let boundary = boundary.expect("the projection restores the original ID");
+    let query = owner
+        .map_continuation(|_| Ok(Transformed::yes(boundary)))?
+        .data;
+    let rows = dataframe_rows(ctx.execute_logical_plan(query.into()).await?).await?;
+    let expected = [(1, 0), (1, 1), (1, 2), (1, 3), (2, 1), (2, 3)].map(|(key, id)| {
+        vec![ScalarValue::from(key as i64), ScalarValue::from(id as u8)]
+    });
+    assert_row_bag(rows, &expected);
     Ok(())
 }
 
