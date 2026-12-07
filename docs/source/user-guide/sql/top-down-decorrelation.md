@@ -143,6 +143,12 @@ Queries_ and DuckDB's 2025 planner rewrite.
   in `FROM`, its right-hand `LATERAL` may reference the immediate left input
   or an ancestor query. A reference to a preceding comma-separated item
   fails planning.
+- **ASOF joins.** Filters inside either input stay within that input. When
+  the right input depends on an outer binding, ASOF chooses the nearest
+  candidate within that binding's rows. A left row with no candidate still
+  gets NULLs on the right. `MATCH_CONDITION`, `ON`, and `USING` retain their
+  SQL comparison semantics. Direct outer references in `MATCH_CONDITION` or
+  `ON` fail planning.
 - **Aggregates and grouping sets.** Grouped and global aggregates, `HAVING`,
   and supported grouping sets operate per binding. The pass rejects grouping
   shapes when it cannot preserve the original grouping ID encoding. A global
@@ -191,7 +197,7 @@ result bags with independently parameterized queries and checks plan structure.
 
 ```shell
 cargo test --profile ci -p datafusion-sqllogictest --test sqllogictests -- \
-  top_down_decorrelation subquery_decorrelation lateral_join
+  top_down_decorrelation subquery_decorrelation lateral_join asof_join
 cargo test --profile ci -p datafusion --test top_down_decorrelation
 ```
 

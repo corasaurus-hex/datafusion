@@ -24,9 +24,9 @@ use datafusion_common::{
     internal_datafusion_err, internal_err, not_impl_err, plan_err,
 };
 use datafusion_expr::{
-    Aggregate, BindingFrameId, CorrelationScope, Distinct, Expr, ExprSchemable, Join,
-    JoinConstraint, JoinType, LogicalPlan, LogicalPlanBuilder, MaterializedCteBuilder,
-    MaterializedCteId, MaterializedCtePlan, MaterializedCteScan,
+    Aggregate, AsOfJoin, BindingFrameId, CorrelationScope, Distinct, Expr, ExprSchemable,
+    Join, JoinConstraint, JoinType, LogicalPlan, LogicalPlanBuilder,
+    MaterializedCteBuilder, MaterializedCteId, MaterializedCtePlan, MaterializedCteScan,
     Operator as BinaryOperator, OuterBinding, Subquery, SubqueryAlias, TableScan,
     binary_expr, case, expr::SetQuantifier, expr_rewriter::NamePreserver, lit,
     logical_plan::FetchType, utils::grouping_set_to_exprlist, when,
@@ -1053,6 +1053,15 @@ impl Rewriter {
                 domain,
             );
         }
+        if let (LogicalPlan::AsOfJoin(join), Some(domain)) = (&plan, domain) {
+            if !outer_references.is_empty() {
+                return not_impl_err!(
+                    "top-down decorrelation of correlated ASOF match or equality expressions"
+                );
+            }
+            let [left, right] = inputs.try_into().expect("ASOF join has two inputs");
+            return self.rewrite_asof_join(join, left, right, domain);
+        }
         if let (LogicalPlan::Aggregate(aggregate), Some(domain)) = (&plan, domain) {
             let [input] = inputs.try_into().expect("aggregate has one input");
             if matches!(aggregate.group_expr.as_slice(), [Expr::GroupingSet(_)]) {
@@ -1277,17 +1286,9 @@ impl Rewriter {
             JoinType::Right => (left_depends, true),
             other => return not_impl_err!("top-down decorrelation through {other} Join"),
         };
-        let renamed_right = if bind_left && bind_right {
-            let columns = self.new_binding_columns(domain.columns.keys().copied());
-            let plan = LogicalPlanBuilder::from(domain.plan.clone())
-                .project(domain.columns.values().zip(columns.values()).map(
-                    |(source, target)| Expr::Column(source.clone()).alias(&target.name),
-                ))?
-                .build()?;
-            Some(Domain { plan, columns })
-        } else {
-            None
-        };
+        let renamed_right = (bind_left && bind_right)
+            .then(|| self.rename_domain(domain))
+            .transpose()?;
         let left_domain = bind_left.then_some(domain);
         let right_domain = bind_right.then_some(renamed_right.as_ref().unwrap_or(domain));
         let output_domain = if join.join_type == JoinType::Right {
@@ -1337,6 +1338,100 @@ impl Rewriter {
                     .chain(output_bindings),
             )?
             .build()
+    }
+
+    fn rewrite_asof_join(
+        &mut self,
+        join: &AsOfJoin,
+        left: LoweredPlan,
+        right: LoweredPlan,
+        domain: &Domain,
+    ) -> Result<LogicalPlan> {
+        let right_domain = (!right.free_bindings.is_empty() || right.reads_work_table)
+            .then(|| self.rename_domain(domain))
+            .transpose()?;
+        // ASOF emits a left row even when its binding has no right candidate.
+        let mut left = self.rewrite(left, Some(domain))?;
+        let mut right = self.rewrite(right, right_domain.as_ref())?;
+        let mut on = join.on.clone();
+        if let Some(right_domain) = &right_domain {
+            let mut projected_left = Vec::new();
+            let mut projected_right = Vec::new();
+            for (left_key, right_key) in
+                domain.columns.values().zip(right_domain.columns.values())
+            {
+                let left_expr = Expr::Column(left_key.clone());
+                let right_expr = Expr::Column(right_key.clone());
+                if !left_expr.nullable(left.schema())?
+                    && !right_expr.nullable(right.schema())?
+                {
+                    on.push((left_expr, right_expr));
+                    continue;
+                }
+
+                // ASOF skips any equality key tuple containing NULL. Encode
+                // binding identity with two non-null keys so NULL can match
+                // itself without colliding with the placeholder value.
+                let placeholder = lit(ScalarValue::new_default(
+                    &left_expr.get_type(left.schema())?,
+                )?);
+                let left_is_null = left_expr.clone().is_null();
+                let right_is_null = right_expr.clone().is_null();
+                let left_value = when(left_is_null.clone(), placeholder.clone())
+                    .otherwise(left_expr)?;
+                let right_value =
+                    when(right_is_null.clone(), placeholder).otherwise(right_expr)?;
+                // USING requires column keys, including the hidden ones.
+                for (left_expr, right_expr) in
+                    [(left_is_null, right_is_null), (left_value, right_value)]
+                {
+                    let left_name = self.new_name("asof_key");
+                    let right_name = self.new_name("asof_key");
+                    projected_left.push(left_expr.alias(&left_name));
+                    projected_right.push(right_expr.alias(&right_name));
+                    on.push((
+                        Expr::Column(Column::new_unqualified(left_name)),
+                        Expr::Column(Column::new_unqualified(right_name)),
+                    ));
+                }
+            }
+            if !projected_left.is_empty() {
+                let columns = left.schema().columns().into_iter().map(Expr::Column);
+                left = LogicalPlanBuilder::from(left)
+                    .project(columns.chain(projected_left))?
+                    .build()?;
+                let columns = right.schema().columns().into_iter().map(Expr::Column);
+                right = LogicalPlanBuilder::from(right)
+                    .project(columns.chain(projected_right))?
+                    .build()?;
+            }
+        }
+        let asof = AsOfJoin::try_new(
+            Arc::new(left),
+            Arc::new(right),
+            on,
+            (*join.match_condition).clone(),
+            join.join_constraint,
+        )?;
+        LogicalPlanBuilder::from(LogicalPlan::AsOfJoin(asof))
+            .project(
+                join.schema
+                    .columns()
+                    .into_iter()
+                    .chain(domain.columns.values().cloned())
+                    .map(Expr::Column),
+            )?
+            .build()
+    }
+
+    fn rename_domain(&mut self, domain: &Domain) -> Result<Domain> {
+        let columns = self.new_binding_columns(domain.columns.keys().copied());
+        let plan = LogicalPlanBuilder::from(domain.plan.clone())
+            .project(domain.columns.values().zip(columns.values()).map(
+                |(source, target)| Expr::Column(source.clone()).alias(&target.name),
+            ))?
+            .build()?;
+        Ok(Domain { plan, columns })
     }
 
     fn new_binding_columns(

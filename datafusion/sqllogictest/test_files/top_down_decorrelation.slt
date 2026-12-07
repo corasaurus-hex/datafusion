@@ -1724,6 +1724,101 @@ CROSS JOIN LATERAL (
 ----
 1 10
 
+# https://github.com/apache/datafusion/issues/25834
+statement ok
+CREATE TABLE asof_outer(k INT) AS VALUES (1), (2);
+
+statement ok
+CREATE TABLE asof_left(id INT, ts INT) AS VALUES (1, 10);
+
+statement ok
+CREATE TABLE asof_right(ts INT, val INT) AS VALUES (5, 1), (8, 2);
+
+query II
+SELECT o.k, s.rts
+FROM asof_outer o, LATERAL (
+    SELECT r.ts AS rts
+    FROM asof_left l ASOF JOIN (SELECT * FROM asof_right r WHERE r.val = o.k) AS r
+    MATCH_CONDITION (l.ts >= r.ts)
+) AS s
+ORDER BY o.k;
+----
+1 5
+2 8
+
+query I
+SELECT o.k FROM asof_outer o
+WHERE EXISTS (
+    SELECT 1
+    FROM asof_left l ASOF JOIN (SELECT * FROM asof_right r WHERE r.val = o.k) AS r
+    MATCH_CONDITION (l.ts >= r.ts)
+    WHERE r.ts IS NOT NULL
+)
+ORDER BY o.k;
+----
+1
+2
+
+# ASOF can reuse an independent right input for each captured left row.
+query II
+SELECT o.k, s.rts
+FROM asof_outer o, LATERAL (
+    SELECT r.ts AS rts
+    FROM (SELECT * FROM asof_left l WHERE l.id = o.k) AS l ASOF JOIN asof_right r
+    MATCH_CONDITION (l.ts >= r.ts)
+) AS s;
+----
+1 8
+
+# Hidden binding identity matches NULL while SQL-visible USING keeps ordinary
+# equality. The zero and NULL bindings must select from different candidates.
+query IIII
+SELECT o.id, s.lid, s.grp, s.rts
+FROM (VALUES (1, NULL), (2, 0), (3, 7), (4, NULL)) AS o(id, k), LATERAL (
+    SELECT l.id AS lid, grp, r.ts AS rts
+    FROM (VALUES (1, 10, 1), (2, 10, NULL)) AS l(id, ts, grp)
+    ASOF JOIN (
+        SELECT * FROM (VALUES (NULL, 4, 1), (0, 7, 1), (NULL, 10, NULL)) AS r(k, ts, grp)
+        WHERE r.k IS NOT DISTINCT FROM o.k
+    ) AS r MATCH_CONDITION (l.ts >= r.ts) USING (grp)
+) AS s
+ORDER BY o.id, s.lid;
+----
+1 1 1 4
+1 2 NULL NULL
+2 1 1 7
+2 2 NULL NULL
+3 1 1 NULL
+3 2 NULL NULL
+4 1 1 4
+4 2 NULL NULL
+
+query II
+SELECT o.id, s.rts
+FROM (VALUES (1, NULL), (2, '')) AS o(id, k), LATERAL (
+    SELECT r.ts AS rts
+    FROM asof_left l ASOF JOIN (
+        SELECT * FROM (VALUES (NULL, 4), ('', 7)) AS r(k, ts)
+        WHERE r.k IS NOT DISTINCT FROM o.k
+    ) AS r MATCH_CONDITION (l.ts >= r.ts)
+) AS s
+ORDER BY o.id;
+----
+1 4
+2 7
+
+query error top-down decorrelation of correlated ASOF match or equality expressions
+SELECT o.k FROM asof_outer o WHERE EXISTS (
+    SELECT 1 FROM asof_left l ASOF JOIN asof_right r
+    MATCH_CONDITION (l.ts + o.k >= r.ts)
+);
+
+query error top-down decorrelation of correlated ASOF match or equality expressions
+SELECT o.k FROM asof_outer o WHERE EXISTS (
+    SELECT 1 FROM asof_left l ASOF JOIN asof_right r
+    MATCH_CONDITION (l.ts >= r.ts) ON l.ts = r.ts + o.k
+);
+
 statement ok
 RESET datafusion.optimizer.enable_top_down_decorrelation;
 
