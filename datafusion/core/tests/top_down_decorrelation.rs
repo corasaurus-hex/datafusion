@@ -295,6 +295,27 @@ async fn domain_and_reattachment_share_volatile_outer_input() -> Result<()> {
     );
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
+
+    let rows = query_rows(
+        &ctx,
+        "SELECT o.k, x.matched
+         FROM (SELECT ticket(v.k) AS k FROM (VALUES (1), (1), (2)) v(k)) o
+         LEFT JOIN LATERAL (
+             SELECT true AS matched FROM (VALUES (1)) i(k) WHERE i.k = o.k
+         ) x ON true",
+        &[],
+    )
+    .await?;
+    assert_row_bag(
+        rows,
+        &[
+            vec![ScalarValue::from(1_i64), ScalarValue::from(true)],
+            vec![ScalarValue::from(1_i64), ScalarValue::from(true)],
+            vec![ScalarValue::from(2_i64), ScalarValue::Boolean(None)],
+        ],
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
     Ok(())
 }
 
@@ -322,5 +343,84 @@ async fn unsupported_correlation_fails_with_skip_failed_rules() -> Result<()> {
             .contains("top-down decorrelation of ScalarSubquery"),
         "{error}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn lateral_joins_match_reference() -> Result<()> {
+    let ctx = nested_exists_context().await?;
+    query_rows(
+        &ctx,
+        "SET datafusion.optimizer.enable_top_down_decorrelation = true",
+        &[],
+    )
+    .await?;
+
+    for (join, on, reference_on) in [
+        ("CROSS JOIN", "", ""),
+        ("INNER JOIN", "ON x.g > 0", "AND l.g > 0"),
+        ("LEFT JOIN", "ON x.g > 0", "AND l.g > 0"),
+    ] {
+        let inner =
+            "SELECT l.p, l.g FROM leaf_rows l CROSS JOIN (VALUES (0), (1)) copies(n)";
+        let sql = format!(
+            "SELECT o.g, x.p FROM outer_rows o {join} LATERAL (
+                 {inner} WHERE l.g IS NOT DISTINCT FROM o.g
+             ) x {on}"
+        );
+        let reference = format!(
+            "SELECT p FROM ({inner} WHERE l.g IS NOT DISTINCT FROM $1 {reference_on}) x"
+        );
+        let mut expected = Vec::new();
+        for outer in query_rows(&ctx, "SELECT g FROM outer_rows", &[]).await? {
+            let matches = query_rows(&ctx, &reference, &outer).await?;
+            if matches.is_empty() && join == "LEFT JOIN" {
+                expected.push(vec![outer[0].clone(), ScalarValue::Int32(None)]);
+            }
+            expected.extend(
+                matches
+                    .into_iter()
+                    .map(|right| vec![outer[0].clone(), right[0].clone()]),
+            );
+        }
+        let query = ctx.sql(&sql).await?;
+        let schema = query.schema().clone();
+        let optimized = query.clone().into_optimized_plan()?;
+        assert!(optimized.schema().iter().eq(schema.iter()));
+        optimized.apply_with_subqueries(|plan| {
+            assert!(!matches!(plan, LogicalPlan::Subquery(_)));
+            assert!(!plan.contains_outer_reference());
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        assert_row_bag(dataframe_rows(query).await?, &expected);
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn ordinary_outer_joins_match_reference() -> Result<()> {
+    let ctx = nested_exists_context().await?;
+    query_rows(
+        &ctx,
+        "SET datafusion.optimizer.enable_top_down_decorrelation = true",
+        &[],
+    )
+    .await?;
+
+    let preserved = "(SELECT p FROM parent_rows WHERE cohort = $2) a";
+    let nullable = "(SELECT p FROM leaf_rows WHERE g IS NOT DISTINCT FROM $1) b";
+    for input in [
+        format!("{preserved} LEFT JOIN {nullable} ON a.p = b.p"),
+        format!("{nullable} RIGHT JOIN {preserved} ON a.p = b.p"),
+    ] {
+        let reference = format!("SELECT 1 FROM {input} WHERE b.p IS NULL");
+        let expected = reference_exists(&ctx, OUTER_ROWS, &reference).await?;
+        let correlated = reference.replace("$1", "o.g").replace("$2", "o.cohort");
+        let sql =
+            format!("SELECT o.g, o.cohort FROM outer_rows o WHERE EXISTS ({correlated})");
+        assert_row_bag(query_rows(&ctx, &sql, &[]).await?, &expected);
+    }
+
     Ok(())
 }

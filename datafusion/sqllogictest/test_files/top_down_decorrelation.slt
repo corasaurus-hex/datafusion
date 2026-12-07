@@ -79,5 +79,167 @@ query error top-down decorrelation of a volatile EXISTS subquery
 SELECT o.g FROM outer_rows o
 WHERE EXISTS (SELECT 1 FROM leaf_rows i WHERE i.g = o.g AND random() > 0.5);
 
+query II rowsort
+SELECT o.g, x.p FROM outer_rows o
+CROSS JOIN LATERAL (
+    SELECT l.p FROM leaf_rows l CROSS JOIN (VALUES (0), (1)) copies(n)
+    WHERE l.g IS NOT DISTINCT FROM o.g
+) x;
+----
+1 101
+1 101
+1 101
+1 101
+2 303
+2 303
+NULL 202
+NULL 202
+
+query II rowsort
+SELECT o.g, x.p FROM outer_rows o
+LEFT JOIN LATERAL (
+    SELECT l.p, l.g FROM leaf_rows l WHERE l.g IS NOT DISTINCT FROM o.g
+) x ON x.g > 0;
+----
+1 101
+1 101
+2 303
+3 NULL
+4 NULL
+NULL NULL
+
+query II rowsort
+SELECT o.g, x.p FROM outer_rows o
+CROSS JOIN LATERAL (
+    SELECT m.p FROM parent_rows m
+    WHERE EXISTS (SELECT 1 FROM leaf_rows i WHERE i.p = m.p AND i.g IS NOT DISTINCT FROM o.g)
+) x(p);
+----
+1 101
+1 101
+2 303
+NULL 202
+
+query I rowsort
+SELECT o.g FROM outer_rows o
+WHERE EXISTS (
+    SELECT 1
+    FROM (SELECT m.p FROM parent_rows m WHERE m.cohort = o.cohort) a
+    LEFT JOIN (SELECT l.p FROM leaf_rows l WHERE l.g IS NOT DISTINCT FROM o.g) b
+      ON a.p = b.p
+    WHERE b.p IS NULL
+);
+----
+2
+3
+4
+
+query I rowsort
+SELECT o.g FROM outer_rows o
+WHERE EXISTS (
+    SELECT 1
+    FROM (SELECT l.p FROM leaf_rows l WHERE l.g IS NOT DISTINCT FROM o.g) a
+    RIGHT JOIN (SELECT m.p FROM parent_rows m WHERE m.cohort = o.cohort) b
+      ON a.p = b.p
+    WHERE a.p IS NULL
+);
+----
+2
+3
+4
+
+query I rowsort
+SELECT o.g FROM outer_rows o
+WHERE EXISTS (
+    SELECT 1 FROM parent_rows m
+    JOIN (SELECT l.p FROM leaf_rows l WHERE l.g IS NOT DISTINCT FROM o.g) b
+      ON m.p = b.p AND m.cohort = o.cohort
+);
+----
+1
+1
+NULL
+
+query I rowsort
+SELECT o.g FROM outer_rows o
+WHERE EXISTS (
+    SELECT 1 FROM (SELECT p FROM leaf_rows WHERE g IS NOT DISTINCT FROM o.g) a
+    JOIN (SELECT p FROM parent_rows WHERE cohort = o.cohort) b USING (p)
+);
+----
+1
+1
+NULL
+
+query I
+SELECT o.g FROM outer_rows o
+WHERE EXISTS (
+    SELECT 1
+    FROM (SELECT v.p FROM (VALUES (CAST(NULL AS INT))) v(p) WHERE o.g IS NULL) a
+    LEFT JOIN (SELECT l.g AS p, l.p AS matched FROM leaf_rows l WHERE l.g IS NOT DISTINCT FROM o.g) b
+      USING (p)
+    WHERE b.matched IS NULL
+);
+----
+NULL
+
+query I rowsort
+SELECT o.g FROM outer_rows o
+WHERE EXISTS (
+    SELECT 1 FROM parent_rows a
+    LEFT JOIN (SELECT p, g FROM leaf_rows WHERE g IS NOT DISTINCT FROM o.g) b
+      ON a.p = b.p
+    WHERE a.cohort = o.cohort AND EXISTS (
+        SELECT 1 FROM leaf_rows i WHERE i.p = 202 AND i.g IS NOT DISTINCT FROM b.g
+    )
+);
+----
+2
+3
+4
+NULL
+
+query I rowsort
+SELECT o.g FROM outer_rows o
+WHERE EXISTS (
+    SELECT 1 FROM parent_rows m
+    LEFT JOIN LATERAL (
+        SELECT p, g FROM leaf_rows
+        WHERE p = m.p AND g IS NOT DISTINCT FROM o.g
+    ) x ON x.g > 0 AND m.cohort = o.cohort
+    WHERE m.cohort = o.cohort AND x.p IS NULL
+);
+----
+2
+3
+4
+NULL
+
+query II rowsort
+SELECT o.k, x.k FROM (VALUES (1), (2)) o(k),
+LATERAL (
+    SELECT m.k FROM (VALUES (3), (4)) m(k)
+    WHERE EXISTS (SELECT 1 FROM (VALUES (3)) l(k) WHERE l.k = m.k)
+) x JOIN (VALUES (5)) y(k) ON true;
+----
+1 3
+2 3
+
+query error top-down decorrelation of a lateral subquery outside a join's right input
+SELECT o.k, x.k FROM (VALUES (1), (2)) o(k),
+LATERAL (SELECT o.k AS k) x JOIN (VALUES (5)) y(k) ON true;
+
+query error top-down decorrelation of a lateral LeftSemi join
+SELECT o.g FROM outer_rows o
+LEFT SEMI JOIN LATERAL (SELECT l.p FROM leaf_rows l WHERE l.g = o.g) x ON true;
+
+query error top-down decorrelation through Full Join
+SELECT o.g FROM outer_rows o
+WHERE EXISTS (
+    SELECT 1 FROM parent_rows a
+    FULL JOIN (SELECT p FROM leaf_rows WHERE g IS NOT DISTINCT FROM o.g) b
+      ON a.p = b.p
+);
+
 statement ok
 RESET datafusion.optimizer.enable_top_down_decorrelation;

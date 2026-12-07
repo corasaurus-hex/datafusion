@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
 
-use datafusion_common::tree_node::{Transformed, TreeNode};
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{
     DFSchema, Diagnostic, Result, Span, Spans, TableReference, not_impl_err, plan_err,
 };
@@ -333,11 +333,32 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         if let Some(schema) = outer_query_schema {
             planner_context.append_outer_query_schema(schema);
         }
-        planner_context.set_outer_from_schema(Some(old_from_schema));
+        planner_context.set_outer_from_schema(Some(Arc::clone(&old_from_schema)));
 
-        // We can omit the subquery wrapper if there are no columns
-        // referencing the outer scope.
-        if outer_ref_columns.is_empty() {
+        // The summary skips expression-owned subqueries, which can also capture
+        // a column from an earlier FROM item. Preserve the lexical boundary when
+        // such a column appears, leaving ownership resolution to the analyzer.
+        if outer_ref_columns.is_empty()
+            && (!self
+                .context_provider
+                .options()
+                .optimizer
+                .enable_top_down_decorrelation
+                || plan.apply_with_subqueries(|node| {
+                    node.apply_expressions(|expr| {
+                        expr.apply(|expr| {
+                            Ok(match expr {
+                                Expr::OuterReferenceColumn(_, column)
+                                    if old_from_schema.has_column(column) =>
+                                {
+                                    TreeNodeRecursion::Stop
+                                }
+                                _ => TreeNodeRecursion::Continue,
+                            })
+                        })
+                    })
+                })? != TreeNodeRecursion::Stop)
+        {
             return Ok(plan);
         }
 

@@ -16,7 +16,9 @@ use datafusion_common::{
     internal_datafusion_err, internal_err, not_impl_err, plan_err,
 };
 use datafusion_expr::{
-    Expr, JoinType, LogicalPlan, LogicalPlanBuilder, MaterializedCteBuilder, lit,
+    Expr, Join, JoinConstraint, JoinType, LogicalPlan, LogicalPlanBuilder,
+    MaterializedCteBuilder, Operator as BinaryOperator, Subquery, SubqueryAlias,
+    binary_expr, lit,
 };
 
 use crate::analyzer::AnalyzerRule;
@@ -96,9 +98,17 @@ struct DependentJoin {
     outer: Box<LoweredPlan>,
     subquery: Box<LoweredPlan>,
     scope: ScopeId,
-    // EXISTS produces a non-null mark regardless of the right input's schema.
-    mark: Column,
+    consumer: DependentConsumer,
     schema: DFSchemaRef,
+}
+
+#[derive(Debug)]
+enum DependentConsumer {
+    Exists(Column),
+    Lateral {
+        join: Box<Join>,
+        outer_references: BTreeMap<Column, BindingId>,
+    },
 }
 
 impl LoweredPlan {
@@ -129,22 +139,40 @@ impl LoweredPlan {
             Metadata::new(),
         )?;
         let schema = Arc::new(outer.schema().join(&mark_schema)?);
-        let mut free_bindings = outer.free_bindings.clone();
+        Ok(Self::dependent_join(
+            outer,
+            subquery,
+            scope,
+            DependentConsumer::Exists(mark),
+            schema,
+            Bindings::new(),
+        ))
+    }
+
+    fn dependent_join(
+        outer: Self,
+        subquery: Self,
+        scope: ScopeId,
+        consumer: DependentConsumer,
+        schema: DFSchemaRef,
+        mut free_bindings: Bindings,
+    ) -> Self {
+        free_bindings.extend(outer.free_bindings.clone());
         for (&id, field) in &subquery.free_bindings {
             if id.scope != scope {
                 free_bindings.insert(id, Arc::clone(field));
             }
         }
-        Ok(Self {
+        Self {
             node: PlanNode::DependentJoin(DependentJoin {
                 outer: Box::new(outer),
                 subquery: Box::new(subquery),
                 scope,
-                mark,
+                consumer,
                 schema,
             }),
             free_bindings,
-        })
+        }
     }
 }
 
@@ -168,13 +196,17 @@ fn lower(plan: &LogicalPlan) -> Result<LoweredPlan> {
 impl Lowerer {
     #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
     fn plan(&mut self, plan: &LogicalPlan) -> Result<LoweredPlan> {
-        if let LogicalPlan::Subquery(subquery) = plan
-            && !subquery.outer_ref_columns.is_empty()
-        {
-            return not_impl_err!("top-down decorrelation of a lateral subquery");
+        if matches!(plan, LogicalPlan::Subquery(_)) {
+            return not_impl_err!(
+                "top-down decorrelation of a lateral subquery outside a join's right input"
+            );
         }
 
         let logical_inputs = plan.inputs();
+        let lateral = match plan {
+            LogicalPlan::Join(join) => lateral_body(&join.right),
+            _ => None,
+        };
         let scope = Scope {
             id: ScopeId(self.next_scope),
             schemas: logical_inputs
@@ -184,14 +216,21 @@ impl Lowerer {
         };
         self.next_scope += 1;
 
-        let mut inputs = logical_inputs
-            .into_iter()
-            .map(|input| self.plan(input))
-            .collect::<Result<Vec<_>>>()?;
-        if matches!(plan, LogicalPlan::Subquery(_))
-            && inputs.iter().any(|input| !input.is_ordinary())
-        {
-            return not_impl_err!("top-down decorrelation of a lateral subquery");
+        let mut inputs = Vec::with_capacity(logical_inputs.len());
+        for (index, input) in logical_inputs.into_iter().enumerate() {
+            if let Some(body) = &lateral
+                && index == 1
+            {
+                self.outer_scopes.push(Scope {
+                    id: scope.id,
+                    schemas: vec![Arc::clone(&scope.schemas[0])],
+                });
+                let right = self.plan(body);
+                self.outer_scopes.pop();
+                inputs.push(right?);
+            } else {
+                inputs.push(self.plan(input)?);
+            }
         }
 
         let mut used_bindings = Bindings::new();
@@ -241,7 +280,7 @@ impl Lowerer {
                         plan.display()
                     );
                 }
-                check_deterministic(&subquery.subquery)?;
+                check_deterministic(&subquery.subquery, "EXISTS")?;
                 let outer = inputs.remove(0);
                 let mark = self.new_mark(outer.schema());
                 inputs.push(LoweredPlan::exists_join(
@@ -276,6 +315,33 @@ impl Lowerer {
                     Ok(TreeNodeRecursion::Continue)
                 })?;
             }
+        }
+
+        if let (Some(body), LogicalPlan::Join(join)) = (lateral, plan) {
+            if !matches!(join.join_type, JoinType::Inner | JoinType::Left)
+                || join.null_aware
+            {
+                return not_impl_err!(
+                    "top-down decorrelation of a lateral {} join",
+                    join.join_type
+                );
+            }
+            let right = inputs.pop().expect("join has a right input");
+            let left = inputs.pop().expect("join has a left input");
+            if !right.free_bindings.is_empty() {
+                check_deterministic(&body, "LATERAL")?;
+            }
+            return Ok(LoweredPlan::dependent_join(
+                left,
+                right,
+                scope.id,
+                DependentConsumer::Lateral {
+                    join: Box::new(join.clone()),
+                    outer_references,
+                },
+                Arc::clone(&join.schema),
+                used_bindings,
+            ));
         }
 
         if used_bindings.is_empty() && inputs.iter().all(LoweredPlan::is_ordinary) {
@@ -356,15 +422,30 @@ impl Lowerer {
     }
 }
 
-fn check_deterministic(plan: &LogicalPlan) -> Result<()> {
+fn lateral_body(plan: &LogicalPlan) -> Option<LogicalPlan> {
+    match plan {
+        LogicalPlan::Subquery(Subquery { subquery, .. }) => Some((**subquery).clone()),
+        LogicalPlan::SubqueryAlias(alias @ SubqueryAlias { input, .. }) => {
+            let LogicalPlan::Subquery(Subquery { subquery, .. }) = input.as_ref() else {
+                return None;
+            };
+            let mut alias = alias.clone();
+            alias.input = Arc::clone(subquery);
+            Some(LogicalPlan::SubqueryAlias(alias))
+        }
+        _ => None,
+    }
+}
+
+fn check_deterministic(plan: &LogicalPlan, consumer: &str) -> Result<()> {
     plan.apply_with_subqueries(|plan| {
         if matches!(plan, LogicalPlan::Extension(_)) {
-            return not_impl_err!("top-down decorrelation of an extension in EXISTS");
+            return not_impl_err!("top-down decorrelation of an extension in {consumer}");
         }
         plan.apply_expressions(|expr| {
             if expr.is_volatile() {
                 return not_impl_err!(
-                    "top-down decorrelation of a volatile EXISTS subquery"
+                    "top-down decorrelation of a volatile {consumer} subquery"
                 );
             }
             Ok(TreeNodeRecursion::Continue)
@@ -425,7 +506,7 @@ impl Rewriter {
                 None => Ok(plan),
             },
             PlanNode::Operator(operator) => self.rewrite_operator(operator, domain),
-            PlanNode::DependentJoin(join) => self.rewrite_exists(join, domain),
+            PlanNode::DependentJoin(join) => self.rewrite_dependent_join(join, domain),
         }
     }
 
@@ -439,6 +520,16 @@ impl Rewriter {
             inputs,
             outer_references,
         } = operator;
+        if let (LogicalPlan::Join(join), Some(domain)) = (&plan, domain) {
+            let [left, right] = inputs.try_into().expect("join has two inputs");
+            return self.rewrite_binary_join(
+                join,
+                left,
+                right,
+                &outer_references,
+                domain,
+            );
+        }
         if domain.is_some()
             && !matches!(
                 plan,
@@ -453,28 +544,7 @@ impl Rewriter {
             .into_iter()
             .map(|input| self.rewrite(input, domain))
             .collect::<Result<Vec<_>>>()?;
-        let mut expressions = plan
-            .expressions()
-            .into_iter()
-            .map(|expr| {
-                expr.transform_up(|expr| {
-                    if let Expr::OuterReferenceColumn(_, column) = &expr {
-                        let replacement = outer_references
-                            .get(column)
-                            .and_then(|id| domain?.columns.get(id));
-                        let replacement = replacement.ok_or_else(|| {
-                            internal_datafusion_err!(
-                                "top-down decorrelation lost binding for {column}"
-                            )
-                        })?;
-                        Ok(Transformed::yes(Expr::Column(replacement.clone())))
-                    } else {
-                        Ok(Transformed::no(expr))
-                    }
-                })
-                .data()
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut expressions = bind_expressions(&plan, &outer_references, domain)?;
         let mut output_columns = plan.schema().columns();
         let bindings = domain
             .into_iter()
@@ -520,7 +590,95 @@ impl Rewriter {
         }
     }
 
-    fn rewrite_exists(
+    fn rewrite_binary_join(
+        &mut self,
+        join: &Join,
+        left: LoweredPlan,
+        right: LoweredPlan,
+        outer_references: &BTreeMap<Column, BindingId>,
+        domain: &Domain,
+    ) -> Result<LogicalPlan> {
+        let left_depends = !left.free_bindings.is_empty();
+        let right_depends = !right.free_bindings.is_empty();
+        // The preserved side must have rows for each binding even when the other
+        // side has no match for that binding.
+        let (bind_left, bind_right) = match join.join_type {
+            JoinType::Inner => (left_depends || !right_depends, right_depends),
+            JoinType::Left => (true, right_depends),
+            JoinType::Right => (left_depends, true),
+            other => return not_impl_err!("top-down decorrelation through {other} Join"),
+        };
+        let renamed_right = if bind_left && bind_right {
+            let columns = self.new_binding_columns(domain.columns.keys().copied());
+            let plan = LogicalPlanBuilder::from(domain.plan.clone())
+                .project(domain.columns.values().zip(columns.values()).map(
+                    |(source, target)| Expr::Column(source.clone()).alias(&target.name),
+                ))?
+                .build()?;
+            Some(Domain { plan, columns })
+        } else {
+            None
+        };
+        let left_domain = bind_left.then_some(domain);
+        let right_domain = bind_right.then_some(renamed_right.as_ref().unwrap_or(domain));
+        let output_domain = if join.join_type == JoinType::Right {
+            right_domain
+        } else {
+            left_domain.or(right_domain)
+        }
+        .expect("at least one side carries the domain");
+
+        let left = self.rewrite(left, left_domain)?;
+        let right = self.rewrite(right, right_domain)?;
+        let keys = left_domain
+            .into_iter()
+            .zip(right_domain)
+            .flat_map(|(left, right)| {
+                left.columns
+                    .values()
+                    .cloned()
+                    .zip(right.columns.values().cloned())
+            });
+        let plan = join_with_binding_keys(
+            join,
+            left,
+            right,
+            outer_references,
+            Some(output_domain),
+            keys,
+        )?;
+        let output_bindings = output_domain
+            .columns
+            .values()
+            .zip(domain.columns.values())
+            .map(|(source, target)| {
+                let expr = Expr::Column(source.clone());
+                if source == target {
+                    expr
+                } else {
+                    expr.alias(&target.name)
+                }
+            });
+        LogicalPlanBuilder::from(plan)
+            .project(
+                join.schema
+                    .columns()
+                    .into_iter()
+                    .map(Expr::Column)
+                    .chain(output_bindings),
+            )?
+            .build()
+    }
+
+    fn new_binding_columns(
+        &mut self,
+        ids: impl Iterator<Item = BindingId>,
+    ) -> BTreeMap<BindingId, Column> {
+        ids.map(|id| (id, Column::new_unqualified(self.new_name("binding"))))
+            .collect()
+    }
+
+    fn rewrite_dependent_join(
         &mut self,
         join: DependentJoin,
         domain: Option<&Domain>,
@@ -529,8 +687,8 @@ impl Rewriter {
             outer,
             subquery,
             scope,
-            mark,
-            schema: _,
+            consumer,
+            schema,
         } = join;
         let local_columns = outer.schema().columns();
         let left = self.rewrite(*outer, domain)?;
@@ -578,11 +736,8 @@ impl Rewriter {
             // Both consumers must see the same outer rows, including values from sources
             // or expressions whose results may change between evaluations.
             let shared = MaterializedCteBuilder::new(self.new_name("outer"), left);
-            let columns = subquery
-                .free_bindings
-                .keys()
-                .map(|id| (*id, Column::new_unqualified(self.new_name("binding"))))
-                .collect::<BTreeMap<_, _>>();
+            let columns =
+                self.new_binding_columns(subquery.free_bindings.keys().copied());
             let projected_keys = left_keys
                 .iter()
                 .zip(columns.values())
@@ -599,6 +754,54 @@ impl Rewriter {
         };
 
         let right = self.rewrite(*subquery, right_domain.as_ref())?;
+        let continuation = match consumer {
+            DependentConsumer::Exists(mark) => {
+                self.attach_exists(left, right, left_keys, right_domain.as_ref(), mark)?
+            }
+            DependentConsumer::Lateral {
+                join,
+                outer_references,
+            } => {
+                let right_keys = right_domain
+                    .iter()
+                    .flat_map(|domain| domain.columns.values());
+                let keys = left_keys.into_iter().zip(right_keys.cloned());
+                let joined = join_with_binding_keys(
+                    &join,
+                    left,
+                    right,
+                    &outer_references,
+                    domain,
+                    keys,
+                )?;
+                let hidden = domain
+                    .into_iter()
+                    .flat_map(|domain| domain.columns.values());
+                LogicalPlanBuilder::from(joined)
+                    .project(
+                        schema
+                            .columns()
+                            .into_iter()
+                            .chain(hidden.cloned())
+                            .map(Expr::Column),
+                    )?
+                    .build()?
+            }
+        };
+        match shared {
+            Some(shared) => Ok(shared.build(continuation)?.into()),
+            None => Ok(continuation),
+        }
+    }
+
+    fn attach_exists(
+        &mut self,
+        left: LogicalPlan,
+        right: LogicalPlan,
+        left_keys: Vec<Column>,
+        right_domain: Option<&Domain>,
+        mark: Column,
+    ) -> Result<LogicalPlan> {
         let right_alias = TableReference::bare(self.new_name("right"));
         let right_keys = right_domain
             .iter()
@@ -626,7 +829,7 @@ impl Rewriter {
             .collect::<Vec<_>>();
         let generated_mark = Expr::Column(Column::new(Some(right_alias), "mark"));
         output.push(Expr::IsTrue(Box::new(generated_mark)).alias(mark.name));
-        let continuation = LogicalPlanBuilder::from(left)
+        LogicalPlanBuilder::from(left)
             .join_detailed(
                 right,
                 JoinType::LeftMark,
@@ -635,12 +838,88 @@ impl Rewriter {
                 NullEquality::NullEqualsNull,
             )?
             .project(output)?
-            .build()?;
-        match shared {
-            Some(shared) => Ok(shared.build(continuation)?.into()),
-            None => Ok(continuation),
+            .build()
+    }
+}
+
+fn bind_expressions(
+    plan: &LogicalPlan,
+    outer_references: &BTreeMap<Column, BindingId>,
+    domain: Option<&Domain>,
+) -> Result<Vec<Expr>> {
+    plan.expressions()
+        .into_iter()
+        .map(|expr| {
+            expr.transform_up(|expr| {
+                if let Expr::OuterReferenceColumn(_, column) = &expr {
+                    let replacement = outer_references
+                        .get(column)
+                        .and_then(|id| domain?.columns.get(id))
+                        .ok_or_else(|| {
+                            internal_datafusion_err!(
+                                "top-down decorrelation lost binding for {column}"
+                            )
+                        })?;
+                    Ok(Transformed::yes(Expr::Column(replacement.clone())))
+                } else {
+                    Ok(Transformed::no(expr))
+                }
+            })
+            .data()
+        })
+        .collect()
+}
+
+fn join_with_binding_keys(
+    join: &Join,
+    left: LogicalPlan,
+    right: LogicalPlan,
+    outer_references: &BTreeMap<Column, BindingId>,
+    domain: Option<&Domain>,
+    keys: impl Iterator<Item = (Column, Column)>,
+) -> Result<LogicalPlan> {
+    // A pre-existing equijoin key must keep its inputs on their original sides.
+    // SQL supplies correlated ON expressions as a residual predicate.
+    if join
+        .on
+        .iter()
+        .any(|(left, right)| left.contains_outer() || right.contains_outer())
+    {
+        return not_impl_err!(
+            "top-down decorrelation of an outer reference in a join key"
+        );
+    }
+    let original = LogicalPlan::Join(join.clone());
+    let expressions = bind_expressions(&original, outer_references, domain)?;
+    let LogicalPlan::Join(mut join) =
+        original.with_new_exprs(expressions, vec![left, right])?
+    else {
+        unreachable!("rebuilding a join preserves its operator");
+    };
+    let mut keys = keys.peekable();
+    if keys.peek().is_none() {
+        return Ok(LogicalPlan::Join(join));
+    }
+
+    // A join has one null-equality mode for every equijoin key. Keep the
+    // analyzed mode for user keys and use explicit null-safe predicates for
+    // binding identity if the two modes differ.
+    let keys = keys.map(|(left, right)| (Expr::Column(left), Expr::Column(right)));
+    if join.join_constraint == JoinConstraint::On
+        && (join.on.is_empty() || join.null_equality == NullEquality::NullEqualsNull)
+    {
+        join.null_equality = NullEquality::NullEqualsNull;
+        join.on.extend(keys);
+    } else {
+        for (left, right) in keys {
+            let identity = binary_expr(left, BinaryOperator::IsNotDistinctFrom, right);
+            join.filter = Some(match join.filter {
+                Some(filter) => filter.and(identity),
+                None => identity,
+            });
         }
     }
+    Ok(LogicalPlan::Join(join))
 }
 
 #[cfg(test)]
@@ -687,6 +966,13 @@ mod tests {
             panic!("expected a dependent join as the input");
         };
         join
+    }
+
+    fn exists_mark(join: &DependentJoin) -> &Column {
+        let DependentConsumer::Exists(mark) = &join.consumer else {
+            panic!("expected an EXISTS consumer");
+        };
+        mark
     }
 
     fn free_ids(plan: &LoweredPlan) -> Vec<BindingId> {
@@ -823,8 +1109,10 @@ mod tests {
             assert_eq!(last.scope, previous.scope);
             assert_eq!(free_ids(&last.subquery), vec![binding]);
             assert_eq!(free_ids(&previous.subquery), vec![binding]);
-            assert_ne!(last.mark, previous.mark);
-            let field = last.schema.field_with_unqualified_name(&last.mark.name)?;
+            assert_ne!(exists_mark(last), exists_mark(previous));
+            let field = last
+                .schema
+                .field_with_unqualified_name(&exists_mark(last).name)?;
             assert_eq!(field.data_type(), &DataType::Boolean);
             assert!(!field.is_nullable());
             let projected = &operator(arm).plan;
@@ -832,12 +1120,14 @@ mod tests {
             assert_eq!(
                 projected.expressions(),
                 [
-                    Expr::Column(previous.mark.clone()).alias("present"),
-                    Expr::Column(last.mark.clone()).not().alias("absent"),
+                    Expr::Column(exists_mark(previous).clone()).alias("present"),
+                    Expr::Column(exists_mark(last).clone())
+                        .not()
+                        .alias("absent"),
                 ],
             );
         }
-        assert_ne!(first.mark, second.mark);
+        assert_ne!(exists_mark(first), exists_mark(second));
         Ok(())
     }
 
@@ -891,7 +1181,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_lateral_before_binding_its_body() -> Result<()> {
+    fn binds_lateral_body_to_left_input() -> Result<()> {
         let inner = filter(
             aliased_scan("i")?,
             col("i.key").eq(out_ref_col(DataType::Int32, "o.key")),
@@ -904,9 +1194,19 @@ mod tests {
         let plan = LogicalPlanBuilder::from(aliased_scan("o")?)
             .cross_join(lateral)?
             .build()?;
-        let error = lower(&plan).expect_err("lateral consumer is unsupported");
-        assert!(matches!(error, DataFusionError::NotImplemented(_)));
-        assert_contains!(error.to_string(), "lateral subquery");
+        let lowered = lower(&plan)?;
+        assert!(lowered.free_bindings.is_empty());
+        let PlanNode::DependentJoin(join) = lowered.node else {
+            panic!("expected a dependent join");
+        };
+        assert!(matches!(join.consumer, DependentConsumer::Lateral { .. }));
+        assert_eq!(
+            free_ids(&join.subquery),
+            vec![BindingId {
+                scope: join.scope,
+                slot: 1
+            }]
+        );
         Ok(())
     }
 
