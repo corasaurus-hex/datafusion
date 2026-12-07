@@ -388,4 +388,98 @@ FROM days o CROSS JOIN LATERAL (
 NULL 0 NULL
 
 statement ok
+CREATE TABLE scalar_keys(k INT) AS VALUES (1), (1), (2), (3), (4), (5), (NULL);
+
+statement ok
+CREATE TABLE scalar_rows(k INT, v INT) AS
+VALUES (1, 10), (2, NULL), (4, NULL), (4, NULL), (5, 20), (5, 30), (NULL, 40);
+
+query II rowsort
+SELECT o.k, (SELECT i.v FROM scalar_rows i WHERE i.k IS NOT DISTINCT FROM o.k) AS v
+FROM (SELECT k FROM scalar_keys WHERE k < 4 OR k IS NULL) o;
+----
+1 10
+1 10
+2 NULL
+3 NULL
+NULL 40
+
+query error Scalar subquery returned more than one row
+SELECT (SELECT i.v FROM scalar_rows i WHERE i.k = o.k)
+FROM (SELECT k FROM scalar_keys WHERE k = 4) o;
+
+query error Scalar subquery returned more than one row
+SELECT o.k FROM (SELECT k FROM scalar_keys WHERE k = 5) o
+WHERE (SELECT i.v FROM scalar_rows i WHERE i.k = o.k) = 20;
+
+query I
+SELECT k FROM (
+    SELECT o.k, (SELECT i.v FROM scalar_rows i WHERE i.k = o.k) AS unused
+    FROM (SELECT k FROM scalar_keys WHERE k = 4) o
+) q;
+----
+4
+
+query II rowsort
+SELECT o.k, (SELECT i.v FROM scalar_rows i WHERE i.k = o.k
+             GROUP BY i.v HAVING i.v < 30) AS v
+FROM (SELECT k FROM scalar_keys WHERE k >= 3) o;
+----
+3 NULL
+4 NULL
+5 20
+
+query error Scalar subquery returned more than one row
+SELECT (SELECT i.v FROM scalar_rows i WHERE i.k = o.k GROUP BY i.v)
+FROM (SELECT k FROM scalar_keys WHERE k = 5) o;
+
+statement ok
+CREATE TABLE scalar_ancestors(g INT) AS VALUES (1), (2), (3);
+
+statement ok
+CREATE TABLE scalar_parents(p INT) AS VALUES (10), (20);
+
+statement ok
+CREATE TABLE scalar_leaves(g INT, p INT, v INT) AS
+VALUES (1, 10, 11), (2, 10, 22), (3, 20, 33);
+
+query II rowsort
+SELECT o.g, x.v FROM scalar_ancestors o CROSS JOIN LATERAL (
+    SELECT (SELECT i.v FROM scalar_leaves i WHERE i.g = o.g AND i.p = m.p) AS v
+    FROM scalar_parents m
+) x;
+----
+1 11
+1 NULL
+2 22
+2 NULL
+3 33
+3 NULL
+
+query DI rowsort
+SELECT o.d, (SELECT count(*) FROM events WHERE CAST(ts AS DATE) = o.d) AS n FROM days o;
+----
+2024-01-01 2
+2024-01-01 2
+2024-01-02 0
+NULL 0
+
+query DI rowsort
+SELECT o.d, (SELECT count(*) FROM events WHERE CAST(ts AS DATE) = o.d
+             HAVING count(*) > 0) AS n FROM days o;
+----
+2024-01-01 2
+2024-01-01 2
+2024-01-02 NULL
+NULL NULL
+
+query error top-down decorrelation of a conditionally evaluated scalar subquery
+SELECT CASE WHEN o.k = 0 THEN (SELECT i.v FROM scalar_rows i WHERE i.k = o.k) END
+FROM (SELECT k FROM scalar_keys WHERE k = 4) o;
+
+query error top-down decorrelation of a conditionally evaluated scalar subquery
+SELECT CASE WHEN o.k = 0 THEN (SELECT 1 / (i.v - i.v) FROM scalar_rows i WHERE i.k = o.k) END
+FROM (SELECT k FROM scalar_keys WHERE k = 1) o;
+
+statement ok
 RESET datafusion.optimizer.enable_top_down_decorrelation;

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use datafusion::arrow::array::{ArrayRef, AsArray};
-use datafusion::arrow::datatypes::{DataType, Int64Type};
+use datafusion::arrow::datatypes::{DataType, Field, Int64Type};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, ScalarValue, exec_err};
 use datafusion::dataframe::DataFrame;
@@ -332,17 +332,17 @@ async fn unsupported_correlation_fails_with_skip_failed_rules() -> Result<()> {
     }
     let error = query_rows(
         &ctx,
-        "SELECT EXISTS (SELECT 1 FROM parent_rows m
-         WHERE (SELECT i.p FROM leaf_rows i WHERE i.g = o.g) = m.p)
-         FROM outer_rows o",
+        "SELECT CASE WHEN o.g = 999
+                     THEN (SELECT i.p FROM leaf_rows i WHERE i.g = o.g)
+                END FROM outer_rows o",
         &[],
     )
     .await
     .unwrap_err();
     assert!(
-        error
-            .to_string()
-            .contains("top-down decorrelation of ScalarSubquery"),
+        error.to_string().contains(
+            "top-down decorrelation of a conditionally evaluated scalar subquery"
+        ),
         "{error}"
     );
     Ok(())
@@ -614,5 +614,110 @@ async fn aggregate_never_evaluates_an_unused_empty_group() -> Result<()> {
             .contains("nonempty_count received no rows"),
         "{error}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn scalar_matches_per_binding_execution() -> Result<()> {
+    let ctx =
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
+    for sql in [
+        "SET datafusion.optimizer.enable_top_down_decorrelation = true",
+        "CREATE TABLE scalar_keys(k INT) AS VALUES (1), (1), (2), (3), (NULL)",
+        "CREATE TABLE scalar_rows(k INT, v INT) AS VALUES (1, 7), (2, NULL), (NULL, 9)",
+        "CREATE TABLE duplicate_nulls(k INT, v INT) AS VALUES (1, NULL), (1, NULL)",
+    ] {
+        query_rows(&ctx, sql, &[]).await?;
+    }
+
+    for (value_expr, expected_type) in [
+        ("i.v", DataType::Int32),
+        (
+            "make_array(i.v, i.v)",
+            DataType::List(Arc::new(Field::new_list_field(DataType::Int32, true))),
+        ),
+    ] {
+        let inner = format!(
+            "SELECT {value_expr} FROM scalar_rows i WHERE i.k IS NOT DISTINCT FROM $1"
+        );
+        let mut expected = Vec::new();
+        for mut key in query_rows(&ctx, "SELECT k FROM scalar_keys", &[]).await? {
+            let selected = query_rows(&ctx, &format!("SELECT ({inner})"), &key).await?;
+            key.extend(selected.into_iter().flatten());
+            expected.push(key);
+        }
+        let correlated = inner.replace("$1", "o.k");
+        let query = ctx
+            .sql(&format!(
+                "SELECT o.k, ({correlated}) AS v FROM scalar_keys o"
+            ))
+            .await?;
+        let field = query.schema().field(1);
+        assert_eq!(field.data_type(), &expected_type);
+        assert!(field.is_nullable());
+        assert_row_bag(dataframe_rows(query).await?, &expected);
+    }
+
+    let reference_error = query_rows(
+        &ctx,
+        "SELECT (SELECT i.v FROM duplicate_nulls i WHERE i.k = $1)",
+        &[ScalarValue::from(1_i32)],
+    )
+    .await
+    .unwrap_err();
+    let experiment_error = query_rows(
+        &ctx,
+        "SELECT (SELECT i.v FROM duplicate_nulls i WHERE i.k = o.k) FROM scalar_keys o",
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        experiment_error.find_root().strip_backtrace(),
+        reference_error.find_root().strip_backtrace()
+    );
+    assert!(matches!(
+        experiment_error.find_root(),
+        datafusion::common::DataFusionError::Execution(_)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn scalar_lossy_cast_matches_per_binding_execution() -> Result<()> {
+    let ctx = SessionContext::new();
+    for sql in [
+        "SET datafusion.optimizer.enable_top_down_decorrelation = true",
+        "CREATE TABLE days(d DATE) AS
+         VALUES (DATE '2024-01-01'), (DATE '2024-01-01'), (DATE '2024-01-02'), (NULL)",
+        "CREATE TABLE events(ts TIMESTAMP) AS
+         VALUES (TIMESTAMP '2024-01-01 02:00:00'), (TIMESTAMP '2024-01-01 22:00:00'), (NULL)",
+    ] {
+        query_rows(&ctx, sql, &[]).await?;
+    }
+
+    for (having, nullable) in [("", false), (" HAVING count(*) > 0", true)] {
+        let inner =
+            format!("SELECT count(*) FROM events WHERE CAST(ts AS DATE) = $1{having}");
+        let mut expected = Vec::new();
+        for mut key in query_rows(&ctx, "SELECT d FROM days", &[]).await? {
+            let selected = query_rows(&ctx, &format!("SELECT ({inner})"), &key).await?;
+            key.extend(selected.into_iter().flatten());
+            expected.push(key);
+        }
+        let correlated = inner.replace("$1", "o.d");
+        let query = ctx
+            .sql(&format!("SELECT o.d, ({correlated}) AS n FROM days o"))
+            .await?;
+        assert_eq!(query.schema().field(1).is_nullable(), nullable);
+        let plan = query.clone().into_optimized_plan()?;
+        assert!(
+            !plan
+                .display_indent()
+                .to_string()
+                .contains("__df_scalar_rows")
+        );
+        assert_row_bag(dataframe_rows(query).await?, &expected);
+    }
     Ok(())
 }

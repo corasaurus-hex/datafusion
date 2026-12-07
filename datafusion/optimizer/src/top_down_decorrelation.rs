@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+mod scalar;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Not;
 use std::sync::Arc;
@@ -16,9 +18,9 @@ use datafusion_common::{
     internal_datafusion_err, internal_err, not_impl_err, plan_err,
 };
 use datafusion_expr::{
-    Aggregate, Expr, Join, JoinConstraint, JoinType, LogicalPlan, LogicalPlanBuilder,
-    MaterializedCteBuilder, Operator as BinaryOperator, Subquery, SubqueryAlias,
-    binary_expr, expr_rewriter::NamePreserver, lit, when,
+    Aggregate, Expr, ExprSchemable, Join, JoinConstraint, JoinType, LogicalPlan,
+    LogicalPlanBuilder, MaterializedCteBuilder, Operator as BinaryOperator, Subquery,
+    SubqueryAlias, binary_expr, expr_rewriter::NamePreserver, lit, when,
 };
 
 use crate::analyzer::AnalyzerRule;
@@ -105,10 +107,54 @@ struct DependentJoin {
 #[derive(Debug)]
 enum DependentConsumer {
     Exists(Column),
+    Scalar {
+        output: Column,
+        cardinality: ScalarCardinality,
+    },
     Lateral {
         join: Box<Join>,
         outer_references: BTreeMap<Column, BindingId>,
     },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ScalarCardinality {
+    ExactlyOne,
+    AtMostOne,
+    MayReturnMany,
+}
+
+impl ScalarCardinality {
+    fn for_plan(plan: &LogicalPlan) -> Self {
+        let mut source = plan;
+        loop {
+            source = match source {
+                LogicalPlan::Projection(projection) => projection.input.as_ref(),
+                LogicalPlan::Filter(filter) => filter.input.as_ref(),
+                LogicalPlan::SubqueryAlias(alias) => alias.input.as_ref(),
+                _ => break,
+            };
+        }
+        // Only use a bound from operators whose transfer preserves it per
+        // binding. In particular, a global aggregate retains its empty group.
+        let preserves_bound = match source {
+            LogicalPlan::Aggregate(aggregate) => aggregate
+                .group_expr
+                .iter()
+                .all(|expr| matches!(expr, Expr::Literal(..))),
+            LogicalPlan::EmptyRelation(_) | LogicalPlan::Values(_) => true,
+            _ => false,
+        };
+        if preserves_bound && source.max_rows().is_some_and(|max| max <= 1) {
+            if plan.min_rows() == 1 {
+                Self::ExactlyOne
+            } else {
+                Self::AtMostOne
+            }
+        } else {
+            Self::MayReturnMany
+        }
+    }
 }
 
 impl LoweredPlan {
@@ -131,14 +177,8 @@ impl LoweredPlan {
         scope: ScopeId,
         mark: Column,
     ) -> Result<Self> {
-        let mark_schema = DFSchema::new_with_metadata(
-            vec![(
-                None,
-                Arc::new(Field::new(&mark.name, DataType::Boolean, false)),
-            )],
-            Metadata::new(),
-        )?;
-        let schema = Arc::new(outer.schema().join(&mark_schema)?);
+        let schema =
+            outer.with_output(Field::new(&mark.name, DataType::Boolean, false))?;
         Ok(Self::dependent_join(
             outer,
             subquery,
@@ -147,6 +187,12 @@ impl LoweredPlan {
             schema,
             Bindings::new(),
         ))
+    }
+
+    fn with_output(&self, field: Field) -> Result<DFSchemaRef> {
+        let output =
+            DFSchema::new_with_metadata(vec![(None, Arc::new(field))], Metadata::new())?;
+        Ok(Arc::new(self.schema().join(&output)?))
     }
 
     fn dependent_join(
@@ -186,7 +232,7 @@ struct Scope {
 struct Lowerer {
     outer_scopes: Vec<Scope>,
     next_scope: usize,
-    next_mark: usize,
+    next_result: usize,
 }
 
 fn lower(plan: &LogicalPlan) -> Result<LoweredPlan> {
@@ -236,20 +282,19 @@ impl Lowerer {
         let mut used_bindings = Bindings::new();
         let mut outer_references = BTreeMap::new();
         let mut lower_expression = |expr: Expr| {
+            check_scalar_placement(&expr)?;
             expr.transform_down(|expr| {
-                let (subquery, negated) = match &expr {
+                let subquery = match &expr {
                     Expr::OuterReferenceColumn(field, column) => {
                         let (id, owner_field) = self.resolve(column, field)?;
                         used_bindings.insert(id, owner_field);
                         outer_references.insert(column.clone(), id);
                         return Ok(Transformed::no(expr));
                     }
-                    Expr::Exists(exists) => (&exists.subquery, Some(exists.negated)),
-                    Expr::InSubquery(in_subquery) => (&in_subquery.subquery, None),
-                    Expr::SetComparison(set_comparison) => {
-                        (&set_comparison.subquery, None)
-                    }
-                    Expr::ScalarSubquery(subquery) => (subquery, None),
+                    Expr::Exists(exists) => &exists.subquery,
+                    Expr::InSubquery(in_subquery) => &in_subquery.subquery,
+                    Expr::SetComparison(set_comparison) => &set_comparison.subquery,
+                    Expr::ScalarSubquery(subquery) => subquery,
                     _ => return Ok(Transformed::no(expr)),
                 };
 
@@ -268,33 +313,77 @@ impl Lowerer {
                     return Ok(Transformed::no(expr));
                 }
 
-                let Some(negated) = negated else {
-                    return not_impl_err!(
-                        "top-down decorrelation of {}",
-                        expr.variant_name()
-                    );
+                let consumer = match &expr {
+                    Expr::Exists(_) => "EXISTS",
+                    Expr::ScalarSubquery(_) => "scalar subquery",
+                    _ => {
+                        return not_impl_err!(
+                            "top-down decorrelation of {}",
+                            expr.variant_name()
+                        );
+                    }
                 };
                 if !matches!(plan, LogicalPlan::Filter(_) | LogicalPlan::Projection(_)) {
                     return not_impl_err!(
-                        "top-down decorrelation of EXISTS in {}",
+                        "top-down decorrelation of {consumer} in {}",
                         plan.display()
                     );
                 }
-                check_deterministic(&subquery.subquery, "EXISTS")?;
+                check_deterministic(&subquery.subquery, consumer)?;
                 let outer = inputs.remove(0);
-                let mark = self.new_mark(outer.schema());
-                inputs.push(LoweredPlan::exists_join(
-                    outer,
-                    inner,
-                    scope.id,
-                    mark.clone(),
-                )?);
-                let mark_expr = Expr::Column(mark);
-                Ok(Transformed::yes(if negated {
-                    mark_expr.not()
-                } else {
-                    mark_expr
-                }))
+                let (join, replacement) = match &expr {
+                    Expr::Exists(exists) => {
+                        let mark = self.new_result_column(outer.schema(), "exists");
+                        let join = LoweredPlan::exists_join(
+                            outer,
+                            inner,
+                            scope.id,
+                            mark.clone(),
+                        )?;
+                        let mark = Expr::Column(mark);
+                        (join, if exists.negated { mark.not() } else { mark })
+                    }
+                    Expr::ScalarSubquery(_) => {
+                        if subquery.subquery.schema().fields().len() != 1 {
+                            return plan_err!(
+                                "Scalar subquery must return exactly one column"
+                            );
+                        }
+                        let (_, field) = expr.to_field(outer.schema())?;
+                        let output = self.new_result_column(outer.schema(), "scalar");
+                        let mut output_field =
+                            field.as_ref().clone().with_name(&output.name);
+                        let output_expr = Expr::Column(output.clone());
+                        let cardinality = ScalarCardinality::for_plan(&subquery.subquery);
+                        let replacement =
+                            if matches!(cardinality, ScalarCardinality::MayReturnMany) {
+                                output_field = output_field
+                                    .with_data_type(scalar::summary_type(
+                                        field.data_type(),
+                                    ))
+                                    .with_nullable(true);
+                                scalar::checked_value(output_expr, field)
+                            } else {
+                                output_expr
+                            };
+                        let schema = outer.with_output(output_field)?;
+                        let join = LoweredPlan::dependent_join(
+                            outer,
+                            inner,
+                            scope.id,
+                            DependentConsumer::Scalar {
+                                output,
+                                cardinality,
+                            },
+                            schema,
+                            Bindings::new(),
+                        );
+                        (join, replacement)
+                    }
+                    _ => unreachable!("validated subquery consumer"),
+                };
+                inputs.push(join);
+                Ok(Transformed::yes(replacement))
             })
         };
 
@@ -411,12 +500,13 @@ impl Lowerer {
         plan_err!("unowned outer reference {column}")
     }
 
-    fn new_mark(&mut self, schema: &DFSchema) -> Column {
+    fn new_result_column(&mut self, schema: &DFSchema, kind: &str) -> Column {
         loop {
-            let mark = Column::new_unqualified(format!("__df_exists_{}", self.next_mark));
-            self.next_mark += 1;
-            if schema.maybe_index_of_column(&mark).is_none() {
-                return mark;
+            let column =
+                Column::new_unqualified(format!("__df_{kind}_{}", self.next_result));
+            self.next_result += 1;
+            if schema.maybe_index_of_column(&column).is_none() {
+                return column;
             }
         }
     }
@@ -435,6 +525,34 @@ fn lateral_body(plan: &LogicalPlan) -> Option<LogicalPlan> {
         }
         _ => None,
     }
+}
+
+fn check_scalar_placement(expr: &Expr) -> Result<()> {
+    expr.apply(|expr| {
+        if expr.short_circuits()
+            || matches!(expr, Expr::Between(_) | Expr::InList(_) | Expr::Lambda(_))
+        {
+            // Deferring the row-count error cannot defer evaluation of the
+            // right relation, which may also fail.
+            let contains_scalar = expr.exists(|child| match child {
+                Expr::ScalarSubquery(subquery)
+                    if subquery.outer_ref_columns.is_empty() =>
+                {
+                    has_correlation(&subquery.subquery)
+                }
+                Expr::ScalarSubquery(_) => Ok(true),
+                _ => Ok(false),
+            })?;
+            if contains_scalar {
+                return not_impl_err!(
+                    "top-down decorrelation of a conditionally evaluated scalar subquery"
+                );
+            }
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(())
 }
 
 fn check_deterministic(plan: &LogicalPlan, consumer: &str) -> Result<()> {
@@ -913,6 +1031,17 @@ impl Rewriter {
             DependentConsumer::Exists(mark) => {
                 self.attach_exists(left, right, left_keys, right_domain.as_ref(), mark)?
             }
+            DependentConsumer::Scalar {
+                output,
+                cardinality,
+            } => attach_scalar(
+                left,
+                right,
+                left_keys,
+                right_domain.as_ref(),
+                output,
+                cardinality,
+            )?,
             DependentConsumer::Lateral {
                 join,
                 outer_references,
@@ -995,6 +1124,47 @@ impl Rewriter {
             .project(output)?
             .build()
     }
+}
+
+fn attach_scalar(
+    left: LogicalPlan,
+    right: LogicalPlan,
+    left_keys: Vec<Column>,
+    right_domain: Option<&Domain>,
+    output: Column,
+    cardinality: ScalarCardinality,
+) -> Result<LogicalPlan> {
+    let right_keys = right_domain
+        .into_iter()
+        .flat_map(|domain| domain.columns.values())
+        .cloned()
+        .collect::<Vec<_>>();
+    let (qualifier, field) = right.schema().qualified_field(0);
+    let value = Expr::Column(Column::new(qualifier.cloned(), field.name()));
+    let keys = right_keys.iter().cloned().map(Expr::Column);
+    let right = if matches!(cardinality, ScalarCardinality::MayReturnMany) {
+        let summary = scalar::summarize(value, field.data_type()).alias(output.name);
+        LogicalPlanBuilder::from(right)
+            .aggregate(keys, [summary])?
+            .build()?
+    } else {
+        LogicalPlanBuilder::from(right)
+            .project(keys.chain([value.alias(output.name)]))?
+            .build()?
+    };
+    let join_type = match cardinality {
+        ScalarCardinality::ExactlyOne => JoinType::Inner,
+        _ => JoinType::Left,
+    };
+    LogicalPlanBuilder::from(left)
+        .join_detailed(
+            right,
+            join_type,
+            (left_keys, right_keys),
+            None,
+            NullEquality::NullEqualsNull,
+        )?
+        .build()
 }
 
 fn bind_expressions(
@@ -1316,7 +1486,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_correlated_scalar_with_empty_summary() -> Result<()> {
+    fn binds_correlated_scalar_with_empty_summary() -> Result<()> {
         let inner = LogicalPlanBuilder::from(aliased_scan("i")?)
             .filter(col("i.key").eq(out_ref_col(DataType::Int32, "o.key")))?
             .project([col("i.key")])?
@@ -1329,9 +1499,11 @@ mod tests {
         let plan = LogicalPlanBuilder::from(aliased_scan("o")?)
             .project([scalar.alias("key")])?
             .build()?;
-        let error = lower(&plan).expect_err("scalar consumer is unsupported");
-        assert!(matches!(error, DataFusionError::NotImplemented(_)));
-        assert_contains!(error.to_string(), "ScalarSubquery");
+        let lowered = lower(&plan)?;
+        let join = dependent_input(&lowered);
+        assert!(matches!(join.consumer, DependentConsumer::Scalar { .. }));
+        assert_eq!(join.subquery.free_bindings.len(), 1);
+        assert!(lowered.free_bindings.is_empty());
         Ok(())
     }
 
