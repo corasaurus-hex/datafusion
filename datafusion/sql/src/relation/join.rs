@@ -28,8 +28,16 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             self.create_relation(t.relation, planner_context)?
         };
         let old_outer_from_schema = planner_context.outer_from_schema();
+        let top_down = !t.joins.is_empty()
+            && self
+                .context_provider
+                .options()
+                .optimizer
+                .enable_top_down_decorrelation;
         for join in t.joins {
-            planner_context.extend_outer_from_schema(left.schema())?;
+            if !top_down {
+                planner_context.extend_outer_from_schema(left.schema())?;
+            }
             left = self.parse_relation_join(left, join, planner_context)?;
         }
         planner_context.set_outer_from_schema(old_outer_from_schema);

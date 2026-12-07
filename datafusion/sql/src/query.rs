@@ -29,6 +29,16 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         // Each query has its own planner context, including CTEs that are visible within that query.
         // It also inherits the CTEs from the outer query by cloning the outer planner context.
         let mut query_plan_context = outer_planner_context.clone();
+        if self
+            .context_provider
+            .options()
+            .optimizer
+            .enable_top_down_decorrelation
+        {
+            // Preceding FROM items are local to this query. LATERAL has already
+            // pushed its inherited bindings onto the outer query stack.
+            query_plan_context.set_outer_from_schema(None);
+        }
         let planner_context = &mut query_plan_context;
 
         let Query {

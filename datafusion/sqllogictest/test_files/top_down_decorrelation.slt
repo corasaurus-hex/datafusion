@@ -280,6 +280,59 @@ WHERE EXISTS (
     JOIN LATERAL (SELECT EXISTS (SELECT 1 WHERE o.k = 2) AS keep) x ON x.keep
 );
 
+query error Ambiguous reference to unqualified field k
+SELECT g.k FROM (VALUES (1)) g(k)
+WHERE EXISTS (
+    SELECT 1 FROM (VALUES (2)) p(k), (VALUES (3)) m(k)
+    JOIN LATERAL (SELECT 1 WHERE k = 1) x ON true
+);
+
+query error Ambiguous reference to unqualified field k
+SELECT g.k FROM (VALUES (1)) g(k)
+WHERE EXISTS (
+    SELECT 1 FROM (VALUES (2)) p(k) CROSS JOIN (VALUES (3)) m(k)
+    WHERE EXISTS (SELECT 1 WHERE k = 1)
+);
+
+query II
+SELECT g.k, (SELECT k FROM (VALUES (2)) p(k) JOIN (VALUES (2)) m(k) USING (k)) AS v
+FROM (VALUES (1)) g(k);
+----
+1 2
+
+query error No field named g.k
+SELECT g.k FROM (VALUES (1)) g(k)
+WHERE EXISTS (
+    SELECT 1 FROM (VALUES (2)) g(z), (VALUES (3)) m(k)
+    JOIN LATERAL (SELECT 1 WHERE g.k = 1) x ON true
+);
+
+query I
+SELECT g.k FROM (VALUES (1)) g(k)
+WHERE EXISTS (
+    SELECT 1 FROM (VALUES (2)) g(k) RIGHT SEMI JOIN (VALUES (2)) m(z) ON g.k = m.z
+    JOIN LATERAL (SELECT 1 WHERE g.k = 1) x ON true
+);
+----
+1
+
+query II rowsort
+SELECT a.k, x.v
+FROM (VALUES (5)) p(k),
+    (VALUES (1), (2)) a(k) LEFT JOIN (VALUES (1)) b(k) ON a.k = b.k
+    JOIN LATERAL (SELECT b.k AS v) x ON true;
+----
+1 1
+2 NULL
+
+query II
+SELECT p.k, q.z FROM (VALUES (1)) p(k), (
+    SELECT x.z FROM (VALUES (2)) m(k)
+    JOIN LATERAL (SELECT k AS z) x ON true
+) q;
+----
+1 2
+
 query I
 SELECT g.k FROM (VALUES (1)) g(k)
 WHERE EXISTS (

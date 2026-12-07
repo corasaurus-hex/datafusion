@@ -253,7 +253,7 @@ pub struct PlannerContext {
     /// The queries schemas of outer query relations, used to resolve the outer referenced
     /// columns in subquery (recursive aware)
     outer_queries_schemas_stack: Vec<DFSchemaRef>,
-    lateral_join_inputs: HashMap<usize, DFSchemaRef>,
+    lateral_scopes: HashMap<usize, LateralScope>,
     /// The joined schemas of all FROM clauses planned so far. When planning LATERAL
     /// FROM clauses, this should become a suffix of the `outer_query_schema`.
     outer_from_schema: Option<DFSchemaRef>,
@@ -265,6 +265,12 @@ pub struct PlannerContext {
     set_expr_left_schema: Option<DFSchemaRef>,
     /// The parameters of all lambdas seen so far
     lambda_parameters: HashMap<String, FieldRef>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LateralScope {
+    preceding_columns: usize,
+    has_join_left: bool,
 }
 
 impl Default for PlannerContext {
@@ -280,7 +286,7 @@ impl PlannerContext {
             prepare_param_data_types: Arc::new(vec![]),
             ctes: HashMap::new(),
             outer_queries_schemas_stack: vec![],
-            lateral_join_inputs: HashMap::new(),
+            lateral_scopes: HashMap::new(),
             outer_from_schema: None,
             create_table_schema: None,
             set_expr_left_schema: None,
@@ -327,34 +333,70 @@ impl PlannerContext {
 
     pub(crate) fn append_lateral_scope(
         &mut self,
-        from: DFSchemaRef,
+        preceding_from: &DFSchemaRef,
         join_left: Option<&DFSchemaRef>,
-    ) {
-        if let Some(left) = join_left
-            && from
-                .iter()
-                .any(|field| !left.has_column(&Column::from(field)))
-        {
-            self.lateral_join_inputs
-                .insert(self.outer_queries_schemas_stack.len(), Arc::clone(left));
-        }
-        self.append_outer_query_schema(from);
+    ) -> Result<()> {
+        let preceding_columns = preceding_from.fields().len();
+        let schema = match join_left {
+            Some(left) if preceding_columns != 0 => Arc::new(preceding_from.join(left)?),
+            Some(left) => Arc::clone(left),
+            None => Arc::clone(preceding_from),
+        };
+        self.lateral_scopes.insert(
+            self.outer_queries_schemas_stack.len(),
+            LateralScope {
+                preceding_columns,
+                has_join_left: join_left.is_some(),
+            },
+        );
+        self.append_outer_query_schema(schema);
+        Ok(())
     }
 
-    pub(crate) fn check_outer_column(&self, depth: usize, column: &Column) -> Result<()> {
-        // Checking the scope that owned the SQL binding avoids rejecting an
-        // inner alias merely because an earlier FROM item has the same name.
-        let index = self.outer_queries_schemas_stack.len() - 1 - depth;
-        if self
-            .lateral_join_inputs
-            .get(&index)
-            .is_some_and(|left| !left.has_column(column))
-        {
-            return not_impl_err!(
-                "top-down decorrelation of LATERAL referencing preceding FROM column {column} outside the join's left input"
-            );
+    pub(crate) fn outer_column(
+        &self,
+        depth: usize,
+        qualifier: Option<&TableReference>,
+        field: &FieldRef,
+        top_down: bool,
+    ) -> Result<Expr> {
+        let column = Column::from((qualifier, field));
+        if top_down {
+            let index = self.outer_queries_schemas_stack.len() - 1 - depth;
+            let frame = &self.outer_queries_schemas_stack[index];
+            let lateral = self.lateral_scopes.get(&index);
+            const TARGET: &str = "datafusion::sql::outer_binding";
+            if lateral.is_some_and(|scope| scope.preceding_columns != 0)
+                || log::log_enabled!(target: TARGET, log::Level::Trace)
+            {
+                // The lookup returns a borrow of the selected entry in this frame.
+                // Equal fields can occur in different inputs.
+                let Some(slot) = frame
+                    .fields()
+                    .iter()
+                    .position(|candidate| std::ptr::eq(candidate, field))
+                else {
+                    return internal_err!(
+                        "resolved outer field {column} is absent from its scope"
+                    );
+                };
+                let preceding_from =
+                    lateral.is_some_and(|scope| slot < scope.preceding_columns);
+                log::trace!(target: TARGET, "depth={depth} slot={slot} role={} column={column}",
+                    match (lateral, preceding_from) {
+                        (_, true) => "preceding_from",
+                        (Some(_), false) => "lateral_left",
+                        (None, false) => "outer_query",
+                    },
+                );
+                if preceding_from && lateral.is_some_and(|scope| scope.has_join_left) {
+                    return not_impl_err!(
+                        "top-down decorrelation of LATERAL referencing preceding FROM column {column} outside the join's left input"
+                    );
+                }
+            }
         }
-        Ok(())
+        Ok(Expr::OuterReferenceColumn(Arc::clone(field), column))
     }
 
     /// The schema of the adjacent outer relation
@@ -365,7 +407,7 @@ impl PlannerContext {
     /// Remove the schema of the adjacent outer relation
     pub fn pop_outer_query_schema(&mut self) -> Option<DFSchemaRef> {
         let schema = self.outer_queries_schemas_stack.pop();
-        self.lateral_join_inputs
+        self.lateral_scopes
             .remove(&self.outer_queries_schemas_stack.len());
         schema
     }

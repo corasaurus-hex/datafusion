@@ -5,8 +5,9 @@
 use arrow::datatypes::FieldRef;
 use datafusion_common::datatype::DataTypeExt;
 use datafusion_common::{
-    Column, DFSchema, Result, Span, TableReference, assert_or_internal_err,
-    exec_datafusion_err, internal_err, not_impl_err, plan_datafusion_err, plan_err,
+    Column, DFSchema, DataFusionError, Result, SchemaError, Span, TableReference,
+    assert_or_internal_err, exec_datafusion_err, field_not_found, internal_err,
+    not_impl_err, plan_datafusion_err, plan_err,
 };
 use datafusion_expr::expr::LambdaVariable;
 use datafusion_expr::planner::PlannerResult;
@@ -60,10 +61,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 return Ok(Expr::LambdaVariable(lambda_var));
             }
 
-            // Check for qualified field with unqualified name
-            if let Ok((qualifier, _)) =
-                schema.qualified_field_with_unqualified_name(normalize_ident.as_str())
-            {
+            let local = schema.qualified_field_with_unqualified_name(&normalize_ident);
+            if let Ok((qualifier, _)) = local {
                 let mut column = Column::new(
                     qualifier.filter(|q| q.table() != UNNAMED_TABLE).cloned(),
                     normalize_ident,
@@ -76,15 +75,24 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 return Ok(Expr::Column(column));
             }
 
-            // Check the outer query schema
-            for (depth, outer) in planner_context.outer_schemas_iter().enumerate() {
-                if let Ok((qualifier, field)) =
-                    outer.qualified_field_with_unqualified_name(normalize_ident.as_str())
-                {
-                    // Found an exact match on a qualified name in the outer plan schema, so this is an outer reference column
-                    let column = Column::from((qualifier, field));
-                    planner_context.check_outer_column(depth, &column)?;
-                    return Ok(Expr::OuterReferenceColumn(Arc::clone(field), column));
+            let top_down = !planner_context.outer_queries_schemas().is_empty()
+                && self
+                    .context_provider
+                    .options()
+                    .optimizer
+                    .enable_top_down_decorrelation;
+            // Local ambiguity may be resolved by JOIN USING during normalization.
+            // It must not turn into a reference to an outer query.
+            if !top_down || local.as_ref().is_err_and(is_missing_field) {
+                for (depth, outer) in planner_context.outer_schemas_iter().enumerate() {
+                    match outer.qualified_field_with_unqualified_name(&normalize_ident) {
+                        Ok((qualifier, field)) => {
+                            return planner_context
+                                .outer_column(depth, qualifier, field, top_down);
+                        }
+                        Err(e) if top_down && !is_missing_field(&e) => return Err(e),
+                        Err(_) => {}
+                    }
                 }
             }
 
@@ -135,7 +143,13 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 .map(|id| self.ident_normalizer.normalize(id))
                 .collect::<Vec<_>>();
 
-            let search_result = search_dfschema(&ids, schema);
+            let top_down = !planner_context.outer_queries_schemas().is_empty()
+                && self
+                    .context_provider
+                    .options()
+                    .optimizer
+                    .enable_top_down_decorrelation;
+            let search_result = search_dfschema(&ids, schema, top_down)?;
             match search_result {
                 // Found matching field with spare identifier(s) for nested field(s) in structure
                 Some((field, qualifier, nested_names)) if !nested_names.is_empty() => {
@@ -176,7 +190,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                         for (depth, outer) in
                             planner_context.outer_schemas_iter().enumerate()
                         {
-                            let search_result = search_dfschema(&ids, outer);
+                            let search_result = search_dfschema(&ids, outer, top_down)?;
                             let result = match search_result {
                                 // Found matching field with spare identifier(s) for nested field(s) in structure
                                 Some((field, qualifier, nested_names))
@@ -191,13 +205,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                                 }
                                 // Found matching field with no spare identifier(s)
                                 Some((field, qualifier, _nested_names)) => {
-                                    // Found an exact match on a qualified name in the outer plan schema, so this is an outer reference column
-                                    let column = Column::from((qualifier, field));
-                                    planner_context.check_outer_column(depth, &column)?;
-                                    Ok(Expr::OuterReferenceColumn(
-                                        Arc::clone(field),
-                                        column,
-                                    ))
+                                    planner_context
+                                        .outer_column(depth, qualifier, field, top_down)
                                 }
                                 // Found no matching field, will return a default
                                 None => continue,
@@ -297,20 +306,63 @@ fn form_identifier(idents: &[String]) -> Result<(Option<TableReference>, &String
     }
 }
 
-fn search_dfschema<'ids, 'schema>(
-    ids: &'ids [String],
-    schema: &'schema DFSchema,
-) -> Option<(
+fn is_missing_field(error: &DataFusionError) -> bool {
+    matches!(
+        error,
+        DataFusionError::SchemaError(error, _)
+            if matches!(error.as_ref(), SchemaError::FieldNotFound { .. })
+    )
+}
+
+type IdentifierMatch<'ids, 'schema> = (
     &'schema FieldRef,
     Option<&'schema TableReference>,
     &'ids [String],
-)> {
-    generate_schema_search_terms(ids).find_map(|(qualifier, column, nested_names)| {
-        let qualifier_and_field = schema
-            .qualified_field_with_name(qualifier.as_ref(), column)
-            .ok();
-        qualifier_and_field.map(|(qualifier, field)| (field, qualifier, nested_names))
-    })
+);
+
+fn search_dfschema<'ids, 'schema>(
+    ids: &'ids [String],
+    schema: &'schema DFSchema,
+    correlated_scope: bool,
+) -> Result<Option<IdentifierMatch<'ids, 'schema>>> {
+    let mut shadowed_column = None;
+    for (qualifier, name, nested_names) in generate_schema_search_terms(ids) {
+        if let Some(qualifier) = &qualifier
+            && correlated_scope
+        {
+            let mut matches = schema
+                .qualified_fields_with_unqualified_name(name)
+                .into_iter()
+                .filter(|(q, _)| q.is_some_and(|q| qualifier.resolved_eq(q)));
+            if let Some((q, field)) = matches.next() {
+                if matches.next().is_some() {
+                    return plan_err!(
+                        "ambiguous reference to qualified field {qualifier}.{name}"
+                    );
+                }
+                return Ok(Some((field, q, nested_names)));
+            }
+            if shadowed_column.is_none()
+                && schema
+                    .iter()
+                    .any(|(q, _)| q.is_some_and(|q| qualifier.resolved_eq(q)))
+            {
+                shadowed_column = Some((qualifier.clone(), name));
+            }
+        } else {
+            match schema.qualified_field_with_name(qualifier.as_ref(), name) {
+                Ok((qualifier, field)) => {
+                    return Ok(Some((field, qualifier, nested_names)));
+                }
+                Err(e) if correlated_scope && !is_missing_field(&e) => return Err(e),
+                Err(_) => {}
+            }
+        }
+    }
+    if let Some((qualifier, name)) = shadowed_column {
+        return Err(field_not_found(Some(qualifier), name, schema));
+    }
+    Ok(None)
 }
 
 // Possibilities we search with, in order from top to bottom for each len:

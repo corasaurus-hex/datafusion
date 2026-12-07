@@ -308,14 +308,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         planner_context: &mut PlannerContext,
         join_left_schema: Option<&DFSchemaRef>,
     ) -> Result<LogicalPlan> {
-        // At this point for a syntactically valid query the outer_from_schema is
-        // guaranteed to be set, so the `.unwrap()` call will never panic. This
-        // is the case because we only call this method for lateral table
-        // factors, and those can never be the first factor in a FROM list. This
-        // means we arrived here through the `for` loop in `plan_from_tables` or
-        // the `for` loop in `plan_table_with_joins`.
         let old_from_schema = planner_context
-            .set_outer_from_schema(None)
+            .outer_from_schema()
             .unwrap_or_else(|| Arc::new(DFSchema::empty()));
         let top_down = self
             .context_provider
@@ -326,8 +320,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         if top_down {
             // The lowered LATERAL join sees its immediate left input and query
             // ancestors in separate scopes.
-            planner_context
-                .append_lateral_scope(Arc::clone(&old_from_schema), join_left_schema);
+            planner_context.append_lateral_scope(&old_from_schema, join_left_schema)?;
         } else {
             outer_query_schema = planner_context.pop_outer_query_schema();
             let new_query_schema = match outer_query_schema {
@@ -341,13 +334,14 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             planner_context.append_outer_query_schema(new_query_schema);
         }
 
+        planner_context.set_outer_from_schema(None);
         let plan = self.create_relation(subquery, planner_context);
 
-        planner_context.pop_outer_query_schema();
+        let lateral_schema = planner_context.pop_outer_query_schema();
         if let Some(schema) = outer_query_schema {
             planner_context.append_outer_query_schema(schema);
         }
-        planner_context.set_outer_from_schema(Some(Arc::clone(&old_from_schema)));
+        planner_context.set_outer_from_schema(Some(old_from_schema));
         let plan = plan?;
         let outer_ref_columns = plan.all_out_ref_exprs();
 
@@ -360,7 +354,9 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                         expr.apply(|expr| {
                             Ok(match expr {
                                 Expr::OuterReferenceColumn(_, column)
-                                    if old_from_schema.has_column(column) =>
+                                    if lateral_schema.as_ref().is_some_and(
+                                        |schema| schema.has_column(column),
+                                    ) =>
                                 {
                                     TreeNodeRecursion::Stop
                                 }
