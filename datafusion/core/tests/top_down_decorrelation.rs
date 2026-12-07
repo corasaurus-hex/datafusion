@@ -1006,3 +1006,94 @@ async fn sort_fetch_uses_binding_partitions() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn set_operations_match_per_binding_bags() -> Result<()> {
+    let ctx =
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
+    for sql in [
+        "SET datafusion.optimizer.enable_top_down_decorrelation = true",
+        "CREATE TABLE set_keys(k INT) AS VALUES (1), (1), (2), (3), (NULL)",
+        "CREATE TABLE set_left(k INT, v INT, p INT) AS VALUES
+            (1, 7, 4), (1, 7, 4), (1, 7, 4), (1, 7, NULL),
+            (1, NULL, 4), (1, NULL, 4),
+            (2, 7, 4), (2, 7, 4), (2, NULL, 4), (NULL, 7, 4), (NULL, NULL, NULL)",
+        "CREATE TABLE set_right(k INT, w INT, q INT) AS VALUES
+            (1, 7, 4), (1, NULL, 4), (1, 9, 5),
+            (2, 8, 4), (2, NULL, 4), (2, NULL, 4), (NULL, 7, 4), (NULL, 7, 4)",
+    ] {
+        query_rows(&ctx, sql, &[]).await?;
+    }
+
+    let left = "SELECT l.v, l.p FROM set_left l WHERE l.k IS NOT DISTINCT FROM $1";
+    let right = "SELECT r.w, r.q FROM set_right r WHERE r.k IS NOT DISTINCT FROM $1";
+    for (operation, distinct_left) in [
+        ("DISTINCT", true),
+        ("UNION", false),
+        ("UNION ALL", false),
+        ("INTERSECT", false),
+        ("EXCEPT", false),
+        ("INTERSECT ALL", true),
+        ("EXCEPT ALL", true),
+    ] {
+        let left = if distinct_left {
+            left.replace("SELECT", "SELECT DISTINCT")
+        } else {
+            left.to_owned()
+        };
+        let inner = if operation == "DISTINCT" {
+            left.clone()
+        } else {
+            format!("{left} {operation} {right}")
+        };
+        let sql = format!(
+            "SELECT o.k, x.v, x.p FROM set_keys o CROSS JOIN LATERAL ({}) x",
+            inner.replace("$1", "o.k")
+        );
+        let query = ctx.sql(&sql).await?;
+        let schema = query.schema().clone();
+        let optimized = query.clone().into_optimized_plan()?;
+        assert!(optimized.schema().iter().eq(schema.iter()), "{operation}");
+        optimized.apply_with_subqueries(|plan| {
+            assert!(!plan.contains_outer_reference());
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        let mut expected = Vec::new();
+        for key in query_rows(&ctx, "SELECT k FROM set_keys", &[]).await? {
+            let left_rows = query_rows(&ctx, &left, &key).await?;
+            let mut right_rows = query_rows(&ctx, right, &key).await?;
+            let mut rows = Vec::new();
+            for row in left_rows {
+                let matching = right_rows.iter().position(|right| *right == row);
+                let keep = match operation {
+                    "INTERSECT ALL" | "EXCEPT ALL" => {
+                        if let Some(index) = matching {
+                            right_rows.swap_remove(index);
+                        }
+                        matching.is_some() == (operation == "INTERSECT ALL")
+                    }
+                    "INTERSECT" => matching.is_some(),
+                    "EXCEPT" => matching.is_none(),
+                    _ => true,
+                };
+                if keep && (operation.ends_with(" ALL") || !rows.contains(&row)) {
+                    rows.push(row);
+                }
+            }
+            for row in right_rows {
+                if operation == "UNION ALL"
+                    || (operation == "UNION" && !rows.contains(&row))
+                {
+                    rows.push(row);
+                }
+            }
+            expected.extend(rows.into_iter().map(|row| {
+                let mut result = key.clone();
+                result.extend(row);
+                result
+            }));
+        }
+        assert_row_bag(dataframe_rows(query).await?, &expected);
+    }
+    Ok(())
+}

@@ -6,6 +6,7 @@ mod grouping_sets;
 mod ordered;
 mod quantified;
 mod scalar;
+mod sets;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Not;
@@ -21,10 +22,10 @@ use datafusion_common::{
     internal_datafusion_err, internal_err, not_impl_err, plan_err,
 };
 use datafusion_expr::{
-    Aggregate, Expr, ExprSchemable, Join, JoinConstraint, JoinType, LogicalPlan,
-    LogicalPlanBuilder, MaterializedCteBuilder, Operator as BinaryOperator, Subquery,
-    SubqueryAlias, binary_expr, case, expr::SetQuantifier, expr_rewriter::NamePreserver,
-    lit, logical_plan::FetchType, when,
+    Aggregate, Distinct, Expr, ExprSchemable, Join, JoinConstraint, JoinType,
+    LogicalPlan, LogicalPlanBuilder, MaterializedCteBuilder, Operator as BinaryOperator,
+    Subquery, SubqueryAlias, binary_expr, case, expr::SetQuantifier,
+    expr_rewriter::NamePreserver, lit, logical_plan::FetchType, when,
 };
 
 use crate::analyzer::AnalyzerRule;
@@ -349,7 +350,7 @@ impl Lowerer {
                         plan.display()
                     );
                 }
-                check_deterministic(&subquery.subquery, consumer)?;
+                check_dependent_body(&subquery.subquery, consumer, true)?;
                 let outer = inputs.remove(0);
                 let (join, replacement) = match &expr {
                     Expr::Exists(exists) => {
@@ -440,8 +441,8 @@ impl Lowerer {
             }
             let right = inputs.pop().expect("join has a right input");
             let left = inputs.pop().expect("join has a left input");
-            if !right.free_bindings.is_empty() {
-                check_deterministic(&body, "LATERAL")?;
+            if !right.is_ordinary() {
+                check_dependent_body(&body, "LATERAL", !right.free_bindings.is_empty())?;
             }
             return Ok(LoweredPlan::dependent_join(
                 left,
@@ -701,8 +702,20 @@ fn supports_null_equal_identity(data_type: &DataType) -> bool {
     )
 }
 
-fn check_deterministic(plan: &LogicalPlan, consumer: &str) -> Result<()> {
+fn check_dependent_body(
+    plan: &LogicalPlan,
+    consumer: &str,
+    check_determinism: bool,
+) -> Result<()> {
     plan.apply_with_subqueries(|plan| {
+        if let LogicalPlan::Join(join) = plan
+            && sets::is_set_membership_shape(join)
+        {
+            sets::check_set_membership(join)?;
+        }
+        if !check_determinism {
+            return Ok(TreeNodeRecursion::Continue);
+        }
         if matches!(plan, LogicalPlan::Extension(_)) {
             return not_impl_err!("top-down decorrelation of an extension in {consumer}");
         }
@@ -784,6 +797,12 @@ impl Rewriter {
             inputs,
             outer_references,
         } = operator;
+        if let LogicalPlan::Join(join) = &plan
+            && matches!(join.join_type, JoinType::LeftSemi | JoinType::LeftAnti)
+            && (domain.is_some() || sets::is_set_membership_shape(join))
+        {
+            sets::check_set_membership(join)?;
+        }
         if let (LogicalPlan::Join(join), Some(domain)) = (&plan, domain) {
             let [left, right] = inputs.try_into().expect("join has two inputs");
             return self.rewrite_binary_join(
@@ -801,6 +820,9 @@ impl Rewriter {
         }
         if let Some(domain) = domain {
             match &plan {
+                LogicalPlan::Union(union) => {
+                    return self.rewrite_union(union, inputs, domain);
+                }
                 LogicalPlan::Window(window) => {
                     let [input] = inputs.try_into().expect("window has one input");
                     let expressions =
@@ -824,6 +846,7 @@ impl Rewriter {
             && !matches!(
                 plan,
                 LogicalPlan::Projection(_)
+                    | LogicalPlan::Distinct(Distinct::All(_))
                     | LogicalPlan::Sort(_)
                     | LogicalPlan::Filter(_)
                     | LogicalPlan::SubqueryAlias(_)
@@ -1033,7 +1056,9 @@ impl Rewriter {
         // side has no match for that binding.
         let (bind_left, bind_right) = match join.join_type {
             JoinType::Inner => (left_depends || !right_depends, right_depends),
-            JoinType::Left => (true, right_depends),
+            JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti => {
+                (true, right_depends)
+            }
             JoinType::Right => (left_depends, true),
             other => return not_impl_err!("top-down decorrelation through {other} Join"),
         };

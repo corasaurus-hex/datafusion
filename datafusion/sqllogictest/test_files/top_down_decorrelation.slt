@@ -866,3 +866,206 @@ SELECT (
 
 statement ok
 RESET datafusion.optimizer.enable_top_down_decorrelation;
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+statement ok
+CREATE TABLE set_keys(k INT) AS VALUES (1), (1), (2), (3), (NULL);
+
+statement ok
+CREATE TABLE set_left(k INT, v INT) AS VALUES
+    (1, 7), (1, 7), (1, 7), (1, 8), (1, NULL), (1, NULL),
+    (2, 7), (2, 7), (2, NULL), (NULL, 7), (NULL, NULL);
+
+statement ok
+CREATE TABLE set_right(k INT, w INT) AS VALUES
+    (1, 7), (1, NULL), (1, 9),
+    (2, 8), (2, NULL), (2, NULL), (NULL, 7), (NULL, 7);
+
+query II rowsort
+SELECT o.k, x.v FROM set_keys o CROSS JOIN LATERAL (
+    SELECT DISTINCT l.v FROM set_left l WHERE l.k IS NOT DISTINCT FROM o.k
+) x;
+----
+1 7
+1 7
+1 8
+1 8
+1 NULL
+1 NULL
+2 7
+2 NULL
+NULL 7
+NULL NULL
+
+query II rowsort
+SELECT o.k, x.v FROM set_keys o CROSS JOIN LATERAL (
+    SELECT l.v FROM set_left l WHERE l.k IS NOT DISTINCT FROM o.k
+    UNION
+    SELECT r.w FROM set_right r WHERE r.k IS NOT DISTINCT FROM o.k
+) x;
+----
+1 7
+1 7
+1 8
+1 8
+1 9
+1 9
+1 NULL
+1 NULL
+2 7
+2 8
+2 NULL
+NULL 7
+NULL NULL
+
+query III rowsort
+SELECT o.k, x.v, count(*) FROM set_keys o CROSS JOIN LATERAL (
+    SELECT l.v FROM set_left l WHERE l.k IS NOT DISTINCT FROM o.k
+    UNION ALL
+    SELECT r.w FROM set_right r WHERE r.k IS NOT DISTINCT FROM o.k
+) x GROUP BY o.k, x.v;
+----
+1 7 8
+1 8 2
+1 9 2
+1 NULL 6
+2 7 2
+2 8 1
+2 NULL 3
+NULL 7 3
+NULL NULL 1
+
+query II rowsort
+SELECT o.k, x.v FROM set_keys o CROSS JOIN LATERAL (
+    SELECT l.v FROM set_left l WHERE l.k IS NOT DISTINCT FROM o.k
+    INTERSECT
+    SELECT r.w FROM set_right r WHERE r.k IS NOT DISTINCT FROM o.k
+) x;
+----
+1 7
+1 7
+1 NULL
+1 NULL
+2 NULL
+NULL 7
+
+query II rowsort
+SELECT o.k, x.v FROM set_keys o CROSS JOIN LATERAL (
+    SELECT l.v FROM set_left l WHERE l.k IS NOT DISTINCT FROM o.k
+    EXCEPT
+    SELECT r.w FROM set_right r WHERE r.k IS NOT DISTINCT FROM o.k
+) x;
+----
+1 8
+1 8
+2 7
+NULL NULL
+
+query error top-down decorrelation of INTERSECT ALL without a DISTINCT left input requires occurrence matching
+SELECT o.k, x.v FROM set_keys o CROSS JOIN LATERAL (
+    SELECT l.v FROM set_left l WHERE l.k IS NOT DISTINCT FROM o.k
+    INTERSECT ALL
+    SELECT r.w FROM set_right r WHERE r.k IS NOT DISTINCT FROM o.k
+) x;
+
+query error top-down decorrelation of EXCEPT ALL without a DISTINCT left input requires occurrence matching
+SELECT o.k, x.v FROM set_keys o CROSS JOIN LATERAL (
+    SELECT l.v FROM set_left l WHERE l.k IS NOT DISTINCT FROM o.k
+    EXCEPT ALL
+    SELECT r.w FROM set_right r WHERE r.k IS NOT DISTINCT FROM o.k
+) x;
+
+query II rowsort
+SELECT o.k, x.v FROM set_keys o CROSS JOIN LATERAL (
+    SELECT DISTINCT l.v FROM set_left l WHERE l.k IS NOT DISTINCT FROM o.k
+    EXCEPT ALL
+    SELECT r.w FROM set_right r WHERE r.k IS NOT DISTINCT FROM o.k
+) x;
+----
+1 8
+1 8
+2 7
+NULL NULL
+
+query error top-down decorrelation of INTERSECT requires full row keys of supported identical types without join casts
+SELECT o.k, x.v FROM set_keys o CROSS JOIN LATERAL (
+    SELECT l.v FROM set_left l WHERE l.k IS NOT DISTINCT FROM o.k
+    INTERSECT DISTINCT
+    SELECT CAST(r.w AS BIGINT) AS w FROM set_right r WHERE r.k IS NOT DISTINCT FROM o.k
+) x;
+
+query II rowsort
+SELECT o.k, x.v FROM set_keys o CROSS JOIN LATERAL (
+    (SELECT l.v FROM set_left l WHERE l.k IS NOT DISTINCT FROM o.k
+     ORDER BY l.v DESC NULLS LAST LIMIT 1)
+    UNION ALL
+    SELECT CAST(100 AS BIGINT)
+) x;
+----
+1 100
+1 100
+1 8
+1 8
+2 100
+2 7
+3 100
+NULL 100
+NULL 7
+
+query III rowsort
+SELECT o.a, o.b, x.v
+FROM (VALUES (1, 1), (1, 2), (2, 1), (2, 2), (NULL, NULL)) o(a, b)
+CROSS JOIN LATERAL (
+    SELECT l.v FROM set_left l WHERE l.k IS NOT DISTINCT FROM o.a
+    EXCEPT
+    SELECT r.w FROM set_right r WHERE r.k IS NOT DISTINCT FROM o.b
+) x;
+----
+1 1 8
+1 2 7
+2 2 7
+NULL NULL NULL
+
+query II rowsort
+SELECT o.k, x.v FROM set_keys o CROSS JOIN LATERAL (
+    SELECT CAST(7 AS INT) AS v
+    EXCEPT
+    SELECT r.w FROM set_right r WHERE r.k IS NOT DISTINCT FROM o.k
+) x;
+----
+2 7
+3 7
+
+query error top-down decorrelation of EXCEPT ALL without a DISTINCT left input requires occurrence matching
+SELECT o.k FROM set_keys o WHERE EXISTS (
+    SELECT 1 FROM ((VALUES (1), (1)) EXCEPT ALL (VALUES (1))) s(v)
+    WHERE s.v = o.k
+);
+
+query III rowsort
+SELECT o.k, x.v, x.src FROM set_keys o CROSS JOIN LATERAL (
+    SELECT CAST(7 AS INT) AS v, CAST(10 AS INT) AS src
+    UNION ALL BY NAME
+    SELECT r.w AS v FROM set_right r
+    WHERE r.k IS NOT DISTINCT FROM o.k AND r.w = 9
+) x;
+----
+1 7 10
+1 7 10
+1 9 NULL
+1 9 NULL
+2 7 10
+3 7 10
+NULL 7 10
+
+query I rowsort
+VALUES (7), (7), (9) EXCEPT ALL VALUES (10);
+----
+7
+7
+9
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
