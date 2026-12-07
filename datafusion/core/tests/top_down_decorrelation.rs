@@ -5,12 +5,14 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::array::{ArrayRef, AsArray};
+use datafusion::arrow::datatypes::{DataType, Int64Type};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{Result, ScalarValue};
+use datafusion::common::{Result, ScalarValue, exec_err};
 use datafusion::dataframe::DataFrame;
 use datafusion::logical_expr::{
-    Distinct, Expr, JoinType, LogicalPlan, MaterializedCtePlan, Volatility, create_udf,
+    Accumulator, Distinct, Expr, JoinType, LogicalPlan, MaterializedCtePlan, Volatility,
+    create_udaf, create_udf,
 };
 use datafusion::prelude::{SessionConfig, SessionContext};
 
@@ -422,5 +424,195 @@ async fn ordinary_outer_joins_match_reference() -> Result<()> {
         assert_row_bag(query_rows(&ctx, &sql, &[]).await?, &expected);
     }
 
+    Ok(())
+}
+
+async fn aggregate_context() -> Result<SessionContext> {
+    let ctx = SessionContext::new();
+    for sql in [
+        "SET datafusion.optimizer.enable_top_down_decorrelation = true",
+        "CREATE TABLE aggregate_keys(k INT, cutoff INT) AS
+         VALUES (1, 2), (1, 2), (2, 1), (3, 0), (4, 1), (NULL, 1), (NULL, 1)",
+        "CREATE TABLE aggregate_rows(k INT, v INT, keep BOOLEAN) AS
+         VALUES (1, 7, true), (1, 7, true), (1, NULL, true), (1, 9, false),
+                (2, NULL, true), (NULL, 5, true)",
+    ] {
+        query_rows(&ctx, sql, &[]).await?;
+    }
+    Ok(ctx)
+}
+
+#[tokio::test]
+async fn aggregate_exists_matches_reference() -> Result<()> {
+    let ctx = aggregate_context().await?;
+    let outer = "SELECT k, cutoff FROM aggregate_keys";
+    for clause in [
+        "",
+        "HAVING count(*) = 0",
+        "HAVING count(v) < count(*) AND min(v) IS NULL",
+        "GROUP BY v",
+        "GROUP BY v HAVING count(*) >= $2",
+    ] {
+        let reference = format!(
+            "SELECT count(*) FROM aggregate_rows WHERE k IS NOT DISTINCT FROM $1
+             {clause}"
+        );
+        let subquery = reference.replace("$1", "o.k").replace("$2", "o.cutoff");
+        let sql =
+            format!("SELECT o.k, o.cutoff FROM ({outer}) o WHERE EXISTS ({subquery})");
+        let expected = reference_exists(&ctx, outer, &reference).await?;
+        assert_row_bag(query_rows(&ctx, &sql, &[]).await?, &expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn aggregate_lateral_matches_reference() -> Result<()> {
+    let ctx = aggregate_context().await?;
+    let outer = "SELECT k, cutoff FROM aggregate_keys";
+    let aggregate = "SELECT count(*) AS n, count(v) AS present, min(v) AS smallest,
+                            sum(DISTINCT v) FILTER (WHERE keep) AS total
+                     FROM aggregate_rows WHERE k IS NOT DISTINCT FROM $1";
+    for (clause, kind, on) in [
+        ("", "INNER", "true"),
+        ("GROUP BY v", "LEFT", "true"),
+        ("HAVING count(*) >= $2", "LEFT", "x.smallest < 8 OR x.n = 0"),
+    ] {
+        let subquery = format!("{aggregate} {clause}")
+            .replace("$1", "o.k")
+            .replace("$2", "o.cutoff");
+        let sql = format!(
+            "SELECT o.k, o.cutoff, x.n, x.present, x.smallest, x.total
+             FROM ({outer}) o {kind} JOIN LATERAL ({subquery}) x ON {on}"
+        );
+        let reference = format!("SELECT * FROM ({aggregate} {clause}) x WHERE {on}");
+        let mut expected = Vec::new();
+        for outer in query_rows(&ctx, outer, &[]).await? {
+            let matches = query_rows(&ctx, &reference, &outer).await?;
+            if matches.is_empty() && kind == "LEFT" {
+                let mut row = outer.clone();
+                row.extend([
+                    ScalarValue::Int64(None),
+                    ScalarValue::Int64(None),
+                    ScalarValue::Int32(None),
+                    ScalarValue::Int64(None),
+                ]);
+                expected.push(row);
+            }
+            for matched in matches {
+                let mut row = outer.clone();
+                row.extend(matched);
+                expected.push(row);
+            }
+        }
+        let query = ctx.sql(&sql).await?;
+        let plan = query.clone().into_optimized_plan()?;
+        assert!(plan.schema().iter().eq(query.schema().iter()));
+        assert_row_bag(dataframe_rows(query).await?, &expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn lossy_cast_aggregate_matches_reference() -> Result<()> {
+    let ctx = SessionContext::new();
+    for sql in [
+        "SET datafusion.optimizer.enable_top_down_decorrelation = true",
+        "CREATE TABLE days(d DATE) AS
+         VALUES (DATE '2024-01-01'), (DATE '2024-01-01'), (DATE '2024-01-02'), (NULL)",
+        "CREATE TABLE events(ts TIMESTAMP, v INT) AS
+         VALUES (TIMESTAMP '2024-01-01 02:00:00', 3),
+                (TIMESTAMP '2024-01-01 22:00:00', 7), (NULL, 9)",
+    ] {
+        query_rows(&ctx, sql, &[]).await?;
+    }
+    let aggregate =
+        "SELECT count(*) AS n, sum(v) AS total FROM events WHERE CAST(ts AS DATE) =";
+    let reference = format!("{aggregate} $1");
+    let sql = format!(
+        "SELECT o.d, x.n, x.total FROM days o CROSS JOIN LATERAL ({aggregate} o.d) x"
+    );
+    let mut expected = Vec::new();
+    for outer in query_rows(&ctx, "SELECT d FROM days", &[]).await? {
+        for matched in query_rows(&ctx, &reference, &outer).await? {
+            let mut row = outer.clone();
+            row.extend(matched);
+            expected.push(row);
+        }
+    }
+    assert_row_bag(query_rows(&ctx, &sql, &[]).await?, &expected);
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+struct NonemptyCount(i64);
+
+impl Accumulator for NonemptyCount {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        self.0 += values[0].len() as i64;
+        Ok(())
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        self.0 += states[0]
+            .as_primitive::<Int64Type>()
+            .values()
+            .iter()
+            .sum::<i64>();
+        Ok(())
+    }
+
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        Ok(vec![ScalarValue::from(self.0)])
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        if self.0 == 0 {
+            return exec_err!("nonempty_count received no rows");
+        }
+        Ok(ScalarValue::from(self.0))
+    }
+
+    fn size(&self) -> usize {
+        size_of::<Self>()
+    }
+}
+
+#[tokio::test]
+async fn aggregate_never_evaluates_an_unused_empty_group() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.register_udaf(create_udaf(
+        "nonempty_count",
+        vec![DataType::Int64],
+        Arc::new(DataType::Int64),
+        Volatility::Immutable,
+        Arc::new(|_| Ok(Box::<NonemptyCount>::default())),
+        Arc::new(vec![DataType::Int64]),
+    ));
+    for sql in [
+        "SET datafusion.optimizer.enable_top_down_decorrelation = true",
+        "CREATE TABLE matched_keys AS SELECT value AS k FROM generate_series(1, 8)",
+    ] {
+        query_rows(&ctx, sql, &[]).await?;
+    }
+    let reference = "SELECT nonempty_count(k) FROM matched_keys WHERE k = $1";
+    let mut expected = Vec::new();
+    for outer in query_rows(&ctx, "SELECT k FROM matched_keys", &[]).await? {
+        let mut row = outer.clone();
+        row.extend(query_rows(&ctx, reference, &outer).await?.remove(0));
+        expected.push(row);
+    }
+    let sql = "SELECT o.k, x.n FROM matched_keys o CROSS JOIN LATERAL (
+                   SELECT nonempty_count(i.k) AS n FROM matched_keys i WHERE i.k = o.k
+               ) x";
+    assert_row_bag(query_rows(&ctx, sql, &[]).await?, &expected);
+    let missing = sql.replace("i.k = o.k", "i.k = o.k + 100");
+    let error = query_rows(&ctx, &missing, &[]).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("nonempty_count received no rows"),
+        "{error}"
+    );
     Ok(())
 }

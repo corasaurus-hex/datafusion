@@ -16,9 +16,9 @@ use datafusion_common::{
     internal_datafusion_err, internal_err, not_impl_err, plan_err,
 };
 use datafusion_expr::{
-    Expr, Join, JoinConstraint, JoinType, LogicalPlan, LogicalPlanBuilder,
+    Aggregate, Expr, Join, JoinConstraint, JoinType, LogicalPlan, LogicalPlanBuilder,
     MaterializedCteBuilder, Operator as BinaryOperator, Subquery, SubqueryAlias,
-    binary_expr, lit,
+    binary_expr, expr_rewriter::NamePreserver, lit, when,
 };
 
 use crate::analyzer::AnalyzerRule;
@@ -530,6 +530,11 @@ impl Rewriter {
                 domain,
             );
         }
+        if let (LogicalPlan::Aggregate(aggregate), Some(domain)) = (&plan, domain) {
+            let [input] = inputs.try_into().expect("aggregate has one input");
+            let expressions = bind_expressions(&plan, &outer_references, Some(domain))?;
+            return self.rewrite_aggregate(aggregate, input, expressions, domain);
+        }
         if domain.is_some()
             && !matches!(
                 plan,
@@ -588,6 +593,155 @@ impl Rewriter {
             }
             _ => plan.with_new_exprs(expressions, inputs),
         }
+    }
+
+    fn rewrite_aggregate(
+        &mut self,
+        aggregate: &Aggregate,
+        input: LoweredPlan,
+        expressions: Vec<Expr>,
+        domain: &Domain,
+    ) -> Result<LogicalPlan> {
+        if matches!(aggregate.group_expr.as_slice(), [Expr::GroupingSet(_)]) {
+            return not_impl_err!("top-down decorrelation through grouping sets");
+        }
+        let group_count = aggregate.group_expr.len();
+        let columns = aggregate.schema.columns();
+        let expressions = expressions
+            .into_iter()
+            .zip(&columns)
+            .map(|(expr, column)| {
+                if expr.qualified_name() == (column.relation.clone(), column.name.clone())
+                {
+                    expr
+                } else {
+                    expr.alias_qualified(column.relation.clone(), &column.name)
+                }
+            })
+            .collect::<Vec<_>>();
+
+        let input = self.rewrite(input, Some(domain))?;
+        let (group_expr, aggr_expr) = expressions.split_at(group_count);
+        let keys = domain.columns.values().cloned().collect::<Vec<_>>();
+        let groups = group_expr
+            .iter()
+            .cloned()
+            .chain(keys.iter().cloned().map(Expr::Column))
+            .collect();
+        let (input, aggr_expr) = if group_count == 0 {
+            self.retain_empty_aggregate_groups(input, aggr_expr.to_vec(), domain, &keys)?
+        } else {
+            (input, aggr_expr.to_vec())
+        };
+        let result = LogicalPlan::Aggregate(Aggregate::try_new(
+            Arc::new(input),
+            groups,
+            aggr_expr,
+        )?);
+        let output = columns.into_iter().chain(keys).map(Expr::Column);
+        let result = LogicalPlanBuilder::from(result).project(output)?.build()?;
+        if !result
+            .schema()
+            .iter()
+            .take(aggregate.schema.fields().len())
+            .eq(aggregate.schema.iter())
+        {
+            return not_impl_err!(
+                "top-down decorrelation changed an aggregate output field"
+            );
+        }
+        Ok(result)
+    }
+
+    fn retain_empty_aggregate_groups(
+        &mut self,
+        input: LogicalPlan,
+        aggr_expr: Vec<Expr>,
+        domain: &Domain,
+        keys: &[Column],
+    ) -> Result<(LogicalPlan, Vec<Expr>)> {
+        let marker = self.new_name("aggregate_input");
+        let actual_columns = input.schema().columns();
+        let actual = LogicalPlanBuilder::from(input)
+            .project(
+                actual_columns
+                    .iter()
+                    .cloned()
+                    .map(Expr::Column)
+                    .chain([lit(true).alias(&marker)]),
+            )?
+            .build()?;
+        let left_keys = self
+            .new_binding_columns(domain.columns.keys().copied())
+            .into_values()
+            .collect::<Vec<_>>();
+        let all_keys = LogicalPlanBuilder::from(domain.plan.clone())
+            .project(keys.iter().zip(&left_keys).map(|(source, target)| {
+                Expr::Column(source.clone()).alias(&target.name)
+            }))?
+            .build()?;
+        let input =
+            LogicalPlanBuilder::from(all_keys)
+                .join_detailed(
+                    actual,
+                    JoinType::Left,
+                    (left_keys.clone(), keys.to_vec()),
+                    None,
+                    NullEquality::NullEqualsNull,
+                )?
+                .project(
+                    actual_columns
+                        .into_iter()
+                        .filter(|column| !keys.contains(column))
+                        .map(Expr::Column)
+                        .chain(left_keys.into_iter().zip(keys).map(|(source, target)| {
+                            Expr::Column(source).alias(&target.name)
+                        }))
+                        .chain([Expr::Column(Column::new_unqualified(&marker))]),
+                )?
+                .build()?;
+
+        // Keep a group for a missing binding without passing the padding row
+        // to an accumulator or evaluating an original filter on it.
+        let present = Expr::Column(Column::new_unqualified(marker)).is_not_null();
+        let names = NamePreserver::new_for_projection();
+        let aggr_expr = aggr_expr
+            .into_iter()
+            .map(|expr| {
+                let name = names.save(&expr);
+                let expr = expr
+                    .transform_down(|mut expr| {
+                        let Expr::AggregateFunction(aggregate) = &mut expr else {
+                            return Ok(Transformed::no(expr));
+                        };
+                        let filter = match aggregate.params.filter.take() {
+                            Some(filter) => {
+                                when(present.clone(), *filter).otherwise(lit(false))?
+                            }
+                            None => present.clone(),
+                        };
+                        aggregate.params.filter = Some(Box::new(filter));
+                        // A physical sort can evaluate ordering keys before the filter.
+                        // Keep matching arguments equal for DISTINCT aggregates.
+                        for sort in &mut aggregate.params.order_by {
+                            if !matches!(sort.expr, Expr::Column(_) | Expr::Literal(..)) {
+                                let guarded =
+                                    when(present.clone(), sort.expr.clone()).end()?;
+                                for arg in &mut aggregate.params.args {
+                                    if *arg == sort.expr {
+                                        *arg = guarded.clone();
+                                    }
+                                }
+                                sort.expr = guarded;
+                            }
+                        }
+                        Ok(Transformed::new(expr, true, TreeNodeRecursion::Jump))
+                    })
+                    .data()?;
+                Ok(name.restore(expr))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((input, aggr_expr))
     }
 
     fn rewrite_binary_join(
@@ -706,6 +860,7 @@ impl Rewriter {
                     | DataType::UInt16
                     | DataType::UInt32
                     | DataType::UInt64
+                    | DataType::Date32
                     | DataType::Utf8
                     | DataType::LargeUtf8
                     | DataType::Utf8View => {}
