@@ -428,7 +428,7 @@ fn ordinary_input_is_total(plan: &LogicalPlan) -> Result<bool> {
     })?)
 }
 
-pub(super) fn exists_body_is_total(plan: &LogicalPlan) -> Result<bool> {
+pub(super) fn subquery_body_is_total(plan: &LogicalPlan) -> Result<bool> {
     let result = plan.apply_with_subqueries(|node| {
         let total = match node {
             LogicalPlan::TableScan(scan) => {
@@ -444,9 +444,9 @@ pub(super) fn exists_body_is_total(plan: &LogicalPlan) -> Result<bool> {
             LogicalPlan::Projection(projection) => projection
                 .expr
                 .iter()
-                .all(|expr| exists_expr_is_total(expr, projection.input.schema())),
+                .all(|expr| subquery_expr_is_total(expr, projection.input.schema())),
             LogicalPlan::Filter(filter) => {
-                exists_expr_is_total(&filter.predicate, filter.input.schema())
+                subquery_expr_is_total(&filter.predicate, filter.input.schema())
             }
             _ => false,
         };
@@ -460,26 +460,37 @@ pub(super) fn exists_body_is_total(plan: &LogicalPlan) -> Result<bool> {
 }
 
 #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
-fn exists_expr_is_total(expr: &Expr, schema: &DFSchema) -> bool {
-    let value = |expr: &Expr| {
-        total_value(expr) || OuterReference::from_expr(without_alias(expr)).is_some()
-    };
+fn subquery_expr_is_total(expr: &Expr, schema: &DFSchema) -> bool {
     match without_alias(expr) {
         Expr::BinaryExpr(BinaryExpr { left, op, right }) => match op {
             BinaryOperator::And | BinaryOperator::Or => {
-                exists_expr_is_total(left, schema) && exists_expr_is_total(right, schema)
+                subquery_expr_is_total(left, schema)
+                    && subquery_expr_is_total(right, schema)
             }
             BinaryOperator::IsDistinctFrom | BinaryOperator::IsNotDistinctFrom => {
-                total_comparison(left, right, schema, value)
+                total_comparison(left, right, schema, subquery_value)
             }
-            _ => is_comparison(*op) && total_comparison(left, right, schema, value),
+            _ => {
+                is_comparison(*op)
+                    && total_comparison(left, right, schema, subquery_value)
+            }
         },
         // apply_with_subqueries also checks the body of each EXISTS.
         Expr::Exists(_) => true,
-        Expr::Not(expr) => exists_expr_is_total(expr, schema),
-        Expr::IsNull(expr) | Expr::IsNotNull(expr) => value(expr),
-        expr => value(expr),
+        Expr::Not(expr) => subquery_expr_is_total(expr, schema),
+        Expr::IsNull(expr) | Expr::IsNotNull(expr) => {
+            subquery_operand_is_total(expr, schema)
+        }
+        expr => subquery_operand_is_total(expr, schema),
     }
+}
+
+pub(super) fn subquery_operand_is_total(expr: &Expr, schema: &DFSchema) -> bool {
+    total_operand(expr, schema, subquery_value)
+}
+
+fn subquery_value(expr: &Expr) -> bool {
+    total_value(expr) || OuterReference::from_expr(without_alias(expr)).is_some()
 }
 
 fn total_value(expr: &Expr) -> bool {
@@ -503,13 +514,12 @@ fn total_filter(expr: &Expr, schema: &DFSchema) -> bool {
     }
 }
 
-fn total_comparison(
-    left: &Expr,
-    right: &Expr,
+fn total_operand(
+    expr: &Expr,
     schema: &DFSchema,
     total_value: impl Fn(&Expr) -> bool,
 ) -> bool {
-    let total_operand = |expr: &Expr| match expr {
+    match without_alias(expr) {
         Expr::Cast(cast) => {
             total_value(&cast.expr)
                 && cast.expr.get_type(schema).is_ok_and(|source| {
@@ -517,9 +527,17 @@ fn total_comparison(
                 })
         }
         _ => total_value(expr),
-    };
-    total_operand(left)
-        && total_operand(right)
+    }
+}
+
+fn total_comparison(
+    left: &Expr,
+    right: &Expr,
+    schema: &DFSchema,
+    total_value: impl Fn(&Expr) -> bool,
+) -> bool {
+    total_operand(left, schema, &total_value)
+        && total_operand(right, schema, total_value)
         && left.get_type(schema).is_ok_and(|data_type| {
             supports_null_equal_identity(&data_type)
                 && right

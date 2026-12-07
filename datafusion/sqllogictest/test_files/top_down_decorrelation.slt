@@ -975,6 +975,46 @@ SELECT o.id, o.v IN (
 2 false
 3 true
 
+statement ok
+CREATE TABLE guarded_probes(id INT, k INT) AS VALUES (1, 1), (2, 2), (3, 3), (NULL, 4);
+
+statement ok
+CREATE TABLE guarded_values(id INT, k INT) AS VALUES (1, 1), (NULL, 2);
+
+# With OR, the unknown result for binding 2 still drops its row (#25347).
+query I rowsort
+SELECT o.id FROM guarded_probes o
+WHERE 3 NOT IN (SELECT i.id FROM guarded_values i WHERE i.k = o.k) OR o.k = 99;
+----
+1
+3
+NULL
+
+# With a non-equality correlation, the NULL inner value only applies to binding 1 (#25347).
+query I rowsort
+SELECT o.id FROM guarded_probes o
+WHERE o.id NOT IN (SELECT i.id FROM guarded_values i WHERE i.k > o.k) OR o.k = 99;
+----
+2
+3
+NULL
+
+# Coercion widens the inner value. ALL returns true on an empty input even for a NULL probe.
+query IBB rowsort
+SELECT o.id,
+    CASE WHEN o.k <> 1 THEN CAST(o.id AS BIGINT) = ANY (
+        SELECT i.id FROM guarded_values i WHERE i.k = o.k
+    ) ELSE true END,
+    CASE WHEN o.k <> 1 THEN CAST(o.id AS BIGINT) > ALL (
+        SELECT i.id FROM guarded_values i WHERE i.k = o.k
+    ) ELSE false END
+FROM guarded_probes o;
+----
+1 true false
+2 NULL NULL
+3 false true
+NULL false true
+
 query error top-down decorrelation of a volatile quantified comparison probe
 SELECT CAST(random() AS INT) IN (SELECT i.v FROM quantified_values i WHERE i.k = o.k)
 FROM quantified_probes o;
@@ -986,6 +1026,11 @@ FROM quantified_probes o;
 query error top-down decorrelation of a conditionally evaluated quantified comparison
 SELECT CASE WHEN o.id < 0 THEN o.v IN (
     SELECT 1 / (i.v - i.v) FROM quantified_values i WHERE i.k = o.k
+) END FROM quantified_probes o;
+
+query error top-down decorrelation of a conditionally evaluated quantified comparison
+SELECT CASE WHEN o.id < 0 THEN (1 / (o.v - o.v)) IN (
+    SELECT i.v FROM quantified_values i WHERE i.k = o.k
 ) END FROM quantified_probes o;
 
 query error top-down decorrelation of a row-valued quantified comparison

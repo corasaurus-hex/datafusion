@@ -125,12 +125,14 @@ Queries_ and DuckDB's 2025 planner rewrite.
   `IN`, `NOT IN`, `ANY`, and `ALL` comparisons. A scalar returns NULL
   for an empty result and raises `Scalar subquery returned more than one row`
   if evaluated with multiple rows. Row-valued quantified comparisons and
-  conditionally evaluated correlated scalars and quantified comparisons are
-  unsupported, including those inside `CASE`. A conditionally evaluated
-  correlated `EXISTS` requires a body the planner can prove safe to evaluate
-  eagerly. If the body contains an expression such as division, planning
-  returns `top-down decorrelation of a conditionally evaluated EXISTS` even
-  when a surrounding `CASE` or Boolean expression would skip the subquery.
+  conditionally evaluated correlated scalars are unsupported. Under `CASE`
+  or a short-circuiting Boolean expression, correlated `EXISTS` and
+  quantified comparisons require a body the planner can prove safe to
+  evaluate eagerly. A quantified comparison also requires an eagerly
+  evaluable probe and the same supported type for both coerced operands.
+  Division in the body or probe can trigger a
+  `top-down decorrelation of a conditionally evaluated` diagnostic even
+  when the surrounding expression would skip the subquery.
 - **Bindings and joins.** Supported binding and quantified probe types are
   Boolean, signed and unsigned integers, Date32 (SQL `DATE`), and Arrow
   `Utf8`, `LargeUtf8`, and `Utf8View`. Correlated `LATERAL` is supported

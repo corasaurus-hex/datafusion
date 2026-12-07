@@ -399,8 +399,7 @@ impl Lowerer {
         let mut used_bindings = Bindings::new();
         let mut outer_references = BTreeMap::new();
         let mut lower_expression = |expr: Expr| {
-            let conditional_exists = check_consumer_placement(&expr)?;
-            expr.transform_down(|expr| {
+            transform_with_condition(expr, false, &mut |expr, conditional| {
                 if let Some(reference) = OuterReference::from_expr(&expr) {
                     let (id, owner_field) = self.resolve(&reference)?;
                     used_bindings.insert(id, owner_field);
@@ -414,6 +413,15 @@ impl Lowerer {
                     Expr::ScalarSubquery(subquery) => subquery,
                     _ => return Ok(Transformed::no(expr)),
                 };
+                if conditional
+                    && matches!(&expr, Expr::ScalarSubquery(_))
+                    && (!subquery.outer_ref_columns.is_empty()
+                        || has_correlation(&subquery.subquery)?)
+                {
+                    return not_impl_err!(
+                        "top-down decorrelation of a conditionally evaluated scalar subquery"
+                    );
+                }
 
                 // The subquery summary can omit references made in nested expressions.
                 let (body, annotation) = unpack_correlation_scope(&subquery.subquery);
@@ -448,14 +456,9 @@ impl Lowerer {
                         plan.display()
                     );
                 }
-                if matches!(&expr, Expr::Exists(_))
-                    && conditional_exists
-                        .iter()
-                        .any(|body| Arc::ptr_eq(body, &subquery.subquery))
-                    && !simple::exists_body_is_total(body)?
-                {
+                if conditional && !simple::subquery_body_is_total(body)? {
                     return not_impl_err!(
-                        "top-down decorrelation of a conditionally evaluated EXISTS"
+                        "top-down decorrelation of a conditionally evaluated {consumer}"
                     );
                 }
                 self.check_dependent_body(body, consumer, true)?;
@@ -473,7 +476,7 @@ impl Lowerer {
                         (join, if exists.negated { mark.not() } else { mark })
                     }
                     Expr::InSubquery(_) | Expr::SetComparison(_) => {
-                        self.quantified_join(&expr, outer, inner, scope.id)?
+                        self.quantified_join(&expr, outer, inner, scope.id, conditional)?
                     }
                     Expr::ScalarSubquery(_) => {
                         if subquery.subquery.schema().fields().len() != 1 {
@@ -611,6 +614,7 @@ impl Lowerer {
         outer: LoweredPlan,
         inner: LoweredPlan,
         scope: ScopeId,
+        conditional: bool,
     ) -> Result<(LoweredPlan, Expr)> {
         let (probe, op, quantifier, negated) = match expr {
             Expr::InSubquery(in_subquery) => (
@@ -668,6 +672,14 @@ impl Lowerer {
         if !supports_null_equal_identity(&data_type) {
             return not_impl_err!(
                 "top-down decorrelation of quantified comparison with probe type {data_type}"
+            );
+        }
+        if conditional
+            && (!simple::subquery_operand_is_total(probe, outer.schema())
+                || inner.schema().field(0).data_type() != &data_type)
+        {
+            return not_impl_err!(
+                "top-down decorrelation of a conditionally evaluated quantified comparison"
             );
         }
         let nullable = expr.nullable(outer.schema())?;
@@ -900,42 +912,21 @@ fn lateral_body(plan: &LogicalPlan) -> Option<(LogicalPlan, Option<&CorrelationS
     }
 }
 
-fn check_consumer_placement(expr: &Expr) -> Result<Vec<Arc<LogicalPlan>>> {
-    let mut conditional_exists = Vec::new();
-    expr.apply(|expr| {
-        if expr.short_circuits()
-            || matches!(expr, Expr::Between(_) | Expr::InList(_) | Expr::Lambda(_))
-        {
-            // Their input relations could fail before the expression needs the result.
-            expr.apply(|child| {
-                let (subquery, kind) = match child {
-                    Expr::Exists(exists) => {
-                        conditional_exists.push(Arc::clone(&exists.subquery.subquery));
-                        return Ok(TreeNodeRecursion::Continue);
-                    }
-                    Expr::ScalarSubquery(subquery) => (subquery, "scalar subquery"),
-                    Expr::InSubquery(membership) => {
-                        (&membership.subquery, "quantified comparison")
-                    }
-                    Expr::SetComparison(comparison) => {
-                        (&comparison.subquery, "quantified comparison")
-                    }
-                    _ => return Ok(TreeNodeRecursion::Continue),
-                };
-                if !subquery.outer_ref_columns.is_empty()
-                    || has_correlation(&subquery.subquery)?
-                {
-                    return not_impl_err!(
-                        "top-down decorrelation of a conditionally evaluated {kind}"
-                    );
-                }
-                Ok(TreeNodeRecursion::Continue)
-            })?;
-            return Ok(TreeNodeRecursion::Jump);
-        }
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    Ok(conditional_exists)
+#[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+fn transform_with_condition(
+    expr: Expr,
+    conditional: bool,
+    transform: &mut impl FnMut(Expr, bool) -> Result<Transformed<Expr>>,
+) -> Result<Transformed<Expr>> {
+    // Lifting a subquery can evaluate its input before its result is needed.
+    let children_conditional = conditional
+        || expr.short_circuits()
+        || matches!(expr, Expr::Between(_) | Expr::InList(_) | Expr::Lambda(_));
+    transform(expr, conditional)?.transform_children(|expr| {
+        expr.map_children(|child| {
+            transform_with_condition(child, children_conditional, transform)
+        })
+    })
 }
 
 fn supports_null_equal_identity(data_type: &DataType) -> bool {
