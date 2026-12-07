@@ -12,8 +12,11 @@ use log::debug;
 use datafusion_common::Result;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::instant::Instant;
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_expr::expr_rewriter::FunctionRewrite;
-use datafusion_expr::{InvariantLevel, LogicalPlan};
+use datafusion_expr::{
+    BindingFrameId, CorrelationScope, Expr, InvariantLevel, LogicalPlan,
+};
 
 use crate::analyzer::resolve_grouping_function::ResolveGroupingFunction;
 use crate::analyzer::type_coercion::TypeCoercion;
@@ -146,7 +149,18 @@ impl Analyzer {
                     self.function_rewrites.clone(),
                 )))
             };
-        let rules = expr_to_function.iter().chain(self.rules.iter());
+        let grouping = ResolveGroupingFunction::new();
+        let missing_grouping_rule = BindingFrameId::has_allocated()
+            && !self.rules.iter().any(|rule| rule.name() == grouping.name())
+            && has_sql_binding_metadata(&new_plan)?;
+        // A partial analyzer (for example the view schema analyzer) can omit the
+        // rule that resolves GROUPING against the original grouping keys.
+        let grouping_if_required: Option<Arc<dyn AnalyzerRule + Send + Sync>> =
+            missing_grouping_rule.then(|| Arc::new(grouping) as Arc<_>);
+        let rules = expr_to_function
+            .iter()
+            .chain(grouping_if_required.iter())
+            .chain(self.rules.iter());
 
         // TODO add common rule executor for Analyzer and Optimizer
         for rule in rules {
@@ -157,8 +171,18 @@ impl Analyzer {
             observer(&new_plan, rule.as_ref());
         }
 
-        if config.optimizer.enable_top_down_decorrelation && has_correlation(&new_plan)? {
+        // The option governs newly bound SQL. An existing binding still owns its
+        // occurrence when the plan is reused under a different configuration.
+        let has_sql_bindings =
+            BindingFrameId::has_allocated() && has_sql_binding_metadata(&new_plan)?;
+        if has_sql_bindings
+            || (config.optimizer.enable_top_down_decorrelation
+                && has_correlation(&new_plan)?)
+        {
             let rule = TopDownDecorrelation;
+            if has_sql_bindings {
+                new_plan = prune_inactive_sql_scopes(new_plan)?;
+            }
             new_plan = rule
                 .analyze(new_plan, config)
                 .map_err(|e| e.context(rule.name()))?;
@@ -175,6 +199,68 @@ impl Analyzer {
         debug!("Analyzer took {} ms", start_time.elapsed().as_millis());
         Ok(new_plan)
     }
+}
+
+fn has_sql_binding_metadata(plan: &LogicalPlan) -> Result<bool> {
+    Ok(plan.apply_with_subqueries(|plan| {
+        if CorrelationScope::from_plan(plan).is_some()
+            || matches!(plan, LogicalPlan::Subquery(subquery)
+                if subquery.outer_ref_columns.iter().any(is_bound_outer_ref))
+        {
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        plan.apply_expressions(|expr| {
+            Ok(if expr.exists(|expr| Ok(is_bound_outer_ref(expr)))? {
+                TreeNodeRecursion::Stop
+            } else {
+                TreeNodeRecursion::Continue
+            })
+        })
+    })? == TreeNodeRecursion::Stop)
+}
+
+fn is_bound_outer_ref(expr: &Expr) -> bool {
+    matches!(expr, Expr::BoundOuterReference(..))
+}
+
+fn prune_inactive_sql_scopes(plan: LogicalPlan) -> Result<LogicalPlan> {
+    plan.transform_down_with_subqueries(|plan| {
+        let plan = if let Some(scope) = CorrelationScope::from_plan(&plan)
+            && !scope.id.is_referenced_by(&scope.body)?
+        {
+            Transformed::yes((*scope.body).clone())
+        } else {
+            Transformed::no(plan)
+        };
+
+        plan.transform_data(|plan| {
+            if let LogicalPlan::Subquery(mut subquery) = plan {
+                if !subquery.outer_ref_columns.iter().any(is_bound_outer_ref) {
+                    return Ok(Transformed::no(LogicalPlan::Subquery(subquery)));
+                }
+                // Earlier rules can elide a capture without refreshing the summary.
+                let live = subquery.subquery.all_out_ref_exprs();
+                subquery
+                    .outer_ref_columns
+                    .retain(|expr| !is_bound_outer_ref(expr) || live.contains(expr));
+                return Ok(Transformed::yes(LogicalPlan::Subquery(subquery)));
+            }
+
+            // Expression subqueries use a synthetic Subquery node during traversal.
+            // Demote only relational LATERAL wrappers, through their real parent.
+            plan.map_children(|child| {
+                if let LogicalPlan::Subquery(subquery) = &child
+                    && let Some(scope) = CorrelationScope::from_plan(&subquery.subquery)
+                    && !scope.id.is_referenced_by(&scope.body)?
+                {
+                    Ok(Transformed::yes((*scope.body).clone()))
+                } else {
+                    Ok(Transformed::no(child))
+                }
+            })
+        })
+    })
+    .map(|plan| plan.data)
 }
 
 #[cfg(test)]

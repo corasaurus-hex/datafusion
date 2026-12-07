@@ -630,6 +630,7 @@ impl ConstEvaluator {
             | Expr::ScalarVariable(_, _)
             | Expr::Column(_)
             | Expr::OuterReferenceColumn(_, _)
+            | Expr::BoundOuterReference(..)
             | Expr::Exists { .. }
             | Expr::InSubquery(_)
             | Expr::SetComparison(_)

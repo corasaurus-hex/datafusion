@@ -266,6 +266,112 @@ query error top-down decorrelation of a lateral subquery outside a join's right 
 SELECT o.k, x.k FROM (VALUES (1), (2)) o(k),
 LATERAL (SELECT o.k AS k) x JOIN (VALUES (5)) y(k) ON true;
 
+query I
+SELECT x.z FROM (VALUES (1)) p(k),
+LATERAL (
+    SELECT q.k AS z FROM (VALUES (2)) q(k)
+    WHERE EXISTS (SELECT 1 WHERE q.k = 2)
+) x JOIN (VALUES (3)) y(k) ON true;
+----
+2
+
+query I
+SELECT x.z FROM (VALUES (1)) p(k),
+LATERAL (
+    SELECT p.k AS z FROM (VALUES (2)) p(k)
+    WHERE EXISTS (SELECT 1 WHERE p.k = 2)
+) x JOIN (VALUES (3)) y(k) ON true;
+----
+2
+
+query I
+SELECT x.z FROM (VALUES (1)) p(k),
+LATERAL (
+    WITH unused AS (SELECT p.k)
+    SELECT 2 AS z
+) x JOIN (VALUES (3)) y(k) ON true;
+----
+2
+
+query II
+SELECT g.a, g.b FROM (VALUES (1, 10), (2, 20)) g(a, b)
+GROUP BY g.b, g.a HAVING EXISTS (SELECT 1 WHERE g.a = 1);
+----
+1 10
+
+query II rowsort
+SELECT keys.k,
+       (WITH q AS (SELECT keys.k AS carried)
+        SELECT (SELECT q.carried FROM q) + (SELECT (SELECT q.carried FROM q))) AS result
+FROM (VALUES (1), (1), (3)) keys(k);
+----
+1 2
+1 2
+3 6
+
+query IB rowsort
+SELECT p.k, (SELECT CAST(1 AS BIGINT) IN (SELECT CAST(p.k AS SMALLINT))) AS b
+FROM (VALUES (1), (3), (CAST(NULL AS INTEGER))) p(k);
+----
+1 true
+3 false
+NULL NULL
+
+query II rowsort
+SELECT o.k, (WITH q AS (SELECT o.k AS carried)
+             SELECT (SELECT q.carried FROM q) FROM (VALUES (9)) o(k)) AS result
+FROM (VALUES (1), (3)) o(k);
+----
+1 1
+3 3
+
+statement ok
+CREATE VIEW bound_capture_view AS
+SELECT o.k, (WITH q AS (SELECT o.k AS carried)
+             SELECT (SELECT q.carried FROM q) FROM (VALUES (9)) o(k)) AS result
+FROM (VALUES (1), (3)) o(k);
+
+query II rowsort
+SELECT k, result FROM bound_capture_view;
+----
+1 1
+3 3
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
+query III rowsort
+SELECT a.k, a.result, b.result
+FROM bound_capture_view a JOIN bound_capture_view b ON a.k = b.k;
+----
+1 1 1
+3 3 3
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+statement ok
+DROP VIEW bound_capture_view;
+
+statement ok
+CREATE VIEW bound_grouping_view AS
+SELECT o.k, x.j, x.g, x.n FROM (VALUES (1), (2)) o(k) CROSS JOIN LATERAL (
+    SELECT i.j, GROUPING(i.j) AS g, count(*) AS n
+    FROM (VALUES (1, 10)) i(k, j)
+    WHERE i.k = o.k
+    GROUP BY GROUPING SETS ((i.j), ())
+) x;
+
+query IIII rowsort
+SELECT k, j, g, n FROM bound_grouping_view;
+----
+1 10 0 1
+1 NULL 1 1
+2 NULL 1 0
+
+statement ok
+DROP VIEW bound_grouping_view;
+
 query error top-down decorrelation of LATERAL referencing preceding FROM column o.k
 SELECT o.k FROM (VALUES (1)) o(k)
 WHERE EXISTS (

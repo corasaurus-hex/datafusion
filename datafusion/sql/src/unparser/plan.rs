@@ -37,9 +37,10 @@ use datafusion_common::{
 };
 use datafusion_expr::expr::{OUTER_REFERENCE_COLUMN_PREFIX, UNNEST_COLUMN_PREFIX};
 use datafusion_expr::{
-    Aggregate, AsOfJoin, BinaryExpr, Distinct, Expr, FetchType, JoinConstraint, JoinType,
-    LogicalPlan, LogicalPlanBuilder, Operator, Projection, SkipType, Sort, SortExpr,
-    TableScan, Unnest, UserDefinedLogicalNode, Window, expr::Alias,
+    Aggregate, AsOfJoin, BinaryExpr, CorrelationScope, Distinct, Expr, FetchType,
+    JoinConstraint, JoinType, LogicalPlan, LogicalPlanBuilder, Operator, Projection,
+    SkipType, Sort, SortExpr, TableScan, Unnest, UserDefinedLogicalNode, Window,
+    expr::Alias,
 };
 use sqlparser::ast::{self, Ident, OrderByKind, SetExpr, TableAliasColumnDef};
 use std::{collections::HashSet, sync::Arc, vec};
@@ -160,6 +161,9 @@ struct DerivedInputScope<'a> {
 
 impl Unparser<'_> {
     pub fn plan_to_sql(&self, plan: &LogicalPlan) -> Result<ast::Statement> {
+        if CorrelationScope::from_plan(plan).is_some() {
+            return not_impl_err!("Analyze experimental SQL bindings before unparsing");
+        }
         let mut plan = normalize_union_schema(plan)?;
         if !self.dialect.supports_qualify() {
             plan = rewrite_qualify(plan)?;
@@ -1845,6 +1849,11 @@ impl Unparser<'_> {
                 Ok(())
             }
             LogicalPlan::Extension(extension) => {
+                if CorrelationScope::from_plan(plan).is_some() {
+                    return not_impl_err!(
+                        "Analyze experimental SQL bindings before unparsing"
+                    );
+                }
                 let mut query = query.as_mut();
                 self.extension_to_sql(
                     extension.node.as_ref(),

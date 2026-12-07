@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
 
-use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{
     DFSchema, DFSchemaRef, Diagnostic, Result, Span, Spans, TableReference, not_impl_err,
     plan_err,
@@ -15,8 +15,8 @@ use datafusion_expr::builder::subquery_alias;
 use datafusion_expr::planner::{
     PlannedRelation, RelationPlannerContext, RelationPlanning,
 };
+use datafusion_expr::{CorrelationScope, Subquery, SubqueryAlias};
 use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, expr::Unnest};
-use datafusion_expr::{Subquery, SubqueryAlias};
 use sqlparser::ast::{FunctionArg, FunctionArgExpr, Spanned, TableFactor};
 
 mod join;
@@ -317,10 +317,11 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             .optimizer
             .enable_top_down_decorrelation;
         let mut outer_query_schema = None;
-        if top_down {
-            // The lowered LATERAL join sees its immediate left input and query
-            // ancestors in separate scopes.
-            planner_context.append_lateral_scope(&old_from_schema, join_left_schema)?;
+        let frame = if top_down {
+            Some(
+                planner_context
+                    .append_lateral_scope(&old_from_schema, join_left_schema)?,
+            )
         } else {
             outer_query_schema = planner_context.pop_outer_query_schema();
             let new_query_schema = match outer_query_schema {
@@ -332,7 +333,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 None => Arc::clone(&old_from_schema),
             };
             planner_context.append_outer_query_schema(new_query_schema);
-        }
+            None
+        };
 
         planner_context.set_outer_from_schema(None);
         let plan = self.create_relation(subquery, planner_context);
@@ -345,46 +347,38 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         let plan = plan?;
         let outer_ref_columns = plan.all_out_ref_exprs();
 
-        // The summary skips expression-owned subqueries, which can still need
-        // a lexical LATERAL boundary.
-        if outer_ref_columns.is_empty()
-            && (!top_down
-                || plan.apply_with_subqueries(|node| {
-                    node.apply_expressions(|expr| {
-                        expr.apply(|expr| {
-                            Ok(match expr {
-                                Expr::OuterReferenceColumn(_, column)
-                                    if lateral_schema.as_ref().is_some_and(
-                                        |schema| schema.has_column(column),
-                                    ) =>
-                                {
-                                    TreeNodeRecursion::Stop
-                                }
-                                _ => TreeNodeRecursion::Continue,
-                            })
-                        })
-                    })
-                })? != TreeNodeRecursion::Stop)
-        {
-            return Ok(plan);
-        }
-
-        match plan {
-            LogicalPlan::SubqueryAlias(SubqueryAlias { input, alias, .. }) => {
-                subquery_alias(
-                    LogicalPlan::Subquery(Subquery {
-                        subquery: input,
-                        outer_ref_columns,
-                        spans: Spans::new(),
-                    }),
-                    alias,
-                )
+        let supplied_scope = match frame {
+            // A nested expression may capture the frame even when the direct summary is empty.
+            Some(id) if id.is_referenced_by(&plan)? => {
+                Some((id, lateral_schema.expect("pushed LATERAL schema")))
             }
-            plan => Ok(LogicalPlan::Subquery(Subquery {
-                subquery: Arc::new(plan),
+            Some(_) => return Ok(plan),
+            None if outer_ref_columns.is_empty() => return Ok(plan),
+            None => None,
+        };
+
+        let wrap = |body| {
+            LogicalPlan::Subquery(Subquery {
+                subquery: match supplied_scope {
+                    Some((id, original_schema)) => Arc::new(
+                        CorrelationScope {
+                            id,
+                            original_schema,
+                            body,
+                        }
+                        .into_plan(),
+                    ),
+                    None => body,
+                },
                 outer_ref_columns,
                 spans: Spans::new(),
-            })),
+            })
+        };
+        match plan {
+            LogicalPlan::SubqueryAlias(SubqueryAlias { input, alias, .. }) => {
+                subquery_alias(wrap(input), alias)
+            }
+            plan => Ok(wrap(Arc::new(plan))),
         }
     }
 }

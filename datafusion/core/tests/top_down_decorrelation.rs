@@ -10,14 +10,16 @@ use datafusion::arrow::datatypes::{
     DataType, Field, Int32Type, Int64Type, Schema, SchemaRef,
 };
 use datafusion::catalog::streaming::StreamingTable;
+use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, Result, ScalarValue, exec_err};
 use datafusion::dataframe::DataFrame;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{
-    Accumulator, Aggregate, Distinct, Expr, JoinType, LogicalPlan, LogicalPlanBuilder,
-    MaterializedCtePlan, Volatility, create_udaf, create_udf,
+    Accumulator, Aggregate, CorrelationScope, Distinct, Expr, JoinType, LogicalPlan,
+    LogicalPlanBuilder, MaterializedCtePlan, Volatility, create_udaf, create_udf, lit,
 };
+use datafusion::optimizer::analyzer::{Analyzer, AnalyzerRule};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::streaming::PartitionStream;
 use datafusion::physical_plan::{SendableRecordBatchStream, collect, displayable};
@@ -257,7 +259,9 @@ async fn nested_exists_matches_reference() -> Result<()> {
             expr.apply(|expr| {
                 assert!(!matches!(
                     expr,
-                    Expr::OuterReferenceColumn(..) | Expr::Exists(_)
+                    Expr::OuterReferenceColumn(..)
+                        | Expr::BoundOuterReference(..)
+                        | Expr::Exists(_)
                 ));
                 Ok(TreeNodeRecursion::Continue)
             })
@@ -273,6 +277,110 @@ async fn nested_exists_matches_reference() -> Result<()> {
         })
         .count();
     assert_eq!(analyzer_passes, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn replanning_bound_sql_with_experiment_disabled() -> Result<()> {
+    let mut config = SessionConfig::new();
+    config.options_mut().optimizer.enable_top_down_decorrelation = true;
+    let experimental = SessionContext::new_with_config(config);
+    let sql = "SELECT o.k, (WITH q AS (SELECT o.k AS carried)
+        SELECT (SELECT q.carried FROM q) FROM (VALUES (9)) o(k)) AS result
+        FROM (VALUES (1), (3)) o(k)";
+    let (_, plan) = experimental.sql(sql).await?.into_parts();
+    let legacy = SessionContext::new();
+    let query = legacy.execute_logical_plan(plan).await?;
+    let expected = [1_i64, 3].map(|key| vec![key.into(), key.into()]);
+    assert_row_bag(dataframe_rows(query).await?, &expected);
+    legacy.register_table("bound_cte_view", experimental.sql(sql).await?.into_view())?;
+    assert_row_bag(
+        query_rows(&legacy, "SELECT k, result FROM bound_cte_view", &[]).await?,
+        &expected,
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn raw_sql_unparse_requires_analysis_of_bound_captures() -> Result<()> {
+    use datafusion::sql::unparser::plan_to_sql;
+
+    let mut config = SessionConfig::new();
+    config.options_mut().optimizer.enable_top_down_decorrelation = true;
+    let ctx = SessionContext::new_with_config(config);
+    ctx.sql("CREATE TABLE bound_keys(k INT) AS VALUES (1), (2)")
+        .await?
+        .collect()
+        .await?;
+    let (_, plan) = ctx
+        .sql(
+            "SELECT o.k FROM bound_keys o WHERE EXISTS (
+        SELECT 1 FROM bound_keys i WHERE i.k = o.k
+    )",
+        )
+        .await?
+        .into_parts();
+    let error = plan_to_sql(&plan).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Analyze experimental SQL bindings before unparsing"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[derive(Debug)]
+struct ElideOuterCapture;
+
+impl AnalyzerRule for ElideOuterCapture {
+    fn name(&self) -> &str {
+        "elide_outer_capture"
+    }
+
+    fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
+        plan.transform_up_with_subqueries(|plan| {
+            plan.map_expressions(|expr| {
+                expr.transform_up(|expr| {
+                    Ok(match expr {
+                        Expr::BoundOuterReference(..) => Transformed::yes(lit(5_i64)),
+                        expr => Transformed::no(expr),
+                    })
+                })
+            })
+        })
+        .map(|plan| plan.data)
+    }
+}
+
+#[tokio::test]
+async fn analyzer_can_elide_the_only_lateral_capture() -> Result<()> {
+    let mut config = SessionConfig::new();
+    config.options_mut().optimizer.enable_top_down_decorrelation = true;
+    let ctx = SessionContext::new_with_config(config);
+    let (state, plan) = ctx
+        .sql(
+            "SELECT x.k FROM (VALUES (5)) p(k),
+         LATERAL (SELECT p.k AS k) x JOIN (VALUES (1)) y(z) ON true",
+        )
+        .await?
+        .into_parts();
+    let mut analyzer = Analyzer::new();
+    analyzer.rules.insert(0, Arc::new(ElideOuterCapture));
+    let plan = analyzer.execute_and_check(plan, state.config_options(), |_, _| {})?;
+    assert_ne!(
+        plan.apply_with_subqueries(|plan| Ok(match plan {
+            LogicalPlan::Subquery(_) => TreeNodeRecursion::Stop,
+            _ if CorrelationScope::from_plan(plan).is_some() => TreeNodeRecursion::Stop,
+            _ => TreeNodeRecursion::Continue,
+        }))?,
+        TreeNodeRecursion::Stop,
+    );
+    let query = ctx.execute_logical_plan(plan).await?;
+    assert_row_bag(
+        dataframe_rows(query).await?,
+        &[vec![ScalarValue::Int64(Some(5))]],
+    );
     Ok(())
 }
 

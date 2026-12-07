@@ -448,6 +448,7 @@ pub fn serialize_expr(
         Expr::InSubquery(_)
         | Expr::Exists(_)
         | Expr::OuterReferenceColumn(_, _)
+        | Expr::BoundOuterReference(..)
         | Expr::SetComparison(_) => {
             return Err(Error::General(format!(
                 "Proto serialization error: {expr} is not yet supported"

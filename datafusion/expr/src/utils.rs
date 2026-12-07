@@ -298,7 +298,8 @@ pub fn expr_to_columns(expr: &Expr, accum: &mut HashSet<Column>) -> Result<()> {
             | Expr::SetComparison(_)
             | Expr::ScalarSubquery(_)
             | Expr::Placeholder(_)
-            | Expr::OuterReferenceColumn { .. }
+            | Expr::OuterReferenceColumn(..)
+            | Expr::BoundOuterReference(..)
             | Expr::HigherOrderFunction(_)
             | Expr::Lambda(_)
             | Expr::LambdaVariable(_) => {}
@@ -828,11 +829,14 @@ pub fn find_window_exprs<'a>(exprs: impl IntoIterator<Item = &'a Expr>) -> Vec<E
     })
 }
 
-/// Collect all deeply nested `Expr::OuterReferenceColumn`. They are returned in order of occurrence
+/// Collect deeply nested outer references. They are returned in order of occurrence
 /// (depth first), with duplicates omitted.
 pub fn find_out_reference_exprs(expr: &Expr) -> Vec<Expr> {
     find_exprs_in_expr(expr, &|nested_expr| {
-        matches!(nested_expr, Expr::OuterReferenceColumn { .. })
+        matches!(
+            nested_expr,
+            Expr::OuterReferenceColumn(..) | Expr::BoundOuterReference(..)
+        )
     })
 }
 

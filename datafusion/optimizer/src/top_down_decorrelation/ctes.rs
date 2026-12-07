@@ -10,9 +10,9 @@ use arrow::datatypes::Schema;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{Column, NullEquality, Result, internal_err, not_impl_err};
 use datafusion_expr::{
-    Expr, JoinType, LogicalPlan, LogicalPlanBuilder, MaterializedCteBuilder,
-    MaterializedCtePlan, MaterializedCteScan, RecursiveQuery, TableScan,
-    TableScanBuilder, TableSource,
+    CorrelationScope, Expr, JoinType, LogicalPlan, LogicalPlanBuilder,
+    MaterializedCteBuilder, MaterializedCtePlan, MaterializedCteScan, RecursiveQuery,
+    TableScan, TableScanBuilder, TableSource,
 };
 
 use super::{
@@ -127,7 +127,9 @@ impl Lowerer {
                 if !check_determinism {
                     return Ok(TreeNodeRecursion::Continue);
                 }
-                if matches!(plan, LogicalPlan::Extension(_)) {
+                if matches!(plan, LogicalPlan::Extension(_))
+                    && CorrelationScope::from_plan(plan).is_none()
+                {
                     return not_impl_err!(
                         "top-down decorrelation of an extension in {consumer}"
                     );

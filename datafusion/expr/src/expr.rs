@@ -16,6 +16,7 @@ use crate::expr_fn::binary_expr;
 use crate::function::WindowFunctionSimplification;
 use crate::higher_order_function::{HigherOrderUDF, resolve_lambda_variables};
 use crate::logical_plan::Subquery;
+use crate::logical_plan::correlation::BoundOuterReference;
 use crate::type_coercion::functions::value_fields_with_higher_order_udf;
 use crate::{AggregateUDF, LambdaParametersProgress, ValueOrLambda, Volatility};
 use crate::{ExprSchemable, Operator, Signature, WindowFrame, WindowUDF};
@@ -386,6 +387,15 @@ pub enum Expr {
     /// A placeholder which holds a reference to a qualified field
     /// in the outer query, used for correlated sub queries.
     OuterReferenceColumn(FieldRef, Column),
+    /// An outer reference with an owner assigned by the experimental SQL binder.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    BoundOuterReference(Arc<BoundOuterReference>),
     /// Unnest expression
     Unnest(Unnest),
     /// Call a higher order function with a set of arguments.
@@ -1702,7 +1712,7 @@ impl Expr {
             Expr::Case { .. } => "Case",
             Expr::Cast { .. } => "Cast",
             Expr::Column(..) => "Column",
-            Expr::OuterReferenceColumn(_, _) => "Outer",
+            Expr::OuterReferenceColumn(..) | Expr::BoundOuterReference(..) => "Outer",
             Expr::Exists { .. } => "Exists",
             Expr::GroupingSet(..) => "GroupingSet",
             Expr::InList { .. } => "InList",
@@ -2166,8 +2176,13 @@ impl Expr {
 
     /// Return true if the expression contains out reference(correlated) expressions.
     pub fn contains_outer(&self) -> bool {
-        self.exists(|expr| Ok(matches!(expr, Expr::OuterReferenceColumn { .. })))
-            .expect("exists closure is infallible")
+        self.exists(|expr| {
+            Ok(matches!(
+                expr,
+                Expr::OuterReferenceColumn(..) | Expr::BoundOuterReference(..)
+            ))
+        })
+        .expect("exists closure is infallible")
     }
 
     /// Returns true if the expression contains a scalar subquery.
@@ -2342,7 +2357,8 @@ impl Expr {
             | Expr::SimilarTo(..)
             | Expr::Not(..)
             | Expr::Negative(..)
-            | Expr::OuterReferenceColumn(_, _)
+            | Expr::OuterReferenceColumn(..)
+            | Expr::BoundOuterReference(..)
             | Expr::TryCast(..)
             | Expr::Unnest(..)
             | Expr::WindowFunction(..)
@@ -2964,6 +2980,7 @@ impl HashNode for Expr {
                 field.hash(state);
                 column.hash(state);
             }
+            Expr::BoundOuterReference(reference) => reference.hash(state),
             Expr::Unnest(Unnest { expr: _expr, outer }) => {
                 outer.hash(state);
             }
@@ -3048,6 +3065,7 @@ impl Display for SchemaDisplay<'_> {
             | Expr::Literal(_, _)
             | Expr::ScalarVariable(..)
             | Expr::OuterReferenceColumn(..)
+            | Expr::BoundOuterReference(..)
             | Expr::Placeholder(_) => write!(f, "{}", self.0),
             Expr::AggregateFunction(AggregateFunction { func, params }) => {
                 match func.schema_name(params) {
@@ -3597,6 +3615,9 @@ impl Display for Expr {
             Expr::Column(c) => write!(f, "{c}"),
             Expr::OuterReferenceColumn(_, c) => {
                 write!(f, "{OUTER_REFERENCE_COLUMN_PREFIX}({c})")
+            }
+            Expr::BoundOuterReference(reference) => {
+                write!(f, "{OUTER_REFERENCE_COLUMN_PREFIX}({})", reference.column)
             }
             Expr::ScalarVariable(_, var_names) => write!(f, "{}", var_names.join(".")),
             Expr::Literal(v, metadata) => {

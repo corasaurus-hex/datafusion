@@ -3,6 +3,8 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 pub mod builder;
+#[doc(hidden)]
+pub mod correlation;
 mod ddl;
 pub mod display;
 pub mod dml;
@@ -19,6 +21,10 @@ pub use builder::{
     LogicalPlanBuilder, LogicalPlanBuilderOptions, LogicalTableSource, UNNAMED_TABLE,
     build_asof_join_schema, build_join_schema, requalify_sides_if_needed, table_scan,
     union, wrap_projection_for_join_if_necessary,
+};
+#[doc(hidden)]
+pub use correlation::{
+    BindingFrameId, BoundOuterReference, CorrelationScope, OuterBinding,
 };
 pub use ddl::{
     CreateCatalog, CreateCatalogSchema, CreateExternalCatalog, CreateExternalTable,

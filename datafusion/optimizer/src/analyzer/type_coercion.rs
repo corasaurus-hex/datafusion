@@ -31,7 +31,7 @@ use datafusion_expr::expr::{
 };
 use datafusion_expr::expr_rewriter::coerce_plan_expr_for_schema;
 use datafusion_expr::expr_schema::{cast_subquery, cast_subquery_columns};
-use datafusion_expr::logical_plan::Subquery;
+use datafusion_expr::logical_plan::{CorrelationScope, Subquery};
 use datafusion_expr::type_coercion::binary::{
     comparison_coercion_with_session_timezone, like_coercion, regex_coercion,
 };
@@ -152,6 +152,23 @@ fn analyze_internal(
     plan: LogicalPlan,
     session_time_zone: Option<&str>,
 ) -> Result<Transformed<LogicalPlan>> {
+    if let Some(scope) = CorrelationScope::from_plan(&plan) {
+        // Pass the same outer schema to the body that an unannotated subquery sees.
+        return analyze_internal(
+            external_schema,
+            (*scope.body).clone(),
+            session_time_zone,
+        )
+        .map(|body| {
+            body.update_data(|body| {
+                CorrelationScope {
+                    body: Arc::new(body),
+                    ..scope.clone()
+                }
+                .into_plan()
+            })
+        });
+    }
     // get schema representing all available input fields. This is used for data type
     // resolution only, so order does not matter here
     let mut schema = merge_schema(&plan.inputs());
@@ -1109,6 +1126,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
             | Expr::GroupingSet(_)
             | Expr::Placeholder(_)
             | Expr::OuterReferenceColumn(_, _)
+            | Expr::BoundOuterReference(..)
             | Expr::Lambda(_)
             | Expr::LambdaVariable(_) => Ok(Transformed::no(expr)),
         }

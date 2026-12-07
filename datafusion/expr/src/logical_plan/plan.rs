@@ -1617,8 +1617,9 @@ impl LogicalPlan {
             | LogicalPlan::Copy(_)
             | LogicalPlan::Show(_)
             | LogicalPlan::Statement(_)
-            | LogicalPlan::Extension(_)
             | LogicalPlan::MaterializedCte(_) => None,
+            LogicalPlan::Extension(_) => super::CorrelationScope::from_plan(self)
+                .and_then(|scope| scope.body.max_rows()),
         }
     }
 
@@ -1695,8 +1696,9 @@ impl LogicalPlan {
             | LogicalPlan::Copy(_)
             | LogicalPlan::Show(_)
             | LogicalPlan::Statement(_)
-            | LogicalPlan::Extension(_)
             | LogicalPlan::MaterializedCte(_) => 0,
+            LogicalPlan::Extension(_) => super::CorrelationScope::from_plan(self)
+                .map_or(0, |scope| scope.body.min_rows()),
         }
     }
 
@@ -4632,6 +4634,7 @@ fn deterministic_input_indices(expr: &Expr, schema: &DFSchema) -> Option<Vec<usi
                     | Expr::InSubquery(_)
                     | Expr::SetComparison(_)
                     | Expr::OuterReferenceColumn(..)
+                    | Expr::BoundOuterReference(..)
             ))
         })
         .unwrap_or(true);

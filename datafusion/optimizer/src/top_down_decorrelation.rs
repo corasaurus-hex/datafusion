@@ -24,12 +24,12 @@ use datafusion_common::{
     internal_datafusion_err, internal_err, not_impl_err, plan_err,
 };
 use datafusion_expr::{
-    Aggregate, Distinct, Expr, ExprSchemable, Join, JoinConstraint, JoinType,
-    LogicalPlan, LogicalPlanBuilder, MaterializedCteBuilder, MaterializedCteId,
-    MaterializedCtePlan, MaterializedCteScan, Operator as BinaryOperator, Subquery,
-    SubqueryAlias, TableScan, binary_expr, case, expr::SetQuantifier,
-    expr_rewriter::NamePreserver, lit, logical_plan::FetchType,
-    utils::grouping_set_to_exprlist, when,
+    Aggregate, BindingFrameId, CorrelationScope, Distinct, Expr, ExprSchemable, Join,
+    JoinConstraint, JoinType, LogicalPlan, LogicalPlanBuilder, MaterializedCteBuilder,
+    MaterializedCteId, MaterializedCtePlan, MaterializedCteScan,
+    Operator as BinaryOperator, OuterBinding, Subquery, SubqueryAlias, TableScan,
+    binary_expr, case, expr::SetQuantifier, expr_rewriter::NamePreserver, lit,
+    logical_plan::FetchType, utils::grouping_set_to_exprlist, when,
 };
 
 use crate::analyzer::AnalyzerRule;
@@ -63,6 +63,7 @@ pub(crate) fn has_correlation(plan: &LogicalPlan) -> Result<bool> {
     Ok(plan.apply_with_subqueries(|plan| {
         if matches!(plan, LogicalPlan::Subquery(subquery) if !subquery.outer_ref_columns.is_empty())
             || plan.contains_outer_reference()
+            || CorrelationScope::from_plan(plan).is_some()
         {
             Ok(TreeNodeRecursion::Stop)
         } else {
@@ -81,6 +82,43 @@ struct BindingId {
 }
 
 type Bindings = BTreeMap<BindingId, FieldRef>;
+type OuterReferences = BTreeMap<ReferenceKey, BindingId>;
+
+#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum ReferenceKey {
+    Unbound(Column),
+    Bound(OuterBinding),
+}
+
+struct OuterReference<'a> {
+    field: &'a FieldRef,
+    column: &'a Column,
+    binding: Option<OuterBinding>,
+}
+
+impl<'a> OuterReference<'a> {
+    fn from_expr(expr: &'a Expr) -> Option<Self> {
+        let (field, column, binding) = match expr {
+            Expr::OuterReferenceColumn(field, column) => (field, column, None),
+            Expr::BoundOuterReference(reference) => {
+                (&reference.field, &reference.column, Some(reference.binding))
+            }
+            _ => return None,
+        };
+        Some(Self {
+            field,
+            column,
+            binding,
+        })
+    }
+
+    fn key(&self) -> ReferenceKey {
+        match self.binding {
+            Some(binding) => ReferenceKey::Bound(binding),
+            None => ReferenceKey::Unbound(self.column.clone()),
+        }
+    }
+}
 
 #[derive(Debug)]
 struct LoweredPlan {
@@ -104,7 +142,7 @@ struct Operator {
     // inputs below replace the original inputs stored in the logical node.
     plan: LogicalPlan,
     inputs: Vec<LoweredPlan>,
-    outer_references: BTreeMap<Column, BindingId>,
+    outer_references: OuterReferences,
 }
 
 #[derive(Debug)]
@@ -126,14 +164,14 @@ enum DependentConsumer {
     },
     Lateral {
         join: Box<Join>,
-        outer_references: BTreeMap<Column, BindingId>,
+        outer_references: OuterReferences,
     },
 }
 
 #[derive(Debug)]
 struct QuantifiedComparison {
     probe: Expr,
-    outer_references: BTreeMap<Column, BindingId>,
+    outer_references: OuterReferences,
     op: BinaryOperator,
     quantifier: SetQuantifier,
     output: Column,
@@ -275,6 +313,11 @@ struct Scope {
     id: ScopeId,
     schemas: Vec<DFSchemaRef>,
     pre_grouping_schemas: Vec<Option<DFSchemaRef>>,
+    supplied_frame: Option<(BindingFrameId, DFSchemaRef)>,
+}
+
+fn supplied_frame(annotation: &CorrelationScope) -> (BindingFrameId, DFSchemaRef) {
+    (annotation.id, Arc::clone(&annotation.original_schema))
 }
 
 #[derive(Default)]
@@ -296,6 +339,10 @@ impl Lowerer {
             return not_impl_err!(
                 "top-down decorrelation of a lateral subquery outside a join's right input"
             );
+        }
+
+        if CorrelationScope::from_plan(plan).is_some() {
+            return internal_err!("correlation scope is outside its subquery body");
         }
 
         if let LogicalPlan::TableScan(scan) = plan
@@ -326,18 +373,20 @@ impl Lowerer {
                 .iter()
                 .map(|input| pre_grouping_schema(input).cloned())
                 .collect(),
+            supplied_frame: None,
         };
         self.next_scope += 1;
 
         let mut inputs = Vec::with_capacity(logical_inputs.len());
         for (index, input) in logical_inputs.into_iter().enumerate() {
-            if let Some(body) = &lateral
+            if let Some((body, annotation)) = &lateral
                 && index == 1
             {
                 self.outer_scopes.push(Scope {
                     id: scope.id,
                     schemas: vec![Arc::clone(&scope.schemas[0])],
                     pre_grouping_schemas: vec![scope.pre_grouping_schemas[0].clone()],
+                    supplied_frame: annotation.map(supplied_frame),
                 });
                 let right = self.plan(body);
                 self.outer_scopes.pop();
@@ -352,13 +401,13 @@ impl Lowerer {
         let mut lower_expression = |expr: Expr| {
             let conditional_exists = check_consumer_placement(&expr)?;
             expr.transform_down(|expr| {
+                if let Some(reference) = OuterReference::from_expr(&expr) {
+                    let (id, owner_field) = self.resolve(&reference)?;
+                    used_bindings.insert(id, owner_field);
+                    outer_references.insert(reference.key(), id);
+                    return Ok(Transformed::no(expr));
+                }
                 let subquery = match &expr {
-                    Expr::OuterReferenceColumn(field, column) => {
-                        let (id, owner_field) = self.resolve(column, field)?;
-                        used_bindings.insert(id, owner_field);
-                        outer_references.insert(column.clone(), id);
-                        return Ok(Transformed::no(expr));
-                    }
                     Expr::Exists(exists) => &exists.subquery,
                     Expr::InSubquery(in_subquery) => &in_subquery.subquery,
                     Expr::SetComparison(set_comparison) => &set_comparison.subquery,
@@ -367,8 +416,12 @@ impl Lowerer {
                 };
 
                 // The subquery summary can omit references made in nested expressions.
-                self.outer_scopes.push(scope.clone());
-                let inner = self.plan(&subquery.subquery);
+                let (body, annotation) = unpack_correlation_scope(&subquery.subquery);
+                self.outer_scopes.push(Scope {
+                    supplied_frame: annotation.map(supplied_frame),
+                    ..scope.clone()
+                });
+                let inner = self.plan(body);
                 self.outer_scopes.pop();
                 let inner = inner?;
                 if inner.is_ordinary() {
@@ -399,13 +452,13 @@ impl Lowerer {
                     && conditional_exists
                         .iter()
                         .any(|body| Arc::ptr_eq(body, &subquery.subquery))
-                    && !simple::exists_body_is_total(&subquery.subquery)?
+                    && !simple::exists_body_is_total(body)?
                 {
                     return not_impl_err!(
                         "top-down decorrelation of a conditionally evaluated EXISTS"
                     );
                 }
-                self.check_dependent_body(&subquery.subquery, consumer, true)?;
+                self.check_dependent_body(body, consumer, true)?;
                 let outer = inputs.remove(0);
                 let (join, replacement) = match &expr {
                     Expr::Exists(exists) => {
@@ -433,7 +486,7 @@ impl Lowerer {
                         let mut output_field =
                             field.as_ref().clone().with_name(&output.name);
                         let output_expr = Expr::Column(output.clone());
-                        let cardinality = ScalarCardinality::for_plan(&subquery.subquery);
+                        let cardinality = ScalarCardinality::for_plan(body);
                         let replacement =
                             if matches!(cardinality, ScalarCardinality::MayReturnMany) {
                                 output_field = output_field
@@ -485,7 +538,7 @@ impl Lowerer {
             }
         }
 
-        if let (Some(body), LogicalPlan::Join(join)) = (lateral, plan) {
+        if let (Some((body, _)), LogicalPlan::Join(join)) = (lateral, plan) {
             if !matches!(join.join_type, JoinType::Inner | JoinType::Left)
                 || join.null_aware
             {
@@ -600,17 +653,14 @@ impl Lowerer {
         let mut bindings = Bindings::new();
         let mut outer_references = BTreeMap::new();
         probe.apply(|child| {
-            match child {
-                Expr::OuterReferenceColumn(field, column) => {
-                    let (id, field) = self.resolve(column, field)?;
-                    bindings.insert(id, field);
-                    outer_references.insert(column.clone(), id);
-                }
-                Expr::Exists(_) | Expr::InSubquery(_) | Expr::SetComparison(_)
-                | Expr::ScalarSubquery(_) => {
-                    return not_impl_err!("top-down decorrelation of a subquery in a quantified comparison probe");
-                }
-                _ => {}
+            if let Some(reference) = OuterReference::from_expr(child) {
+                let (id, field) = self.resolve(&reference)?;
+                bindings.insert(id, field);
+                outer_references.insert(reference.key(), id);
+                return Ok(TreeNodeRecursion::Continue);
+            }
+            if matches!(child, Expr::Exists(_) | Expr::InSubquery(_) | Expr::SetComparison(_) | Expr::ScalarSubquery(_)) {
+                return not_impl_err!("top-down decorrelation of a subquery in a quantified comparison probe");
             }
             Ok(TreeNodeRecursion::Continue)
         })?;
@@ -651,7 +701,90 @@ impl Lowerer {
         ))
     }
 
-    fn resolve(
+    fn resolve(&self, reference: &OuterReference) -> Result<(BindingId, FieldRef)> {
+        if let Some(binding) = reference.binding {
+            self.resolve_bound(binding, reference.column, reference.field)
+        } else {
+            self.resolve_unbound(reference.column, reference.field)
+        }
+    }
+
+    fn resolve_bound(
+        &self,
+        binding: OuterBinding,
+        column: &Column,
+        reference: &FieldRef,
+    ) -> Result<(BindingId, FieldRef)> {
+        let Some((scope, original_schema)) =
+            self.outer_scopes.iter().rev().find_map(|scope| {
+                let (id, schema) = scope.supplied_frame.as_ref()?;
+                (*id == binding.frame).then_some((scope, schema))
+            })
+        else {
+            return plan_err!("unowned SQL outer reference {column}");
+        };
+        if binding.slot >= original_schema.fields().len() {
+            return internal_err!(
+                "outer reference {column} is outside its original binding frame"
+            );
+        }
+        let original = original_schema.qualified_field(binding.slot);
+        if Column::from(original) != *column {
+            return internal_err!(
+                "outer reference {column} does not match its original binding slot"
+            );
+        }
+
+        // Grouping and projection can reorder the original frame's visible slots.
+        // Search only in the owner the binder selected.
+        let mut matches = scope
+            .schemas
+            .iter()
+            .flat_map(|schema| schema.iter())
+            .enumerate()
+            .filter(|(_, (qualifier, field))| {
+                *qualifier == original.0 && field.name() == original.1.name()
+            });
+        let Some((slot, (_, field))) = matches.next() else {
+            if scope
+                .pre_grouping_schemas
+                .iter()
+                .flatten()
+                .any(|schema| schema.has_column(column))
+            {
+                return plan_err!(
+                    "outer reference {column} must appear in the GROUP BY clause or be used in an aggregate function"
+                );
+            }
+            return plan_err!(
+                "outer reference {column} is no longer visible in its binding frame"
+            );
+        };
+        if matches.next().is_some() {
+            return plan_err!("ambiguous outer reference {column} in its binding frame");
+        }
+        if field.data_type() != reference.data_type() {
+            return plan_err!(
+                "outer reference {column} has type {}, expected {}",
+                reference.data_type(),
+                field.data_type()
+            );
+        }
+        log::trace!(
+            target: "datafusion::optimizer::bound_outer_reference",
+            "frame={} slot={} column={column} analyzed_scope={} analyzed_slot={slot}",
+            binding.frame, binding.slot, scope.id.0
+        );
+        Ok((
+            BindingId {
+                scope: scope.id,
+                slot,
+            },
+            Arc::clone(field),
+        ))
+    }
+
+    fn resolve_unbound(
         &self,
         column: &Column,
         reference: &FieldRef,
@@ -741,16 +874,27 @@ fn pre_grouping_schema(mut plan: &LogicalPlan) -> Option<&DFSchemaRef> {
     }
 }
 
-fn lateral_body(plan: &LogicalPlan) -> Option<LogicalPlan> {
+fn unpack_correlation_scope(
+    body: &Arc<LogicalPlan>,
+) -> (&Arc<LogicalPlan>, Option<&CorrelationScope>) {
+    let annotation = CorrelationScope::from_plan(body);
+    (annotation.map_or(body, |scope| &scope.body), annotation)
+}
+
+fn lateral_body(plan: &LogicalPlan) -> Option<(LogicalPlan, Option<&CorrelationScope>)> {
     match plan {
-        LogicalPlan::Subquery(Subquery { subquery, .. }) => Some((**subquery).clone()),
+        LogicalPlan::Subquery(Subquery { subquery, .. }) => {
+            let (body, annotation) = unpack_correlation_scope(subquery);
+            Some(((**body).clone(), annotation))
+        }
         LogicalPlan::SubqueryAlias(alias @ SubqueryAlias { input, .. }) => {
             let LogicalPlan::Subquery(Subquery { subquery, .. }) = input.as_ref() else {
                 return None;
             };
+            let (body, annotation) = unpack_correlation_scope(subquery);
             let mut alias = alias.clone();
-            alias.input = Arc::clone(subquery);
-            Some(LogicalPlan::SubqueryAlias(alias))
+            alias.input = Arc::clone(body);
+            Some((LogicalPlan::SubqueryAlias(alias), annotation))
         }
         _ => None,
     }
@@ -1017,7 +1161,7 @@ impl Rewriter {
         &mut self,
         aggregate: &Aggregate,
         input: LoweredPlan,
-        outer_references: &BTreeMap<Column, BindingId>,
+        outer_references: &OuterReferences,
         domain: &Domain,
     ) -> Result<LogicalPlan> {
         let grouping = grouping_set_to_exprlist(&aggregate.group_expr)?;
@@ -1127,7 +1271,7 @@ impl Rewriter {
         join: &Join,
         left: LoweredPlan,
         right: LoweredPlan,
-        outer_references: &BTreeMap<Column, BindingId>,
+        outer_references: &OuterReferences,
         domain: &Domain,
     ) -> Result<LogicalPlan> {
         let left_depends = !left.free_bindings.is_empty() || left.reads_work_table;
@@ -1624,7 +1768,7 @@ fn project_aggregate_output(
 
 fn bind_expressions(
     plan: &LogicalPlan,
-    outer_references: &BTreeMap<Column, BindingId>,
+    outer_references: &OuterReferences,
     domain: Option<&Domain>,
 ) -> Result<Vec<Expr>> {
     plan.expressions()
@@ -1635,17 +1779,18 @@ fn bind_expressions(
 
 fn bind_expression(
     expr: Expr,
-    outer_references: &BTreeMap<Column, BindingId>,
+    outer_references: &OuterReferences,
     domain: Option<&Domain>,
 ) -> Result<Expr> {
     expr.transform_up(|expr| {
-        if let Expr::OuterReferenceColumn(_, column) = &expr {
+        if let Some(reference) = OuterReference::from_expr(&expr) {
             let replacement = outer_references
-                .get(column)
+                .get(&reference.key())
                 .and_then(|id| domain?.columns.get(id))
                 .ok_or_else(|| {
                     internal_datafusion_err!(
-                        "top-down decorrelation lost binding for {column}"
+                        "top-down decorrelation lost binding for {}",
+                        reference.column
                     )
                 })?;
             Ok(Transformed::yes(Expr::Column(replacement.clone())))
@@ -1660,7 +1805,7 @@ fn join_with_binding_keys(
     join: &Join,
     left: LogicalPlan,
     right: LogicalPlan,
-    outer_references: &BTreeMap<Column, BindingId>,
+    outer_references: &OuterReferences,
     domain: Option<&Domain>,
     keys: impl Iterator<Item = (Column, Column)>,
 ) -> Result<LogicalPlan> {
@@ -1766,6 +1911,69 @@ mod tests {
     }
 
     #[test]
+    fn sql_binding_uses_its_original_owner_after_slots_move() -> Result<()> {
+        let original = Arc::clone(aliased_scan("p")?.schema());
+        let reordered = Arc::new(DFSchema::new_with_metadata(
+            (0..original.fields().len())
+                .rev()
+                .map(|slot| {
+                    let (qualifier, field) = original.qualified_field(slot);
+                    (qualifier.cloned(), Arc::clone(field))
+                })
+                .collect(),
+            original.metadata().clone(),
+        )?);
+        let owner = BindingFrameId::allocate();
+        let column = Column::from("p.key");
+        let binding = OuterBinding {
+            frame: owner,
+            slot: 1,
+        };
+        let mut lowerer = Lowerer {
+            outer_scopes: vec![
+                Scope {
+                    id: ScopeId(0),
+                    schemas: vec![reordered],
+                    pre_grouping_schemas: vec![None],
+                    supplied_frame: Some((owner, Arc::clone(&original))),
+                },
+                Scope {
+                    id: ScopeId(1),
+                    schemas: vec![Arc::clone(&original)],
+                    pre_grouping_schemas: vec![None],
+                    supplied_frame: Some((
+                        BindingFrameId::allocate(),
+                        Arc::clone(&original),
+                    )),
+                },
+            ],
+            ..Default::default()
+        };
+        let reference = OuterReference {
+            field: original.field(1),
+            column: &column,
+            binding: Some(binding),
+        };
+        assert_eq!(
+            lowerer.resolve(&reference)?.0,
+            BindingId {
+                scope: ScopeId(0),
+                slot: 0
+            }
+        );
+
+        lowerer.outer_scopes[0].schemas.clear();
+        let error = lowerer.resolve(&reference).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("no longer visible in its binding frame"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn binds_nested_parent_and_grandparent() -> Result<()> {
         let leaf = filter(
             aliased_scan("i")?,
@@ -1816,8 +2024,8 @@ mod tests {
         assert_eq!(
             operator(&nested.subquery).outer_references,
             BTreeMap::from([
-                (Column::from("m.key"), parent_key),
-                (Column::from("o.key"), outer_key),
+                (ReferenceKey::Unbound(Column::from("m.key")), parent_key),
+                (ReferenceKey::Unbound(Column::from("o.key")), outer_key),
             ]),
         );
         assert_eq!(

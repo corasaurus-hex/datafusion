@@ -24,6 +24,7 @@ use datafusion_expr::Expr;
 use datafusion_expr::logical_plan::{LogicalPlan, LogicalPlanBuilder};
 pub use datafusion_expr::planner::ContextProvider;
 use datafusion_expr::utils::find_column_exprs;
+use datafusion_expr::{BindingFrameId, BoundOuterReference, OuterBinding};
 use sqlparser::ast::{ArrayElemTypeDef, ExactNumberInfo, TimezoneInfo};
 use sqlparser::ast::{ColumnDef as SQLColumnDef, ColumnOption};
 use sqlparser::ast::{DataType as SQLDataType, Ident, ObjectName, TableAlias};
@@ -253,6 +254,7 @@ pub struct PlannerContext {
     /// The queries schemas of outer query relations, used to resolve the outer referenced
     /// columns in subquery (recursive aware)
     outer_queries_schemas_stack: Vec<DFSchemaRef>,
+    bound_frames: HashMap<usize, BindingFrameId>,
     lateral_scopes: HashMap<usize, LateralScope>,
     /// The joined schemas of all FROM clauses planned so far. When planning LATERAL
     /// FROM clauses, this should become a suffix of the `outer_query_schema`.
@@ -286,6 +288,7 @@ impl PlannerContext {
             prepare_param_data_types: Arc::new(vec![]),
             ctes: HashMap::new(),
             outer_queries_schemas_stack: vec![],
+            bound_frames: HashMap::new(),
             lateral_scopes: HashMap::new(),
             outer_from_schema: None,
             create_table_schema: None,
@@ -331,11 +334,22 @@ impl PlannerContext {
         self.outer_queries_schemas_stack.push(schema);
     }
 
+    pub(crate) fn append_bound_outer_query_schema(
+        &mut self,
+        schema: DFSchemaRef,
+    ) -> BindingFrameId {
+        let frame = BindingFrameId::allocate();
+        self.bound_frames
+            .insert(self.outer_queries_schemas_stack.len(), frame);
+        self.append_outer_query_schema(schema);
+        frame
+    }
+
     pub(crate) fn append_lateral_scope(
         &mut self,
         preceding_from: &DFSchemaRef,
         join_left: Option<&DFSchemaRef>,
-    ) -> Result<()> {
+    ) -> Result<BindingFrameId> {
         let preceding_columns = preceding_from.fields().len();
         let schema = match join_left {
             Some(left) if preceding_columns != 0 => Arc::new(preceding_from.join(left)?),
@@ -349,8 +363,7 @@ impl PlannerContext {
                 has_join_left: join_left.is_some(),
             },
         );
-        self.append_outer_query_schema(schema);
-        Ok(())
+        Ok(self.append_bound_outer_query_schema(schema))
     }
 
     pub(crate) fn outer_column(
@@ -365,8 +378,10 @@ impl PlannerContext {
             let index = self.outer_queries_schemas_stack.len() - 1 - depth;
             let frame = &self.outer_queries_schemas_stack[index];
             let lateral = self.lateral_scopes.get(&index);
+            let frame_id = self.bound_frames.get(&index).copied();
             const TARGET: &str = "datafusion::sql::outer_binding";
             if lateral.is_some_and(|scope| scope.preceding_columns != 0)
+                || frame_id.is_some()
                 || log::log_enabled!(target: TARGET, log::Level::Trace)
             {
                 // The lookup returns a borrow of the selected entry in this frame.
@@ -394,6 +409,19 @@ impl PlannerContext {
                         "top-down decorrelation of LATERAL referencing preceding FROM column {column} outside the join's left input"
                     );
                 }
+                if let Some(frame) = frame_id {
+                    log::trace!(
+                        target: "datafusion::sql::bound_outer_reference",
+                        "frame={frame} slot={slot} column={column}"
+                    );
+                    return Ok(Expr::BoundOuterReference(Arc::new(
+                        BoundOuterReference {
+                            field: Arc::clone(field),
+                            column,
+                            binding: OuterBinding { frame, slot },
+                        },
+                    )));
+                }
             }
         }
         Ok(Expr::OuterReferenceColumn(Arc::clone(field), column))
@@ -407,6 +435,8 @@ impl PlannerContext {
     /// Remove the schema of the adjacent outer relation
     pub fn pop_outer_query_schema(&mut self) -> Option<DFSchemaRef> {
         let schema = self.outer_queries_schemas_stack.pop();
+        self.bound_frames
+            .remove(&self.outer_queries_schemas_stack.len());
         self.lateral_scopes
             .remove(&self.outer_queries_schemas_stack.len());
         schema

@@ -17,8 +17,9 @@ use datafusion_expr::{
 };
 
 use super::{
-    BindingId, DependentConsumer, Domain, LoweredPlan, Operator, PlanNode, Rewriter,
-    project_mark, supports_null_equal_identity,
+    BindingId, CorrelationScope, DependentConsumer, Domain, LoweredPlan, Operator,
+    OuterReference, OuterReferences, PlanNode, Rewriter, project_mark,
+    supports_null_equal_identity,
 };
 
 struct IndependentRight {
@@ -368,7 +369,7 @@ impl Rewriter {
 fn lift_comparison(
     expr: &Expr,
     schema: &DFSchema,
-    outer_references: &BTreeMap<Column, BindingId>,
+    outer_references: &OuterReferences,
 ) -> Option<LiftedComparison> {
     let Expr::BinaryExpr(BinaryExpr { left, op, right }) = expr else {
         return None;
@@ -376,22 +377,21 @@ fn lift_comparison(
     if !is_comparison(*op) {
         return None;
     }
-    let (inner, field, outer, op) = match (left.as_ref(), right.as_ref()) {
-        (Expr::OuterReferenceColumn(field, outer), Expr::Column(inner)) => {
-            (inner, field, outer, *op)
-        }
-        (Expr::Column(inner), Expr::OuterReferenceColumn(field, outer)) => {
-            (inner, field, outer, op.swap()?)
+    let (inner, reference, op) = match (left.as_ref(), right.as_ref()) {
+        (outer, Expr::Column(inner)) => (inner, OuterReference::from_expr(outer)?, *op),
+        (Expr::Column(inner), outer) => {
+            (inner, OuterReference::from_expr(outer)?, op.swap()?)
         }
         _ => return None,
     };
-    if !supports_null_equal_identity(field.data_type())
-        || schema.field_from_column(inner).ok()?.data_type() != field.data_type()
+    if !supports_null_equal_identity(reference.field.data_type())
+        || schema.field_from_column(inner).ok()?.data_type()
+            != reference.field.data_type()
     {
         return None;
     }
     Some(LiftedComparison {
-        binding: *outer_references.get(outer)?,
+        binding: *outer_references.get(&reference.key())?,
         op,
         column: inner.clone(),
     })
@@ -437,6 +437,7 @@ pub(super) fn exists_body_is_total(plan: &LogicalPlan) -> Result<bool> {
             LogicalPlan::EmptyRelation(_)
             | LogicalPlan::SubqueryAlias(_)
             | LogicalPlan::Subquery(_) => true,
+            LogicalPlan::Extension(_) => CorrelationScope::from_plan(node).is_some(),
             LogicalPlan::Values(values) => {
                 values.values.iter().flatten().all(total_value)
             }
@@ -461,7 +462,7 @@ pub(super) fn exists_body_is_total(plan: &LogicalPlan) -> Result<bool> {
 #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
 fn exists_expr_is_total(expr: &Expr, schema: &DFSchema) -> bool {
     let value = |expr: &Expr| {
-        total_value(expr) || matches!(without_alias(expr), Expr::OuterReferenceColumn(..))
+        total_value(expr) || OuterReference::from_expr(without_alias(expr)).is_some()
     };
     match without_alias(expr) {
         Expr::BinaryExpr(BinaryExpr { left, op, right }) => match op {

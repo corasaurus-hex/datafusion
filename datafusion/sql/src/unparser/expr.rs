@@ -612,6 +612,9 @@ impl Unparser<'_> {
                 Ok(ast::Expr::value(ast::Value::Placeholder(p.id.to_string())))
             }
             Expr::OuterReferenceColumn(_, col) => self.col_to_sql(col),
+            Expr::BoundOuterReference(..) => {
+                not_impl_err!("Analyze experimental SQL bindings before unparsing")
+            }
             Expr::Unnest(unnest) => self.unnest_to_sql(unnest),
             Expr::HigherOrderFunction(HigherOrderFunction { func, args }) => {
                 let func_name = func.name();

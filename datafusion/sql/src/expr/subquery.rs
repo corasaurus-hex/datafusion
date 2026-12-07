@@ -5,7 +5,7 @@
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
 use datafusion_common::{DFSchema, Diagnostic, Result, Span, Spans, plan_err};
 use datafusion_expr::expr::{Exists, InSubquery, SetComparison, SetQuantifier};
-use datafusion_expr::{Expr, LogicalPlan, Subquery};
+use datafusion_expr::{CorrelationScope, Expr, LogicalPlan, Subquery};
 use sqlparser::ast::Expr as SQLExpr;
 use sqlparser::ast::{BinaryOperator, Query, SelectItem, SetExpr};
 use std::sync::Arc;
@@ -18,10 +18,9 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         input_schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<Expr> {
-        planner_context.append_outer_query_schema(input_schema.clone().into());
-        let sub_plan = self.query_to_plan(subquery, planner_context)?;
+        let sub_plan =
+            self.plan_subquery_body(subquery, input_schema, planner_context)?;
         let outer_ref_columns = sub_plan.all_out_ref_exprs();
-        planner_context.pop_outer_query_schema();
         Ok(Expr::Exists(Exists {
             subquery: Subquery {
                 subquery: Arc::new(sub_plan),
@@ -40,8 +39,6 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         input_schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<Expr> {
-        planner_context.append_outer_query_schema(Arc::new(input_schema.clone()));
-
         let mut spans = Spans::new();
         if let SetExpr::Select(select) = &subquery.body.as_ref() {
             for item in &select.projection {
@@ -53,9 +50,9 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             }
         }
 
-        let sub_plan = self.query_to_plan(subquery, planner_context)?;
+        let sub_plan =
+            self.plan_subquery_body(subquery, input_schema, planner_context)?;
         let outer_ref_columns = sub_plan.all_out_ref_exprs();
-        planner_context.pop_outer_query_schema();
 
         // A tuple `(a, b) IN (SELECT x, y ...)` compares one subquery column per
         // tuple element (the counts are checked once the tuple is planned, see
@@ -89,7 +86,6 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         input_schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<Expr> {
-        planner_context.append_outer_query_schema(Arc::new(input_schema.clone()));
         let mut spans = Spans::new();
         if let SetExpr::Select(select) = subquery.body.as_ref() {
             for item in &select.projection {
@@ -100,9 +96,9 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 }
             }
         }
-        let sub_plan = self.query_to_plan(subquery, planner_context)?;
+        let sub_plan =
+            self.plan_subquery_body(subquery, input_schema, planner_context)?;
         let outer_ref_columns = sub_plan.all_out_ref_exprs();
-        planner_context.pop_outer_query_schema();
 
         self.validate_single_column(
             &sub_plan,
@@ -116,6 +112,41 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             outer_ref_columns,
             spans,
         }))
+    }
+
+    fn plan_subquery_body(
+        &self,
+        query: Query,
+        input_schema: &DFSchema,
+        planner_context: &mut PlannerContext,
+    ) -> Result<LogicalPlan> {
+        let schema = Arc::new(input_schema.clone());
+        let frame = if self
+            .context_provider
+            .options()
+            .optimizer
+            .enable_top_down_decorrelation
+        {
+            Some(planner_context.append_bound_outer_query_schema(Arc::clone(&schema)))
+        } else {
+            planner_context.append_outer_query_schema(Arc::clone(&schema));
+            None
+        };
+        let body = self.query_to_plan(query, planner_context);
+        planner_context.pop_outer_query_schema();
+        let body = body?;
+        if let Some(id) = frame
+            && id.is_referenced_by(&body)?
+        {
+            Ok(CorrelationScope {
+                id,
+                original_schema: schema,
+                body: Arc::new(body),
+            }
+            .into_plan())
+        } else {
+            Ok(body)
+        }
     }
 
     fn validate_single_column(
@@ -162,8 +193,6 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         input_schema: &DFSchema,
         planner_context: &mut PlannerContext,
     ) -> Result<Expr> {
-        planner_context.append_outer_query_schema(Arc::new(input_schema.clone()));
-
         let mut spans = Spans::new();
         if let SetExpr::Select(select) = subquery.body.as_ref() {
             for item in &select.projection {
@@ -175,9 +204,9 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             }
         }
 
-        let sub_plan = self.query_to_plan(subquery, planner_context)?;
+        let sub_plan =
+            self.plan_subquery_body(subquery, input_schema, planner_context)?;
         let outer_ref_columns = sub_plan.all_out_ref_exprs();
-        planner_context.pop_outer_query_schema();
 
         self.validate_single_column(
             &sub_plan,
