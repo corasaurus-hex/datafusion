@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::TableProvider;
 use crate::cte_worktable::CteWorkTable;
@@ -95,14 +96,92 @@ pub fn provider_as_source(
     Arc::new(DefaultTableSource::new(table_provider))
 }
 
-/// Attempt to downcast a TableSource to DefaultTableSource and access the
-/// TableProvider. This will only work with a TableSource created by DataFusion.
+struct TableFunctionSource {
+    source: DefaultTableSource,
+    identity: u64,
+}
+
+impl TableSource for TableFunctionSource {
+    fn schema(&self) -> SchemaRef {
+        self.source.schema()
+    }
+
+    fn scan_identity(&self) -> Option<u64> {
+        Some(self.identity)
+    }
+
+    fn constraints(&self) -> Option<&Constraints> {
+        self.source.constraints()
+    }
+
+    fn table_type(&self) -> TableType {
+        self.source.table_type()
+    }
+
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> datafusion_common::Result<Vec<TableProviderFilterPushDown>> {
+        self.source.supports_filters_pushdown(filters)
+    }
+
+    fn supports_skip_pushdown(&self) -> bool {
+        self.source.supports_skip_pushdown()
+    }
+
+    fn get_logical_plan(&'_ self) -> Option<Cow<'_, datafusion_expr::LogicalPlan>> {
+        self.source.get_logical_plan()
+    }
+
+    fn cte_work_table_name(&self) -> Option<&str> {
+        self.source.cte_work_table_name()
+    }
+
+    fn with_cte_work_table(
+        &self,
+        name: &str,
+        schema: SchemaRef,
+    ) -> Option<Arc<dyn TableSource>> {
+        self.source.with_cte_work_table(name, schema)
+    }
+
+    fn get_column_default(&self, column: &str) -> Option<&Expr> {
+        self.source.get_column_default(column)
+    }
+}
+
+/// Adapt the provider returned by one table-function invocation.
+///
+/// Even two calls with the same arguments can produce different providers.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub fn table_function_as_source(
+    provider: Arc<dyn TableProvider>,
+) -> Arc<dyn TableSource> {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    Arc::new(TableFunctionSource {
+        source: DefaultTableSource::new(provider),
+        identity: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+    })
+}
+
+/// Access the original [`TableProvider`] from a source adapted by DataFusion.
 pub fn source_as_provider(
     source: &Arc<dyn TableSource>,
 ) -> datafusion_common::Result<Arc<dyn TableProvider>> {
-    match source.as_ref().downcast_ref::<DefaultTableSource>() {
+    let source = source.downcast_ref::<DefaultTableSource>().or_else(|| {
+        source
+            .downcast_ref::<TableFunctionSource>()
+            .map(|source| &source.source)
+    });
+    match source {
         Some(source) => Ok(Arc::clone(&source.table_provider)),
-        _ => internal_err!("TableSource was not DefaultTableSource"),
+        None => internal_err!("TableSource was not created from a TableProvider"),
     }
 }
 

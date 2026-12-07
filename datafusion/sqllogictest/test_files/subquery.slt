@@ -2909,6 +2909,50 @@ physical_plan
 statement ok
 RESET datafusion.explain.logical_plan_only;
 
+# https://github.com/apache/datafusion/issues/27535
+query II
+SELECT (SELECT * FROM generate_series(1, 1)) AS first,
+       (SELECT * FROM generate_series(2, 2)) AS second;
+----
+1 2
+
+query II
+SELECT (SELECT * FROM generate_series(2, 2)) AS first,
+       (SELECT * FROM generate_series(1, 1)) AS second;
+----
+2 1
+
+query II
+SELECT (SELECT * FROM range(1, 2)) AS first,
+       (SELECT * FROM range(2, 3)) AS second;
+----
+1 2
+
+query II
+SELECT (SELECT COUNT(*) FROM generate_series(1, 2)) AS deux,
+       (SELECT COUNT(*) FROM generate_series(1, 4)) AS quatre;
+----
+2 4
+
+query II
+SELECT (SELECT * FROM generate_series(1, 1) AS a) AS first,
+       (SELECT * FROM generate_series(2, 2) AS b) AS second;
+----
+1 2
+
+# Physical scalar planning must distinguish the calls even without logical CSE.
+statement ok
+SET datafusion.optimizer.max_passes = 0;
+
+query II
+SELECT (SELECT * FROM generate_series(1, 1)) AS first,
+       (SELECT * FROM generate_series(2, 2)) AS second;
+----
+1 2
+
+statement ok
+RESET datafusion.optimizer.max_passes;
+
 #############
 ## Additional edge cases inspired by DuckDB scalar subquery bugs and tests.
 ## References:

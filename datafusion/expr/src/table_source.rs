@@ -82,6 +82,22 @@ pub trait TableSource: Any + Sync + Send {
     /// Get a reference to the schema for this table
     fn schema(&self) -> SchemaRef;
 
+    /// A stable identity for a source whose name does not identify its data,
+    /// such as a single table-function invocation.
+    ///
+    /// A source sharing an identity with another source must be interchangeable
+    /// with it when the rest of the scan is equal.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn scan_identity(&self) -> Option<u64> {
+        None
+    }
+
     /// Get primary key indices, if any
     fn constraints(&self) -> Option<&Constraints> {
         None

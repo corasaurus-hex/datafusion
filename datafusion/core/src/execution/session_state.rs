@@ -23,6 +23,8 @@ use crate::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
 use arrow_schema::DataType;
 use arrow_schema::FieldRef;
 use datafusion_catalog::MemoryCatalogProviderList;
+#[cfg(feature = "sql")]
+use datafusion_catalog::default_table_source::table_function_as_source;
 use datafusion_catalog::information_schema::{
     INFORMATION_SCHEMA, InformationSchemaProvider,
 };
@@ -2290,7 +2292,7 @@ impl ContextProvider for SessionContextProvider<'_> {
         let provider = tbl_func
             .create_table_provider_with_args(TableFunctionArgs::new(&args, self.state))?;
 
-        Ok(provider_as_source(provider))
+        Ok(table_function_as_source(provider))
     }
 
     /// Create a new CTE work table for a recursive CTE logical plan

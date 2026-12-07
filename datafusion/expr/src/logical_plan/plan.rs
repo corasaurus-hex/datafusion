@@ -3339,6 +3339,7 @@ impl Debug for TableScan {
 impl PartialEq for TableScan {
     fn eq(&self, other: &Self) -> bool {
         self.table_name == other.table_name
+            && self.source.scan_identity() == other.source.scan_identity()
             && self.projection == other.projection
             && self.projected_schema == other.projected_schema
             && self.filters == other.filters
@@ -3349,14 +3350,14 @@ impl PartialEq for TableScan {
 
 impl Eq for TableScan {}
 
-// Manual implementation needed because of `source` and `projected_schema` fields.
-// Comparison excludes these field.
+// Table sources compare by scan identity. Schemas have no partial ordering.
 impl PartialOrd for TableScan {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         #[derive(PartialEq, PartialOrd)]
         struct ComparableTableScan<'a> {
             /// The name of the table
             pub table_name: &'a TableReference,
+            pub source_identity: Option<u64>,
             /// Optional column indices to use as a projection
             pub projection: &'a Option<Vec<usize>>,
             /// Optional expressions to be used as filters by the table provider
@@ -3368,6 +3369,7 @@ impl PartialOrd for TableScan {
         }
         let comparable_self = ComparableTableScan {
             table_name: &self.table_name,
+            source_identity: self.source.scan_identity(),
             projection: &self.projection,
             filters: &self.filters,
             fetch: &self.fetch,
@@ -3375,6 +3377,7 @@ impl PartialOrd for TableScan {
         };
         let comparable_other = ComparableTableScan {
             table_name: &other.table_name,
+            source_identity: other.source.scan_identity(),
             projection: &other.projection,
             filters: &other.filters,
             fetch: &other.fetch,
@@ -3390,6 +3393,9 @@ impl PartialOrd for TableScan {
 impl Hash for TableScan {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.table_name.hash(state);
+        if let Some(identity) = self.source.scan_identity() {
+            identity.hash(state);
+        }
         self.projection.hash(state);
         self.projected_schema.hash(state);
         self.filters.hash(state);
