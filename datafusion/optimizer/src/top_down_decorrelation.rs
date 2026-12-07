@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+mod quantified;
 mod scalar;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,13 +15,14 @@ use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
 use datafusion_common::{
-    Column, DFSchema, DFSchemaRef, NullEquality, Result, TableReference,
+    Column, DFSchema, DFSchemaRef, NullEquality, Result, ScalarValue, TableReference,
     internal_datafusion_err, internal_err, not_impl_err, plan_err,
 };
 use datafusion_expr::{
     Aggregate, Expr, ExprSchemable, Join, JoinConstraint, JoinType, LogicalPlan,
     LogicalPlanBuilder, MaterializedCteBuilder, Operator as BinaryOperator, Subquery,
-    SubqueryAlias, binary_expr, expr_rewriter::NamePreserver, lit, when,
+    SubqueryAlias, binary_expr, case, expr::SetQuantifier, expr_rewriter::NamePreserver,
+    lit, when,
 };
 
 use crate::analyzer::AnalyzerRule;
@@ -107,6 +109,7 @@ struct DependentJoin {
 #[derive(Debug)]
 enum DependentConsumer {
     Exists(Column),
+    Quantified(Box<QuantifiedComparison>),
     Scalar {
         output: Column,
         cardinality: ScalarCardinality,
@@ -115,6 +118,16 @@ enum DependentConsumer {
         join: Box<Join>,
         outer_references: BTreeMap<Column, BindingId>,
     },
+}
+
+#[derive(Debug)]
+struct QuantifiedComparison {
+    probe: Expr,
+    outer_references: BTreeMap<Column, BindingId>,
+    op: BinaryOperator,
+    quantifier: SetQuantifier,
+    output: Column,
+    nullable: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -282,7 +295,7 @@ impl Lowerer {
         let mut used_bindings = Bindings::new();
         let mut outer_references = BTreeMap::new();
         let mut lower_expression = |expr: Expr| {
-            check_scalar_placement(&expr)?;
+            check_consumer_placement(&expr)?;
             expr.transform_down(|expr| {
                 let subquery = match &expr {
                     Expr::OuterReferenceColumn(field, column) => {
@@ -316,12 +329,10 @@ impl Lowerer {
                 let consumer = match &expr {
                     Expr::Exists(_) => "EXISTS",
                     Expr::ScalarSubquery(_) => "scalar subquery",
-                    _ => {
-                        return not_impl_err!(
-                            "top-down decorrelation of {}",
-                            expr.variant_name()
-                        );
+                    Expr::InSubquery(_) | Expr::SetComparison(_) => {
+                        "quantified comparison"
                     }
+                    _ => unreachable!("validated subquery expression"),
                 };
                 if !matches!(plan, LogicalPlan::Filter(_) | LogicalPlan::Projection(_)) {
                     return not_impl_err!(
@@ -342,6 +353,9 @@ impl Lowerer {
                         )?;
                         let mark = Expr::Column(mark);
                         (join, if exists.negated { mark.not() } else { mark })
+                    }
+                    Expr::InSubquery(_) | Expr::SetComparison(_) => {
+                        self.quantified_join(&expr, outer, inner, scope.id)?
                     }
                     Expr::ScalarSubquery(_) => {
                         if subquery.subquery.schema().fields().len() != 1 {
@@ -459,6 +473,105 @@ impl Lowerer {
         })
     }
 
+    fn quantified_join(
+        &mut self,
+        expr: &Expr,
+        outer: LoweredPlan,
+        inner: LoweredPlan,
+        scope: ScopeId,
+    ) -> Result<(LoweredPlan, Expr)> {
+        let (probe, op, quantifier, negated) = match expr {
+            Expr::InSubquery(in_subquery) => (
+                in_subquery.expr.as_ref(),
+                BinaryOperator::Eq,
+                SetQuantifier::Any,
+                in_subquery.negated,
+            ),
+            Expr::SetComparison(comparison) => (
+                comparison.expr.as_ref(),
+                comparison.op,
+                comparison.quantifier,
+                false,
+            ),
+            _ => unreachable!("validated quantified comparison"),
+        };
+        if inner.schema().fields().len() != 1 {
+            return not_impl_err!(
+                "top-down decorrelation of a row-valued quantified comparison"
+            );
+        }
+        if !matches!(
+            op,
+            BinaryOperator::Eq
+                | BinaryOperator::NotEq
+                | BinaryOperator::Lt
+                | BinaryOperator::LtEq
+                | BinaryOperator::Gt
+                | BinaryOperator::GtEq
+        ) {
+            return not_impl_err!(
+                "top-down decorrelation of quantified comparison with {op}"
+            );
+        }
+        if probe.is_volatile() {
+            return not_impl_err!(
+                "top-down decorrelation of a volatile quantified comparison probe"
+            );
+        }
+        let mut bindings = Bindings::new();
+        let mut outer_references = BTreeMap::new();
+        probe.apply(|child| {
+            match child {
+                Expr::OuterReferenceColumn(field, column) => {
+                    let (id, field) = self.resolve(column, field)?;
+                    bindings.insert(id, field);
+                    outer_references.insert(column.clone(), id);
+                }
+                Expr::Exists(_) | Expr::InSubquery(_) | Expr::SetComparison(_)
+                | Expr::ScalarSubquery(_) => {
+                    return not_impl_err!("top-down decorrelation of a subquery in a quantified comparison probe");
+                }
+                _ => {}
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        let data_type = probe.get_type(outer.schema())?;
+        if !supports_null_equal_identity(&data_type) {
+            return not_impl_err!(
+                "top-down decorrelation of quantified comparison with probe type {data_type}"
+            );
+        }
+        let nullable = expr.nullable(outer.schema())?;
+        let output = self.new_result_column(outer.schema(), "quantified");
+        let schema =
+            outer.with_output(Field::new(&output.name, DataType::Boolean, nullable))?;
+        let replacement = Expr::Column(output.clone());
+        let comparison = QuantifiedComparison {
+            probe: probe.clone(),
+            outer_references,
+            op,
+            quantifier,
+            output,
+            nullable,
+        };
+        let join = LoweredPlan::dependent_join(
+            outer,
+            inner,
+            scope,
+            DependentConsumer::Quantified(Box::new(comparison)),
+            schema,
+            bindings,
+        );
+        Ok((
+            join,
+            if negated {
+                replacement.not()
+            } else {
+                replacement
+            },
+        ))
+    }
+
     fn resolve(
         &self,
         column: &Column,
@@ -527,32 +640,56 @@ fn lateral_body(plan: &LogicalPlan) -> Option<LogicalPlan> {
     }
 }
 
-fn check_scalar_placement(expr: &Expr) -> Result<()> {
+fn check_consumer_placement(expr: &Expr) -> Result<()> {
     expr.apply(|expr| {
         if expr.short_circuits()
             || matches!(expr, Expr::Between(_) | Expr::InList(_) | Expr::Lambda(_))
         {
-            // Deferring the row-count error cannot defer evaluation of the
-            // right relation, which may also fail.
-            let contains_scalar = expr.exists(|child| match child {
-                Expr::ScalarSubquery(subquery)
-                    if subquery.outer_ref_columns.is_empty() =>
+            // Their input relations could fail before the expression needs the result.
+            expr.apply(|child| {
+                let (subquery, kind) = match child {
+                    Expr::ScalarSubquery(subquery) => (subquery, "scalar subquery"),
+                    Expr::InSubquery(membership) => {
+                        (&membership.subquery, "quantified comparison")
+                    }
+                    Expr::SetComparison(comparison) => {
+                        (&comparison.subquery, "quantified comparison")
+                    }
+                    _ => return Ok(TreeNodeRecursion::Continue),
+                };
+                if !subquery.outer_ref_columns.is_empty()
+                    || has_correlation(&subquery.subquery)?
                 {
-                    has_correlation(&subquery.subquery)
+                    return not_impl_err!(
+                        "top-down decorrelation of a conditionally evaluated {kind}"
+                    );
                 }
-                Expr::ScalarSubquery(_) => Ok(true),
-                _ => Ok(false),
+                Ok(TreeNodeRecursion::Continue)
             })?;
-            if contains_scalar {
-                return not_impl_err!(
-                    "top-down decorrelation of a conditionally evaluated scalar subquery"
-                );
-            }
             return Ok(TreeNodeRecursion::Jump);
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
     Ok(())
+}
+
+fn supports_null_equal_identity(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Boolean
+            | DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Date32
+            | DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+    )
 }
 
 fn check_deterministic(plan: &LogicalPlan, consumer: &str) -> Result<()> {
@@ -968,25 +1105,11 @@ impl Rewriter {
             .free_bindings
             .iter()
             .map(|(id, field)| {
-                match field.data_type() {
-                    DataType::Boolean
-                    | DataType::Int8
-                    | DataType::Int16
-                    | DataType::Int32
-                    | DataType::Int64
-                    | DataType::UInt8
-                    | DataType::UInt16
-                    | DataType::UInt32
-                    | DataType::UInt64
-                    | DataType::Date32
-                    | DataType::Utf8
-                    | DataType::LargeUtf8
-                    | DataType::Utf8View => {}
-                    other => {
-                        return not_impl_err!(
-                            "top-down decorrelation with binding type {other}"
-                        );
-                    }
+                if !supports_null_equal_identity(field.data_type()) {
+                    return not_impl_err!(
+                        "top-down decorrelation with binding type {}",
+                        field.data_type()
+                    );
                 }
                 if id.scope == scope {
                     Ok(local_columns[id.slot].clone())
@@ -1003,27 +1126,44 @@ impl Rewriter {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let (left, shared, right_domain) = if left_keys.is_empty() {
-            (left, None, None)
+        let (left, probe_column) =
+            if let DependentConsumer::Quantified(comparison) = &consumer {
+                let probe = bind_expression(
+                    comparison.probe.clone(),
+                    &comparison.outer_references,
+                    domain,
+                )?;
+                let column = Column::new_unqualified(self.new_name("probe"));
+                let visible = left.schema().columns().into_iter().map(Expr::Column);
+                let left = LogicalPlanBuilder::from(left)
+                    .project(visible.chain([probe.alias(&column.name)]))?
+                    .build()?;
+                (left, Some(column))
+            } else {
+                (left, None)
+            };
+        let (left, shared) = if left_keys.is_empty() && probe_column.is_none() {
+            (left, None)
         } else {
             // Both consumers must see the same outer rows, including values from sources
             // or expressions whose results may change between evaluations.
             let shared = MaterializedCteBuilder::new(self.new_name("outer"), left);
+            (shared.scan().into(), Some(shared))
+        };
+        let right_domain = if left_keys.is_empty() {
+            None
+        } else {
             let columns =
                 self.new_binding_columns(subquery.free_bindings.keys().copied());
             let projected_keys = left_keys
                 .iter()
                 .zip(columns.values())
                 .map(|(src, dest)| Expr::Column(src.clone()).alias(&dest.name));
-            let plan = LogicalPlanBuilder::from(LogicalPlan::from(shared.scan()))
+            let plan = LogicalPlanBuilder::from(left.clone())
                 .project(projected_keys)?
                 .distinct()?
                 .build()?;
-            (
-                shared.scan().into(),
-                Some(shared),
-                Some(Domain { plan, columns }),
-            )
+            Some(Domain { plan, columns })
         };
 
         let right = self.rewrite(*subquery, right_domain.as_ref())?;
@@ -1031,6 +1171,16 @@ impl Rewriter {
             DependentConsumer::Exists(mark) => {
                 self.attach_exists(left, right, left_keys, right_domain.as_ref(), mark)?
             }
+            DependentConsumer::Quantified(comparison) => self.attach_quantified(
+                left,
+                right,
+                left_keys,
+                right_domain.as_ref(),
+                probe_column
+                    .as_ref()
+                    .expect("quantified comparison has a materialized probe"),
+                *comparison,
+            )?,
             DependentConsumer::Scalar {
                 output,
                 cardinality,
@@ -1124,6 +1274,98 @@ impl Rewriter {
             .project(output)?
             .build()
     }
+
+    fn attach_quantified(
+        &mut self,
+        left: LogicalPlan,
+        right: LogicalPlan,
+        mut left_keys: Vec<Column>,
+        right_domain: Option<&Domain>,
+        probe: &Column,
+        comparison: QuantifiedComparison,
+    ) -> Result<LogicalPlan> {
+        let (qualifier, field) = right.schema().qualified_field(0);
+        let right_value = Expr::Column(Column::new(qualifier.cloned(), field.name()));
+        let binding_count = left_keys.len();
+        left_keys.push(probe.clone());
+        let summary_keys = left_keys
+            .iter()
+            .map(|_| Column::new_unqualified(self.new_name("comparison_key")))
+            .collect::<Vec<_>>();
+        let probes = LogicalPlanBuilder::from(left.clone())
+            .project(
+                left_keys
+                    .iter()
+                    .zip(&summary_keys)
+                    .map(|(src, dest)| Expr::Column(src.clone()).alias(&dest.name)),
+            )?
+            .distinct()?;
+        // Only real RHS rows contribute comparisons. The probe does not select
+        // the RHS, so only the preceding binding columns join these relations.
+        let pairs = if let Some(domain) = right_domain {
+            probes.join_detailed(
+                right,
+                JoinType::Inner,
+                (
+                    summary_keys[..binding_count].to_vec(),
+                    domain.columns.values().cloned().collect::<Vec<_>>(),
+                ),
+                None,
+                NullEquality::NullEqualsNull,
+            )?
+        } else {
+            probes.cross_join(right)?
+        };
+        let probe_value = Expr::Column(summary_keys[binding_count].clone());
+        let cmp = binary_expr(probe_value, comparison.op, right_value);
+        let decisive = matches!(comparison.quantifier, SetQuantifier::Any);
+
+        // A decisive comparison wins over UNKNOWN, which wins over the identity.
+        const DECISIVE: i8 = 2;
+        const UNKNOWN: i8 = 1;
+        const NEUTRAL: i8 = 0;
+        let rank = case(cmp)
+            .when(lit(decisive), lit(DECISIVE))
+            .when(lit(!decisive), lit(NEUTRAL))
+            .otherwise(lit(UNKNOWN))?;
+        let state_name = self.new_name("comparison_state");
+        let summary = pairs
+            .aggregate(
+                summary_keys.iter().cloned().map(Expr::Column),
+                [quantified::summarize_outcomes(rank).alias(&state_name)],
+            )?
+            .build()?;
+        let state = Expr::Column(Column::new_unqualified(state_name));
+        let has_decisive = Expr::IsTrue(Box::new(state.clone().eq(lit(DECISIVE))));
+        let value = if comparison.nullable {
+            when(has_decisive, lit(decisive))
+                .when(state.eq(lit(UNKNOWN)), lit(ScalarValue::Boolean(None)))
+                .otherwise(lit(!decisive))?
+        } else if decisive {
+            has_decisive
+        } else {
+            has_decisive.not()
+        };
+        let outer_columns = left
+            .schema()
+            .columns()
+            .into_iter()
+            .filter(|column| column != probe);
+        LogicalPlanBuilder::from(left)
+            .join_detailed(
+                summary,
+                JoinType::Left,
+                (left_keys, summary_keys),
+                None,
+                NullEquality::NullEqualsNull,
+            )?
+            .project(
+                outer_columns
+                    .map(Expr::Column)
+                    .chain([value.alias(comparison.output.name)]),
+            )?
+            .build()
+    }
 }
 
 fn attach_scalar(
@@ -1174,25 +1416,31 @@ fn bind_expressions(
 ) -> Result<Vec<Expr>> {
     plan.expressions()
         .into_iter()
-        .map(|expr| {
-            expr.transform_up(|expr| {
-                if let Expr::OuterReferenceColumn(_, column) = &expr {
-                    let replacement = outer_references
-                        .get(column)
-                        .and_then(|id| domain?.columns.get(id))
-                        .ok_or_else(|| {
-                            internal_datafusion_err!(
-                                "top-down decorrelation lost binding for {column}"
-                            )
-                        })?;
-                    Ok(Transformed::yes(Expr::Column(replacement.clone())))
-                } else {
-                    Ok(Transformed::no(expr))
-                }
-            })
-            .data()
-        })
+        .map(|expr| bind_expression(expr, outer_references, domain))
         .collect()
+}
+
+fn bind_expression(
+    expr: Expr,
+    outer_references: &BTreeMap<Column, BindingId>,
+    domain: Option<&Domain>,
+) -> Result<Expr> {
+    expr.transform_up(|expr| {
+        if let Expr::OuterReferenceColumn(_, column) = &expr {
+            let replacement = outer_references
+                .get(column)
+                .and_then(|id| domain?.columns.get(id))
+                .ok_or_else(|| {
+                    internal_datafusion_err!(
+                        "top-down decorrelation lost binding for {column}"
+                    )
+                })?;
+            Ok(Transformed::yes(Expr::Column(replacement.clone())))
+        } else {
+            Ok(Transformed::no(expr))
+        }
+    })
+    .data()
 }
 
 fn join_with_binding_keys(

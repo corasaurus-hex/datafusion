@@ -482,4 +482,141 @@ SELECT CASE WHEN o.k = 0 THEN (SELECT 1 / (i.v - i.v) FROM scalar_rows i WHERE i
 FROM (SELECT k FROM scalar_keys WHERE k = 1) o;
 
 statement ok
+CREATE TABLE quantified_probes(id INT NOT NULL, k INT, cohort INT NOT NULL, v INT NOT NULL);
+
+statement ok
+INSERT INTO quantified_probes VALUES
+    (1, 1, 10, 2), (1, 1, 10, 2), (2, 1, 10, 6), (3, 1, 10, 1),
+    (4, 1, 20, 2), (5, 1, 30, 0), (6, 1, 20, 0), (7, NULL, 10, 3),
+    (8, NULL, 20, 3), (9, 2, 10, 0), (10, 2, 20, 4), (11, 2, 30, 1);
+
+statement ok
+CREATE TABLE quantified_values(k INT, cohort INT NOT NULL, v INT NOT NULL);
+
+statement ok
+INSERT INTO quantified_values VALUES
+    (1, 10, 2), (1, 10, 0), (1, 10, 5), (1, 20, 0), (NULL, 10, 3),
+    (NULL, 20, 1), (2, 10, 2), (2, 20, 1), (2, 20, 2), (2, 30, 1), (2, 30, 2);
+
+# Different probes share (k, cohort). NULLIF makes both operands nullable.
+query IBBBB rowsort
+SELECT o.id,
+    NULLIF(o.v, 0) IN (SELECT NULLIF(i.v, 0) FROM quantified_values i
+                      WHERE i.k IS NOT DISTINCT FROM o.k AND i.cohort = o.cohort),
+    NULLIF(o.v, 0) NOT IN (SELECT NULLIF(i.v, 0) FROM quantified_values i
+                          WHERE i.k IS NOT DISTINCT FROM o.k AND i.cohort = o.cohort),
+    NULLIF(o.v, 0) > ANY (SELECT NULLIF(i.v, 0) FROM quantified_values i
+                         WHERE i.k IS NOT DISTINCT FROM o.k AND i.cohort = o.cohort),
+    NULLIF(o.v, 0) > ALL (SELECT NULLIF(i.v, 0) FROM quantified_values i
+                         WHERE i.k IS NOT DISTINCT FROM o.k AND i.cohort = o.cohort)
+FROM quantified_probes o;
+----
+1 true false NULL false
+1 true false NULL false
+10 false true true true
+11 true false false false
+2 NULL NULL true NULL
+3 NULL NULL NULL false
+4 NULL NULL NULL NULL
+5 false true false true
+6 NULL NULL NULL NULL
+7 true false false false
+8 false true true true
+9 NULL NULL NULL NULL
+
+query I rowsort
+SELECT o.id FROM quantified_probes o
+WHERE NULLIF(o.v, 0) IN (SELECT NULLIF(i.v, 0) FROM quantified_values i
+                         WHERE i.k IS NOT DISTINCT FROM o.k AND i.cohort = o.cohort);
+----
+1
+1
+11
+7
+
+query I rowsort
+SELECT o.id FROM quantified_probes o
+WHERE NULLIF(o.v, 0) NOT IN (SELECT NULLIF(i.v, 0) FROM quantified_values i
+                             WHERE i.k IS NOT DISTINCT FROM o.k AND i.cohort = o.cohort);
+----
+10
+5
+8
+
+query I rowsort
+SELECT o.id FROM quantified_probes o
+WHERE NULLIF(o.v, 0) > ANY (SELECT NULLIF(i.v, 0) FROM quantified_values i
+                            WHERE i.k IS NOT DISTINCT FROM o.k AND i.cohort = o.cohort);
+----
+10
+2
+8
+
+query I rowsort
+SELECT o.id FROM quantified_probes o
+WHERE NULLIF(o.v, 0) > ALL (SELECT NULLIF(i.v, 0) FROM quantified_values i
+                            WHERE i.k IS NOT DISTINCT FROM o.k AND i.cohort = o.cohort);
+----
+10
+5
+8
+
+# A NULL binding does not match a SQL equality predicate.
+query IB rowsort
+SELECT o.id, CAST(o.v AS BIGINT) IN (
+    SELECT i.v FROM quantified_values i WHERE i.k = o.k AND i.cohort = o.cohort
+) FROM quantified_probes o;
+----
+1 true
+1 true
+10 false
+11 true
+2 false
+3 false
+4 false
+5 false
+6 true
+7 false
+8 false
+9 false
+
+query IB rowsort
+SELECT o.id, x.m
+FROM (SELECT * FROM quantified_probes WHERE id = 7 OR id = 8) o
+CROSS JOIN LATERAL (
+    SELECT o.v > ANY (SELECT i.v FROM quantified_values i
+                      WHERE i.k IS NOT DISTINCT FROM o.k AND i.cohort = o.cohort) AS m
+) x;
+----
+7 false
+8 true
+
+# Only the nested EXISTS is correlated. The membership consumer has no binding keys.
+query IB rowsort
+SELECT o.id, o.v IN (
+    SELECT i.v FROM quantified_values i
+    WHERE EXISTS (SELECT 1 FROM quantified_values j WHERE j.k = i.k AND j.cohort = i.cohort)
+) FROM (SELECT * FROM quantified_probes WHERE id = 2 OR id = 3) o;
+----
+2 false
+3 true
+
+query error top-down decorrelation of a volatile quantified comparison probe
+SELECT CAST(random() AS INT) IN (SELECT i.v FROM quantified_values i WHERE i.k = o.k)
+FROM quantified_probes o;
+
+query error top-down decorrelation of a volatile quantified comparison subquery
+SELECT o.v = ANY (SELECT CAST(random() AS INT) FROM quantified_values i WHERE i.k = o.k)
+FROM quantified_probes o;
+
+query error top-down decorrelation of a conditionally evaluated quantified comparison
+SELECT CASE WHEN o.id < 0 THEN o.v IN (
+    SELECT 1 / (i.v - i.v) FROM quantified_values i WHERE i.k = o.k
+) END FROM quantified_probes o;
+
+query error top-down decorrelation of a row-valued quantified comparison
+SELECT (o.v, o.cohort) IN (SELECT i.v, i.cohort FROM quantified_values i WHERE i.k = o.k)
+FROM quantified_probes o;
+
+statement ok
 RESET datafusion.optimizer.enable_top_down_decorrelation;
