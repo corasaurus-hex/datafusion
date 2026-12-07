@@ -535,6 +535,52 @@ FROM (VALUES (1), (2)) o(k) CROSS JOIN LATERAL (
 1 NULL NULL 255 3 1
 2 NULL NULL 255 3 0
 
+# A padded grouping set still carries the non-null binding into later grouping expressions.
+query IIB
+SELECT o.k, o.p, o.p IN (
+    SELECT count(*)
+    FROM (
+        SELECT q2.v + o.p AS v
+        FROM (
+            SELECT CAST(row_number() OVER (ORDER BY q1.v NULLS LAST) AS BIGINT) AS v
+            FROM (
+                SELECT i.v
+                FROM (SELECT CAST(NULL AS BIGINT) AS k, CAST(NULL AS BIGINT) AS v WHERE false) i
+                WHERE i.k IS NOT DISTINCT FROM o.k
+                GROUP BY GROUPING SETS ((i.v), ())
+            ) q1
+        ) q2
+    ) q3
+    GROUP BY q3.v
+) AS result
+FROM (VALUES (CAST(-1 AS BIGINT), CAST(1 AS BIGINT))) o(k, p);
+----
+-1 1 true
+
+# Genuine nulls in a binding and grouping-set nulls in the visible field both survive.
+query IIIIII rowsort
+SELECT o.k, o.p, x.j, x.g, x.v, x.n
+FROM (VALUES (1, 10), (2, NULL), (3, 30)) o(k, p)
+CROSS JOIN LATERAL (
+    SELECT j, g, v, count(*) AS n
+    FROM (
+        SELECT j, g, CAST(row_number() OVER (ORDER BY j NULLS LAST, g) AS BIGINT) + o.p AS v
+        FROM (
+            SELECT i.j, GROUPING(i.j) AS g
+            FROM grouping_rows i WHERE i.k = o.k
+            GROUP BY GROUPING SETS ((i.j), ())
+        ) groups
+    ) numbered
+    GROUP BY j, g, v
+) x;
+----
+1 10 10 0 11 1
+1 10 NULL 0 12 1
+1 10 NULL 1 13 1
+2 NULL 40 0 NULL 1
+2 NULL NULL 1 NULL 1
+3 30 NULL 1 31 1
+
 statement ok
 CREATE TABLE days(d DATE) AS
 VALUES (DATE '2024-01-01'), (DATE '2024-01-01'), (DATE '2024-01-02'), (NULL);

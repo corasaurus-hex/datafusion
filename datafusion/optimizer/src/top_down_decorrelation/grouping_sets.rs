@@ -8,7 +8,7 @@ use std::sync::Arc;
 use super::{Domain, LoweredPlan, Rewriter, project_aggregate_output, with_output_name};
 use arrow::datatypes::DataType;
 use datafusion_common::metadata::FieldMetadata;
-use datafusion_common::{Column, Result, internal_err, not_impl_err};
+use datafusion_common::{Column, DFSchema, Result, internal_err, not_impl_err};
 use datafusion_expr::expr::GroupingSet;
 use datafusion_expr::utils::powerset;
 use datafusion_expr::{
@@ -112,10 +112,37 @@ impl Rewriter {
                 })
                 .collect(),
         ));
-        let result = LogicalPlan::Aggregate(Aggregate::try_new(
-            Arc::new(input),
-            vec![group_expr],
-            aggr_expr,
+        let grouped = Aggregate::try_new(Arc::new(input), vec![group_expr], aggr_expr)?;
+        let mut fields = grouped
+            .schema
+            .iter()
+            .map(|(qualifier, field)| (qualifier.cloned(), Arc::clone(field)))
+            .collect::<Vec<_>>();
+        // Every generated set includes the bindings, and padding takes them
+        // from the preserved side. A grouping set cannot introduce NULLs for them.
+        for key in &keys {
+            let field = &mut fields[grouped.schema.index_of_column(key)?].1;
+            let (_, binding) = domain.plan.schema().qualified_field_from_column(key)?;
+            let (_, input) = grouped.input.schema().qualified_field_from_column(key)?;
+            if field.data_type() != binding.data_type()
+                || input.is_nullable() && !binding.is_nullable()
+            {
+                return internal_err!(
+                    "top-down decorrelation changed the grouping-set binding field {key}"
+                );
+            }
+            if field.is_nullable() != binding.is_nullable() {
+                *field =
+                    Arc::new(field.as_ref().clone().with_nullable(binding.is_nullable()));
+            }
+        }
+        let schema =
+            DFSchema::new_with_metadata(fields, grouped.schema.metadata().clone())?;
+        let result = LogicalPlan::Aggregate(Aggregate::try_new_with_schema(
+            grouped.input,
+            grouped.group_expr,
+            grouped.aggr_expr,
+            Arc::new(schema),
         )?);
 
         let id = Expr::Column(Column::new_unqualified(Aggregate::INTERNAL_GROUPING_ID));
