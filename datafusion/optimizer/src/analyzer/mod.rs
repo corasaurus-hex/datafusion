@@ -17,6 +17,7 @@ use datafusion_expr::{InvariantLevel, LogicalPlan};
 
 use crate::analyzer::resolve_grouping_function::ResolveGroupingFunction;
 use crate::analyzer::type_coercion::TypeCoercion;
+use crate::top_down_decorrelation::{TopDownDecorrelation, has_correlation};
 use crate::utils::log_plan;
 
 use self::function_rewrite::ApplyFunctionRewrites;
@@ -154,6 +155,15 @@ impl Analyzer {
                 .map_err(|e| e.context(rule.name()))?;
             log_plan(rule.name(), &new_plan);
             observer(&new_plan, rule.as_ref());
+        }
+
+        if config.optimizer.enable_top_down_decorrelation && has_correlation(&new_plan)? {
+            let rule = TopDownDecorrelation;
+            new_plan = rule
+                .analyze(new_plan, config)
+                .map_err(|e| e.context(rule.name()))?;
+            log_plan(rule.name(), &new_plan);
+            observer(&new_plan, &rule);
         }
 
         // verify at the end, after the last LP analyzer pass, that the plan is executable.

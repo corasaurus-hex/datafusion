@@ -2,8 +2,17 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use datafusion::arrow::datatypes::DataType;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, ScalarValue};
-use datafusion::prelude::SessionContext;
+use datafusion::dataframe::DataFrame;
+use datafusion::logical_expr::{
+    Distinct, Expr, JoinType, LogicalPlan, MaterializedCtePlan, Volatility, create_udf,
+};
+use datafusion::prelude::{SessionConfig, SessionContext};
 
 type Row = Vec<ScalarValue>;
 
@@ -18,6 +27,10 @@ async fn query_rows(
     } else {
         query.with_param_values(bindings.to_vec())?
     };
+    dataframe_rows(query).await
+}
+
+async fn dataframe_rows(query: DataFrame) -> Result<Vec<Row>> {
     let mut rows = Vec::new();
     for batch in query.collect().await? {
         for index in 0..batch.num_rows() {
@@ -59,8 +72,7 @@ fn assert_row_bag(mut actual: Vec<Row>, expected: &[Row]) {
     assert!(actual.is_empty(), "Unexpected rows {actual:?}");
 }
 
-#[tokio::test]
-async fn oracle_nested_exists_preserves_outer_bag() -> Result<()> {
+async fn nested_exists_context() -> Result<SessionContext> {
     let ctx = SessionContext::new();
     for sql in [
         "CREATE TABLE outer_rows(g INT, cohort INT) AS
@@ -73,13 +85,23 @@ async fn oracle_nested_exists_preserves_outer_bag() -> Result<()> {
         query_rows(&ctx, sql, &[]).await?;
     }
 
-    let rows = reference_exists(
-        &ctx,
-        "SELECT g, cohort FROM outer_rows",
-        "SELECT 1 FROM parent_rows m JOIN leaf_rows i ON i.p = m.p
-         WHERE m.cohort = $2 AND i.g IS NOT DISTINCT FROM $1",
+    Ok(ctx)
+}
+
+const OUTER_ROWS: &str = "SELECT g, cohort FROM outer_rows";
+const INNER_MATCH: &str = "SELECT 1 FROM parent_rows m JOIN leaf_rows i ON i.p = m.p
+                           WHERE m.cohort = $2 AND i.g IS NOT DISTINCT FROM $1";
+const NESTED_EXISTS: &str = "EXISTS (
+    SELECT 1 FROM parent_rows m
+    WHERE m.cohort = o.cohort AND EXISTS (
+        SELECT 1 FROM leaf_rows i WHERE i.p = m.p AND i.g IS NOT DISTINCT FROM o.g
     )
-    .await?;
+)";
+
+#[tokio::test]
+async fn oracle_nested_exists_preserves_outer_bag() -> Result<()> {
+    let ctx = nested_exists_context().await?;
+    let rows = reference_exists(&ctx, OUTER_ROWS, INNER_MATCH).await?;
 
     let matched = vec![ScalarValue::from(1_i32), ScalarValue::from(10_i32)];
     assert_row_bag(
@@ -89,6 +111,216 @@ async fn oracle_nested_exists_preserves_outer_bag() -> Result<()> {
             matched,
             vec![ScalarValue::Int32(None), ScalarValue::from(20_i32)],
         ],
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn nested_exists_matches_reference() -> Result<()> {
+    let ctx = nested_exists_context().await?;
+    let filtered =
+        format!("SELECT o.g, o.cohort FROM outer_rows o WHERE {NESTED_EXISTS}");
+    let error = query_rows(&ctx, &filtered, &[]).await.unwrap_err();
+    assert!(error.to_string().contains("No field named o.g"), "{error}");
+
+    query_rows(
+        &ctx,
+        "SET datafusion.optimizer.enable_top_down_decorrelation = true",
+        &[],
+    )
+    .await?;
+    let expected = reference_exists(&ctx, OUTER_ROWS, INNER_MATCH).await?;
+    assert_row_bag(query_rows(&ctx, &filtered, &[]).await?, &expected);
+
+    let mut excluded = Vec::new();
+    let projected = query_rows(&ctx, OUTER_ROWS, &[])
+        .await?
+        .into_iter()
+        .map(|mut row| {
+            let found = expected.contains(&row);
+            if !found {
+                excluded.push(row.clone());
+            }
+            row.extend([ScalarValue::from(found), ScalarValue::from(!found)]);
+            row
+        })
+        .collect::<Vec<_>>();
+    let negated =
+        format!("SELECT o.g, o.cohort FROM outer_rows o WHERE NOT {NESTED_EXISTS}");
+    assert_row_bag(query_rows(&ctx, &negated, &[]).await?, &excluded);
+
+    let sql = format!(
+        "SELECT o.g, o.cohort, {NESTED_EXISTS}, NOT {NESTED_EXISTS} FROM outer_rows o"
+    );
+    assert_row_bag(query_rows(&ctx, &sql, &[]).await?, &projected);
+    let query = ctx.sql(&sql).await?;
+    let original_schema = query.schema().clone();
+    let plan = query.into_optimized_plan()?;
+    assert_eq!(plan.schema().fields(), original_schema.fields());
+    let mut mark_joins = 0;
+    plan.apply_with_subqueries(|plan| {
+        assert!(!matches!(plan, LogicalPlan::Subquery(_)));
+        if let LogicalPlan::Join(join) = plan
+            && join.join_type == JoinType::LeftMark
+        {
+            mark_joins += 1;
+        }
+        plan.apply_expressions(|expr| {
+            expr.apply(|expr| {
+                assert!(!matches!(
+                    expr,
+                    Expr::OuterReferenceColumn(..) | Expr::Exists(_)
+                ));
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })
+    })?;
+    assert!(mark_joins > 0);
+
+    let explain = query_rows(&ctx, &format!("EXPLAIN VERBOSE {sql}"), &[]).await?;
+    let analyzer_passes = explain
+        .iter()
+        .filter(|row| {
+            row[0] == ScalarValue::from("logical_plan after top_down_decorrelation")
+        })
+        .count();
+    assert_eq!(analyzer_passes, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn nested_domain_contains_only_co_occurring_keys() -> Result<()> {
+    let ctx = nested_exists_context().await?;
+    query_rows(
+        &ctx,
+        "SET datafusion.optimizer.enable_top_down_decorrelation = true",
+        &[],
+    )
+    .await?;
+    let sql = "SELECT o.g, o.cohort FROM outer_rows o WHERE EXISTS (
+        SELECT 1 FROM (SELECT m.p FROM parent_rows m WHERE m.cohort = o.cohort) m
+        WHERE EXISTS (SELECT 1 FROM leaf_rows i WHERE i.p = m.p AND i.g IS NOT DISTINCT FROM o.g)
+    )";
+    let expected = reference_exists(&ctx, OUTER_ROWS, INNER_MATCH).await?;
+    assert_row_bag(query_rows(&ctx, sql, &[]).await?, &expected);
+
+    let (state, plan) = ctx.sql(sql).await?.into_parts();
+    let analyzed =
+        state
+            .analyzer()
+            .execute_and_check(plan, state.config_options(), |_, _| {})?;
+    let mut outer = None;
+    analyzed.apply(|plan| {
+        if let LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) = plan {
+            outer = Some(cte.clone());
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    let outer = outer.expect("the outer input is materialized");
+
+    let mut nested_domain = None;
+    outer.continuation().apply(|plan| {
+        if let LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(nested)) = plan {
+            nested.continuation().apply(|plan| {
+                if let LogicalPlan::Distinct(Distinct::All(input)) = plan
+                    && let LogicalPlan::Projection(projection) = input.as_ref()
+                    && let LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(scan)) =
+                        projection.input.as_ref()
+                    && scan.id() == nested.id()
+                {
+                    nested_domain = Some((nested.clone(), plan.clone()));
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        } else {
+            Ok(TreeNodeRecursion::Continue)
+        }
+    })?;
+    let (nested, domain) =
+        nested_domain.expect("the inner domain reads the nested left input");
+    // Retain both CTE owners while examining the rows that feed the inner subquery.
+    let nested = nested
+        .map_continuation(|_| Ok(Transformed::yes(domain)))?
+        .data;
+    let outer = outer
+        .map_continuation(|_| Ok(Transformed::yes(nested.into())))?
+        .data;
+    let tuples = dataframe_rows(ctx.execute_logical_plan(outer.into()).await?).await?;
+    assert_row_bag(
+        tuples,
+        &[
+            vec![ScalarValue::from(1_i32), ScalarValue::from(101_i32)],
+            vec![ScalarValue::from(2_i32), ScalarValue::from(101_i32)],
+            vec![ScalarValue::from(3_i32), ScalarValue::from(202_i32)],
+            vec![ScalarValue::Int32(None), ScalarValue::from(202_i32)],
+            vec![ScalarValue::from(4_i32), ScalarValue::from(303_i32)],
+        ],
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn domain_and_reattachment_share_volatile_outer_input() -> Result<()> {
+    let mut config = SessionConfig::new().with_target_partitions(1);
+    config.options_mut().optimizer.enable_top_down_decorrelation = true;
+    let ctx = SessionContext::new_with_config(config);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let udf_calls = Arc::clone(&calls);
+    ctx.register_udf(create_udf(
+        "ticket",
+        vec![DataType::Int64],
+        DataType::Int64,
+        Volatility::Volatile,
+        Arc::new(move |args| {
+            udf_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(args[0].clone())
+        }),
+    ));
+    let rows = query_rows(
+        &ctx,
+        "SELECT o.k, EXISTS (SELECT 1 FROM (VALUES (1)) i(k) WHERE i.k = o.k)
+         FROM (SELECT ticket(v.k) AS k FROM (VALUES (1), (1), (2)) v(k)) o",
+        &[],
+    )
+    .await?;
+    assert_row_bag(
+        rows,
+        &[
+            vec![ScalarValue::from(1_i64), ScalarValue::from(true)],
+            vec![ScalarValue::from(1_i64), ScalarValue::from(true)],
+            vec![ScalarValue::from(2_i64), ScalarValue::from(false)],
+        ],
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unsupported_correlation_fails_with_skip_failed_rules() -> Result<()> {
+    let ctx = nested_exists_context().await?;
+    for sql in [
+        "SET datafusion.optimizer.enable_top_down_decorrelation = true",
+        "SET datafusion.optimizer.skip_failed_rules = true",
+    ] {
+        query_rows(&ctx, sql, &[]).await?;
+    }
+    let error = query_rows(
+        &ctx,
+        "SELECT EXISTS (SELECT 1 FROM parent_rows m
+         WHERE (SELECT i.p FROM leaf_rows i WHERE i.g = o.g) = m.p)
+         FROM outer_rows o",
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("top-down decorrelation of ScalarSubquery"),
+        "{error}"
     );
     Ok(())
 }

@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+statement ok
+CREATE TABLE outer_rows(g INT, cohort INT) AS
+VALUES (1, 10), (1, 10), (2, 10), (3, 20), (NULL, 20), (4, 30);
+
+statement ok
+CREATE TABLE parent_rows(p INT, cohort INT) AS
+VALUES (101, 10), (202, 20), (303, 30);
+
+statement ok
+CREATE TABLE leaf_rows(p INT, g INT) AS
+VALUES (101, 1), (202, NULL), (303, 2);
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+# Only the innermost query refers to the outer row.
+query I rowsort
+SELECT o.g FROM outer_rows o
+WHERE EXISTS (
+    SELECT 1 FROM parent_rows m
+    WHERE EXISTS (SELECT 1 FROM leaf_rows i WHERE i.g = o.g)
+);
+----
+1
+1
+2
+
+# The enclosing EXISTS has no free bindings, but its child reads a parent key.
+query IB rowsort
+SELECT o.g, EXISTS (
+    SELECT 1 FROM parent_rows m
+    WHERE EXISTS (SELECT 1 FROM leaf_rows i WHERE i.p = m.p)
+) FROM outer_rows o;
+----
+1 true
+1 true
+2 true
+3 true
+4 true
+NULL true
+
+# SQL equality leaves a null match unknown. Binding identity is null-safe.
+query IBB rowsort
+SELECT o.g,
+    EXISTS (SELECT 1 FROM leaf_rows i WHERE i.g = o.g),
+    NOT EXISTS (SELECT 1 FROM leaf_rows i WHERE i.g IS NOT DISTINCT FROM o.g)
+FROM outer_rows o;
+----
+1 true false
+1 true false
+2 true false
+3 false true
+4 false true
+NULL false false
+
+query I
+SELECT o.g FROM (SELECT * FROM outer_rows WHERE false) o
+WHERE NOT EXISTS (SELECT 1 FROM leaf_rows i WHERE i.g = o.g);
+----
+
+query B
+SELECT EXISTS (SELECT 1 FROM parent_rows WHERE p = 101);
+----
+true
+
+query I
+SELECT o.g FROM outer_rows o
+WHERE EXISTS (SELECT 1 FROM leaf_rows i WHERE i.g = o.g)
+ORDER BY o.g LIMIT 2;
+----
+1
+1
+
+query error top-down decorrelation of a volatile EXISTS subquery
+SELECT o.g FROM outer_rows o
+WHERE EXISTS (SELECT 1 FROM leaf_rows i WHERE i.g = o.g AND random() > 0.5);
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;

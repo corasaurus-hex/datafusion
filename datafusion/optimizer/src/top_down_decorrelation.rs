@@ -2,14 +2,61 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Not;
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, FieldRef, Metadata};
-use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_common::{Column, DFSchema, DFSchemaRef, Result, not_impl_err, plan_err};
-use datafusion_expr::{Expr, LogicalPlan};
+use datafusion_common::config::ConfigOptions;
+use datafusion_common::tree_node::{
+    Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
+};
+use datafusion_common::{
+    Column, DFSchema, DFSchemaRef, NullEquality, Result, TableReference,
+    internal_datafusion_err, internal_err, not_impl_err, plan_err,
+};
+use datafusion_expr::{
+    Expr, JoinType, LogicalPlan, LogicalPlanBuilder, MaterializedCteBuilder, lit,
+};
+
+use crate::analyzer::AnalyzerRule;
+
+#[derive(Debug)]
+pub(crate) struct TopDownDecorrelation;
+
+impl AnalyzerRule for TopDownDecorrelation {
+    fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
+        let lowered = lower(&plan)?;
+        if !lowered.free_bindings.is_empty() {
+            return internal_err!("top-down decorrelation found unbound root bindings");
+        }
+        let rewritten = Rewriter::new(&plan)?.rewrite(lowered, None)?;
+        if has_correlation(&rewritten)?
+            || !rewritten.schema().iter().eq(plan.schema().iter())
+        {
+            return internal_err!(
+                "top-down decorrelation changed the root schema or left outer references"
+            );
+        }
+        Ok(rewritten)
+    }
+
+    fn name(&self) -> &str {
+        "top_down_decorrelation"
+    }
+}
+
+pub(crate) fn has_correlation(plan: &LogicalPlan) -> Result<bool> {
+    Ok(plan.apply_with_subqueries(|plan| {
+        if matches!(plan, LogicalPlan::Subquery(subquery) if !subquery.outer_ref_columns.is_empty())
+            || plan.contains_outer_reference()
+        {
+            Ok(TreeNodeRecursion::Stop)
+        } else {
+            Ok(TreeNodeRecursion::Continue)
+        }
+    })? == TreeNodeRecursion::Stop)
+}
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct ScopeId(usize);
@@ -194,6 +241,7 @@ impl Lowerer {
                         plan.display()
                     );
                 }
+                check_deterministic(&subquery.subquery)?;
                 let outer = inputs.remove(0);
                 let mark = self.new_mark(outer.schema());
                 inputs.push(LoweredPlan::exists_join(
@@ -304,6 +352,293 @@ impl Lowerer {
             if schema.maybe_index_of_column(&mark).is_none() {
                 return mark;
             }
+        }
+    }
+}
+
+fn check_deterministic(plan: &LogicalPlan) -> Result<()> {
+    plan.apply_with_subqueries(|plan| {
+        if matches!(plan, LogicalPlan::Extension(_)) {
+            return not_impl_err!("top-down decorrelation of an extension in EXISTS");
+        }
+        plan.apply_expressions(|expr| {
+            if expr.is_volatile() {
+                return not_impl_err!(
+                    "top-down decorrelation of a volatile EXISTS subquery"
+                );
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+    })?;
+    Ok(())
+}
+
+struct Domain {
+    plan: LogicalPlan,
+    columns: BTreeMap<BindingId, Column>,
+}
+
+struct Rewriter {
+    used_names: BTreeSet<String>,
+    next_name: usize,
+}
+
+impl Rewriter {
+    fn new(plan: &LogicalPlan) -> Result<Self> {
+        let mut used_names = BTreeSet::new();
+        plan.apply_with_subqueries(|plan| {
+            for (qualifier, field) in plan.schema().iter() {
+                used_names.insert(field.name().clone());
+                if let Some(qualifier) = qualifier {
+                    used_names.insert(qualifier.table().to_owned());
+                }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(Self {
+            used_names,
+            next_name: 0,
+        })
+    }
+
+    fn new_name(&mut self, kind: &str) -> String {
+        loop {
+            let name = format!("__df_exists_{kind}_{}", self.next_name);
+            self.next_name += 1;
+            if self.used_names.insert(name.clone()) {
+                return name;
+            }
+        }
+    }
+
+    #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+    fn rewrite(
+        &mut self,
+        lowered: LoweredPlan,
+        domain: Option<&Domain>,
+    ) -> Result<LogicalPlan> {
+        match lowered.node {
+            PlanNode::Ordinary(plan) => match domain {
+                Some(domain) => LogicalPlanBuilder::from(plan)
+                    .cross_join(domain.plan.clone())?
+                    .build(),
+                None => Ok(plan),
+            },
+            PlanNode::Operator(operator) => self.rewrite_operator(operator, domain),
+            PlanNode::DependentJoin(join) => self.rewrite_exists(join, domain),
+        }
+    }
+
+    fn rewrite_operator(
+        &mut self,
+        operator: Operator,
+        domain: Option<&Domain>,
+    ) -> Result<LogicalPlan> {
+        let Operator {
+            plan,
+            inputs,
+            outer_references,
+        } = operator;
+        if domain.is_some()
+            && !matches!(
+                plan,
+                LogicalPlan::Projection(_)
+                    | LogicalPlan::Filter(_)
+                    | LogicalPlan::SubqueryAlias(_)
+            )
+        {
+            return not_impl_err!("top-down decorrelation through {}", plan.display());
+        }
+        let inputs = inputs
+            .into_iter()
+            .map(|input| self.rewrite(input, domain))
+            .collect::<Result<Vec<_>>>()?;
+        let mut expressions = plan
+            .expressions()
+            .into_iter()
+            .map(|expr| {
+                expr.transform_up(|expr| {
+                    if let Expr::OuterReferenceColumn(_, column) = &expr {
+                        let replacement = outer_references
+                            .get(column)
+                            .and_then(|id| domain?.columns.get(id));
+                        let replacement = replacement.ok_or_else(|| {
+                            internal_datafusion_err!(
+                                "top-down decorrelation lost binding for {column}"
+                            )
+                        })?;
+                        Ok(Transformed::yes(Expr::Column(replacement.clone())))
+                    } else {
+                        Ok(Transformed::no(expr))
+                    }
+                })
+                .data()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut output_columns = plan.schema().columns();
+        let bindings = domain
+            .into_iter()
+            .flat_map(|domain| domain.columns.values());
+        match &plan {
+            LogicalPlan::Projection(_) => {
+                for (expr, column) in expressions.iter_mut().zip(&output_columns) {
+                    if expr.qualified_name()
+                        != (column.relation.clone(), column.name.clone())
+                    {
+                        *expr = expr
+                            .clone()
+                            .alias_qualified(column.relation.clone(), &column.name);
+                    }
+                }
+                expressions.extend(bindings.cloned().map(Expr::Column));
+                plan.with_new_exprs(expressions, inputs)
+            }
+            LogicalPlan::Filter(_) => {
+                output_columns.extend(bindings.cloned());
+                let filter = plan.with_new_exprs(expressions, inputs)?;
+                if filter.schema().columns() == output_columns {
+                    return Ok(filter);
+                }
+                LogicalPlanBuilder::from(filter)
+                    .project(output_columns.into_iter().map(Expr::Column))?
+                    .build()
+            }
+            LogicalPlan::SubqueryAlias(alias) => {
+                let aliased = plan.with_new_exprs(expressions, inputs)?;
+                let hidden = bindings.map(|column| {
+                    Expr::Column(Column::new(Some(alias.alias.clone()), &column.name))
+                        .alias(&column.name)
+                });
+                if domain.is_none() {
+                    return Ok(aliased);
+                }
+                LogicalPlanBuilder::from(aliased)
+                    .project(output_columns.into_iter().map(Expr::Column).chain(hidden))?
+                    .build()
+            }
+            _ => plan.with_new_exprs(expressions, inputs),
+        }
+    }
+
+    fn rewrite_exists(
+        &mut self,
+        join: DependentJoin,
+        domain: Option<&Domain>,
+    ) -> Result<LogicalPlan> {
+        let DependentJoin {
+            outer,
+            subquery,
+            scope,
+            mark,
+            schema: _,
+        } = join;
+        let local_columns = outer.schema().columns();
+        let left = self.rewrite(*outer, domain)?;
+        let left_keys = subquery
+            .free_bindings
+            .iter()
+            .map(|(id, field)| {
+                match field.data_type() {
+                    DataType::Boolean
+                    | DataType::Int8
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::UInt8
+                    | DataType::UInt16
+                    | DataType::UInt32
+                    | DataType::UInt64
+                    | DataType::Utf8
+                    | DataType::LargeUtf8
+                    | DataType::Utf8View => {}
+                    other => {
+                        return not_impl_err!(
+                            "top-down decorrelation with binding type {other}"
+                        );
+                    }
+                }
+                if id.scope == scope {
+                    Ok(local_columns[id.slot].clone())
+                } else {
+                    domain
+                        .and_then(|domain| domain.columns.get(id))
+                        .cloned()
+                        .ok_or_else(|| {
+                            internal_datafusion_err!(
+                                "top-down decorrelation lost ancestor binding {id:?}"
+                            )
+                        })
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let (left, shared, right_domain) = if left_keys.is_empty() {
+            (left, None, None)
+        } else {
+            // Both consumers must see the same outer rows, including values from sources
+            // or expressions whose results may change between evaluations.
+            let shared = MaterializedCteBuilder::new(self.new_name("outer"), left);
+            let columns = subquery
+                .free_bindings
+                .keys()
+                .map(|id| (*id, Column::new_unqualified(self.new_name("binding"))))
+                .collect::<BTreeMap<_, _>>();
+            let projected_keys = left_keys
+                .iter()
+                .zip(columns.values())
+                .map(|(src, dest)| Expr::Column(src.clone()).alias(&dest.name));
+            let plan = LogicalPlanBuilder::from(LogicalPlan::from(shared.scan()))
+                .project(projected_keys)?
+                .distinct()?
+                .build()?;
+            (
+                shared.scan().into(),
+                Some(shared),
+                Some(Domain { plan, columns }),
+            )
+        };
+
+        let right = self.rewrite(*subquery, right_domain.as_ref())?;
+        let right_alias = TableReference::bare(self.new_name("right"));
+        let right_keys = right_domain
+            .iter()
+            .flat_map(|domain| domain.columns.values());
+        let right_projection = if right_domain.is_some() {
+            right_keys.clone().cloned().map(Expr::Column).collect()
+        } else {
+            vec![lit(true).alias("matched")]
+        };
+        let right = LogicalPlanBuilder::from(right)
+            .project(right_projection)?
+            .alias(right_alias.clone())?
+            .build()?;
+        let right_keys = right_keys
+            .map(|column| Column::new(Some(right_alias.clone()), &column.name))
+            .collect::<Vec<_>>();
+        let filter = right_keys
+            .is_empty()
+            .then(|| Expr::Column(Column::new(Some(right_alias.clone()), "matched")));
+        let mut output = left
+            .schema()
+            .columns()
+            .into_iter()
+            .map(Expr::Column)
+            .collect::<Vec<_>>();
+        let generated_mark = Expr::Column(Column::new(Some(right_alias), "mark"));
+        output.push(Expr::IsTrue(Box::new(generated_mark)).alias(mark.name));
+        let continuation = LogicalPlanBuilder::from(left)
+            .join_detailed(
+                right,
+                JoinType::LeftMark,
+                (left_keys, right_keys),
+                filter,
+                NullEquality::NullEqualsNull,
+            )?
+            .project(output)?
+            .build()?;
+        match shared {
+            Some(shared) => Ok(shared.build(continuation)?.into()),
+            None => Ok(continuation),
         }
     }
 }
