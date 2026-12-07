@@ -79,6 +79,43 @@ query error top-down decorrelation of a volatile EXISTS subquery
 SELECT o.g FROM outer_rows o
 WHERE EXISTS (SELECT 1 FROM leaf_rows i WHERE i.g = o.g AND random() > 0.5);
 
+query error top-down decorrelation of a conditionally evaluated EXISTS
+SELECT CASE WHEN false THEN EXISTS (
+    SELECT 1 FROM (VALUES (1)) i(k)
+    WHERE i.k = o.k AND 1 / (o.k - o.k) > 0
+) ELSE false END AS result
+FROM (VALUES (1)) o(k);
+
+query error top-down decorrelation of a conditionally evaluated EXISTS
+SELECT false AND EXISTS (
+    SELECT 1 FROM (VALUES (1)) i(k)
+    WHERE i.k = o.k AND 1 / (o.k - o.k) > 0
+) AS result
+FROM (VALUES (1)) o(k);
+
+query error top-down decorrelation of a conditionally evaluated EXISTS
+SELECT CASE WHEN false THEN EXISTS (
+    SELECT 1 FROM (VALUES (1)) m(k)
+    WHERE EXISTS (
+        SELECT 1 FROM (VALUES (1)) i(k)
+        WHERE i.k = m.k AND 1 / (o.k - o.k) > 0
+    )
+) ELSE false END AS result
+FROM (VALUES (1)) o(k);
+
+query IB rowsort
+SELECT o.g, CASE WHEN o.cohort = 10 THEN EXISTS (
+    SELECT 1 FROM leaf_rows i WHERE i.g = o.g
+) ELSE false END AS result
+FROM outer_rows o;
+----
+1 true
+1 true
+2 true
+3 false
+4 false
+NULL false
+
 query II rowsort
 SELECT o.g, x.p FROM outer_rows o
 CROSS JOIN LATERAL (
@@ -228,6 +265,54 @@ LATERAL (
 query error top-down decorrelation of a lateral subquery outside a join's right input
 SELECT o.k, x.k FROM (VALUES (1), (2)) o(k),
 LATERAL (SELECT o.k AS k) x JOIN (VALUES (5)) y(k) ON true;
+
+query error top-down decorrelation of LATERAL referencing preceding FROM column o.k
+SELECT o.k FROM (VALUES (1)) o(k)
+WHERE EXISTS (
+    SELECT 1 FROM (VALUES (2)) o(k), (VALUES (0)) m(z)
+    JOIN LATERAL (SELECT 1 AS one WHERE o.k = 2) x ON true
+);
+
+query error top-down decorrelation of LATERAL referencing preceding FROM column o.k
+SELECT o.k FROM (VALUES (1)) o(k)
+WHERE EXISTS (
+    SELECT 1 FROM (VALUES (2)) o(k), (VALUES (0)) m(z)
+    JOIN LATERAL (SELECT EXISTS (SELECT 1 WHERE o.k = 2) AS keep) x ON x.keep
+);
+
+query I
+SELECT g.k FROM (VALUES (1)) g(k)
+WHERE EXISTS (
+    SELECT 1 FROM (VALUES (2)) o(k), (VALUES (0)) m(z)
+    JOIN LATERAL (SELECT 1 AS one WHERE g.k = 1) x ON true
+);
+----
+1
+
+query I
+SELECT p.k FROM (VALUES (2)) p(k), (VALUES (0)) m(z)
+JOIN LATERAL (
+    SELECT 1 AS one FROM (VALUES (3)) p(k)
+    WHERE EXISTS (SELECT 1 WHERE p.k = 3)
+) x ON true;
+----
+2
+
+query error outer reference t.b must appear in the GROUP BY clause
+SELECT t.a FROM (VALUES (1, 10), (2, 20)) t(a, b)
+WHERE EXISTS (
+    SELECT count(*) FROM (VALUES (1, 10), (2, 20)) t(a, b) GROUP BY t.a + 1
+    HAVING EXISTS (SELECT 1 FROM (VALUES (10)) j(k) WHERE j.k = t.b)
+);
+
+query I
+SELECT o.a FROM (VALUES (1, 10), (2, 20)) o(a, b)
+WHERE EXISTS (
+    SELECT count(*) FROM (VALUES (1, 10), (2, 20)) t(a, b) GROUP BY t.a
+    HAVING EXISTS (SELECT 1 FROM (VALUES (10)) j(k) WHERE j.k = o.b)
+);
+----
+1
 
 query error top-down decorrelation of a lateral LeftSemi join
 SELECT o.g FROM outer_rows o
@@ -1239,6 +1324,65 @@ SELECT o.seed FROM cte_seeds o WHERE EXISTS (
 2
 
 # A nested recursion can shadow the outer producer's SQL name.
+query I rowsort
+WITH RECURSIVE reach(n) AS (
+    SELECT 1
+    UNION ALL
+    SELECT r.n + 1
+    FROM reach r
+    JOIN (
+        WITH RECURSIVE reach(n) AS (
+            SELECT 10
+            UNION ALL
+            SELECT n + 1 FROM reach WHERE n < 11
+        )
+        SELECT n FROM reach
+    ) i ON i.n = 10
+    WHERE r.n < 2
+)
+SELECT n FROM reach;
+----
+1
+2
+
+query error recursive reference to "reach" must not appear in its seed
+WITH RECURSIVE reach(n) AS (
+    SELECT 1
+    UNION ALL
+    SELECT r.n + 1
+    FROM reach r
+    JOIN (
+        WITH RECURSIVE reach(n) AS (
+            SELECT n FROM reach WHERE n < 2
+            UNION ALL
+            SELECT n + 10 FROM reach WHERE n < 2
+        )
+        SELECT n FROM reach
+    ) i ON i.n = r.n
+    WHERE r.n < 2
+)
+SELECT n FROM reach;
+
+# A differently named recursion can still read the outer work table in its seed.
+query I rowsort
+WITH RECURSIVE reach(n) AS (
+    SELECT 1
+    UNION ALL
+    SELECT i.n + 1
+    FROM (
+        WITH RECURSIVE inner_reach(n) AS (
+            SELECT n FROM reach WHERE n < 2
+            UNION ALL
+            SELECT n + 10 FROM inner_reach WHERE n < 2
+        )
+        SELECT n FROM inner_reach
+    ) i WHERE i.n < 2
+)
+SELECT n FROM reach;
+----
+1
+2
+
 query III rowsort
 SELECT o.seed, o.cap, a.n FROM cte_seeds o CROSS JOIN LATERAL (
     WITH RECURSIVE reach(n) AS (
@@ -1310,8 +1454,41 @@ query error top-down decorrelation of EXCEPT ALL without a DISTINCT left input r
 WITH c AS MATERIALIZED ((VALUES (1), (1)) EXCEPT ALL (VALUES (1)))
 SELECT o.seed FROM cte_seeds o WHERE EXISTS (SELECT 1 FROM c WHERE c.column1 = o.seed);
 
+query III
+SELECT o.k, x.v, x.n FROM (VALUES (1), (2)) o(k)
+CROSS JOIN LATERAL (
+    SELECT i.v, count(*) n
+    FROM (VALUES (1, 10), (1, 10)) i(k, v)
+    WHERE i.k = o.k GROUP BY i.v, i.v
+) x;
+----
+1 10 2
+
+query II
+SELECT o.k, x.v FROM (VALUES (1), (2)) o(k)
+CROSS JOIN LATERAL (
+    SELECT i.v
+    FROM (VALUES (1, 10), (1, 10)) i(k, v)
+    WHERE i.k = o.k GROUP BY i.v, i.v
+) x;
+----
+1 10
+
 statement ok
 RESET datafusion.optimizer.enable_top_down_decorrelation;
+
+query BB
+SELECT CASE WHEN false THEN EXISTS (
+    SELECT 1 FROM (VALUES (1)) i(k)
+    WHERE i.k = o.k AND 1 / (o.k - o.k) > 0
+) ELSE false END,
+false AND EXISTS (
+    SELECT 1 FROM (VALUES (1)) i(k)
+    WHERE i.k = o.k AND 1 / (o.k - o.k) > 0
+)
+FROM (VALUES (1)) o(k);
+----
+false false
 
 statement ok
 RESET datafusion.sql_parser.dialect;

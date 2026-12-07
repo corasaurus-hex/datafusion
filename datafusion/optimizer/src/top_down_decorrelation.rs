@@ -28,7 +28,8 @@ use datafusion_expr::{
     LogicalPlan, LogicalPlanBuilder, MaterializedCteBuilder, MaterializedCteId,
     MaterializedCtePlan, MaterializedCteScan, Operator as BinaryOperator, Subquery,
     SubqueryAlias, TableScan, binary_expr, case, expr::SetQuantifier,
-    expr_rewriter::NamePreserver, lit, logical_plan::FetchType, when,
+    expr_rewriter::NamePreserver, lit, logical_plan::FetchType,
+    utils::grouping_set_to_exprlist, when,
 };
 
 use crate::analyzer::AnalyzerRule;
@@ -273,6 +274,7 @@ impl LoweredPlan {
 struct Scope {
     id: ScopeId,
     schemas: Vec<DFSchemaRef>,
+    pre_grouping_schemas: Vec<Option<DFSchemaRef>>,
 }
 
 #[derive(Default)]
@@ -320,6 +322,10 @@ impl Lowerer {
                 .iter()
                 .map(|input| Arc::clone(input.schema()))
                 .collect(),
+            pre_grouping_schemas: logical_inputs
+                .iter()
+                .map(|input| pre_grouping_schema(input).cloned())
+                .collect(),
         };
         self.next_scope += 1;
 
@@ -331,6 +337,7 @@ impl Lowerer {
                 self.outer_scopes.push(Scope {
                     id: scope.id,
                     schemas: vec![Arc::clone(&scope.schemas[0])],
+                    pre_grouping_schemas: vec![scope.pre_grouping_schemas[0].clone()],
                 });
                 let right = self.plan(body);
                 self.outer_scopes.pop();
@@ -343,7 +350,7 @@ impl Lowerer {
         let mut used_bindings = Bindings::new();
         let mut outer_references = BTreeMap::new();
         let mut lower_expression = |expr: Expr| {
-            check_consumer_placement(&expr)?;
+            let conditional_exists = check_consumer_placement(&expr)?;
             expr.transform_down(|expr| {
                 let subquery = match &expr {
                     Expr::OuterReferenceColumn(field, column) => {
@@ -386,6 +393,16 @@ impl Lowerer {
                     return not_impl_err!(
                         "top-down decorrelation of {consumer} in {}",
                         plan.display()
+                    );
+                }
+                if matches!(&expr, Expr::Exists(_))
+                    && conditional_exists
+                        .iter()
+                        .any(|body| Arc::ptr_eq(body, &subquery.subquery))
+                    && !simple::exists_body_is_total(&subquery.subquery)?
+                {
+                    return not_impl_err!(
+                        "top-down decorrelation of a conditionally evaluated EXISTS"
                     );
                 }
                 self.check_dependent_body(&subquery.subquery, consumer, true)?;
@@ -671,6 +688,30 @@ impl Lowerer {
                     Arc::clone(field),
                 ));
             }
+            // SQL binds HAVING and SELECT before rebasing expressions onto the
+            // aggregate. An unavailable local input column must fail instead of
+            // becoming a reference to a farther query with the same name.
+            if scope
+                .pre_grouping_schemas
+                .iter()
+                .flatten()
+                .any(|schema| schema.has_column(column))
+            {
+                return plan_err!(
+                    "outer reference {column} must appear in the GROUP BY clause or be used in an aggregate function"
+                );
+            }
+            if let Some(relation) = &column.relation
+                && scope
+                    .schemas
+                    .iter()
+                    .flat_map(|schema| schema.iter())
+                    .any(|(qualifier, _)| qualifier == Some(relation))
+            {
+                return plan_err!(
+                    "unowned outer reference {column} in relation {relation}"
+                );
+            }
         }
         plan_err!("unowned outer reference {column}")
     }
@@ -684,6 +725,19 @@ impl Lowerer {
                 return column;
             }
         }
+    }
+}
+
+fn pre_grouping_schema(mut plan: &LogicalPlan) -> Option<&DFSchemaRef> {
+    loop {
+        plan = match plan {
+            LogicalPlan::Aggregate(aggregate) => return Some(aggregate.input.schema()),
+            LogicalPlan::Filter(filter) => &filter.input,
+            LogicalPlan::Limit(limit) => &limit.input,
+            LogicalPlan::Sort(sort) => &sort.input,
+            LogicalPlan::Window(window) => &window.input,
+            _ => return None,
+        };
     }
 }
 
@@ -702,7 +756,8 @@ fn lateral_body(plan: &LogicalPlan) -> Option<LogicalPlan> {
     }
 }
 
-fn check_consumer_placement(expr: &Expr) -> Result<()> {
+fn check_consumer_placement(expr: &Expr) -> Result<Vec<Arc<LogicalPlan>>> {
+    let mut conditional_exists = Vec::new();
     expr.apply(|expr| {
         if expr.short_circuits()
             || matches!(expr, Expr::Between(_) | Expr::InList(_) | Expr::Lambda(_))
@@ -710,6 +765,10 @@ fn check_consumer_placement(expr: &Expr) -> Result<()> {
             // Their input relations could fail before the expression needs the result.
             expr.apply(|child| {
                 let (subquery, kind) = match child {
+                    Expr::Exists(exists) => {
+                        conditional_exists.push(Arc::clone(&exists.subquery.subquery));
+                        return Ok(TreeNodeRecursion::Continue);
+                    }
                     Expr::ScalarSubquery(subquery) => (subquery, "scalar subquery"),
                     Expr::InSubquery(membership) => {
                         (&membership.subquery, "quantified comparison")
@@ -732,7 +791,7 @@ fn check_consumer_placement(expr: &Expr) -> Result<()> {
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
-    Ok(())
+    Ok(conditional_exists)
 }
 
 fn supports_null_equal_identity(data_type: &DataType) -> bool {
@@ -861,8 +920,12 @@ impl Rewriter {
         }
         if let (LogicalPlan::Aggregate(aggregate), Some(domain)) = (&plan, domain) {
             let [input] = inputs.try_into().expect("aggregate has one input");
-            let expressions = bind_expressions(&plan, &outer_references, Some(domain))?;
-            return self.rewrite_aggregate(aggregate, input, expressions, domain);
+            if matches!(aggregate.group_expr.as_slice(), [Expr::GroupingSet(_)]) {
+                let expressions =
+                    bind_expressions(&plan, &outer_references, Some(domain))?;
+                return self.rewrite_grouping_sets(aggregate, input, expressions, domain);
+            }
+            return self.rewrite_aggregate(aggregate, input, &outer_references, domain);
         }
         if let Some(domain) = domain {
             match &plan {
@@ -954,19 +1017,21 @@ impl Rewriter {
         &mut self,
         aggregate: &Aggregate,
         input: LoweredPlan,
-        expressions: Vec<Expr>,
+        outer_references: &BTreeMap<Column, BindingId>,
         domain: &Domain,
     ) -> Result<LogicalPlan> {
-        if matches!(aggregate.group_expr.as_slice(), [Expr::GroupingSet(_)]) {
-            return self.rewrite_grouping_sets(aggregate, input, expressions, domain);
-        }
-        let group_count = aggregate.group_expr.len();
+        let grouping = grouping_set_to_exprlist(&aggregate.group_expr)?;
+        let group_count = grouping.len();
         let columns = aggregate.schema.columns();
-        let expressions = expressions
+        let expressions = grouping
             .into_iter()
+            .chain(&aggregate.aggr_expr)
             .zip(&columns)
-            .map(|(expr, column)| with_output_name(expr, column))
-            .collect::<Vec<_>>();
+            .map(|(expr, column)| {
+                bind_expression(expr.clone(), outer_references, Some(domain))
+                    .map(|expr| with_output_name(expr, column))
+            })
+            .collect::<Result<Vec<_>>>()?;
 
         let (group_expr, aggr_expr) = expressions.split_at(group_count);
         let keys = domain.columns.values().cloned().collect::<Vec<_>>();

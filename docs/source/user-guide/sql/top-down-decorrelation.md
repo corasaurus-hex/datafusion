@@ -126,14 +126,21 @@ Queries_ and DuckDB's 2025 planner rewrite.
   for an empty result and raises `Scalar subquery returned more than one row`
   if evaluated with multiple rows. Row-valued quantified comparisons and
   conditionally evaluated correlated scalars and quantified comparisons are
-  unsupported, including those inside `CASE`.
+  unsupported, including those inside `CASE`. A conditionally evaluated
+  correlated `EXISTS` requires a body the planner can prove safe to evaluate
+  eagerly. If the body contains an expression such as division, planning
+  returns `top-down decorrelation of a conditionally evaluated EXISTS` even
+  when a surrounding `CASE` or Boolean expression would skip the subquery.
 - **Bindings and joins.** Supported binding and quantified probe types are
   Boolean, signed and unsigned integers, Date32 (SQL `DATE`), and Arrow
   `Utf8`, `LargeUtf8`, and `Utf8View`. Correlated `LATERAL` is supported
   on the right of `CROSS`, `INNER`, and `LEFT` joins. Ordinary inner, left,
   and right joins can carry bindings through a dependent body. A full outer
   join under an active binding and a correlated expression subquery in
-  `JOIN ... ON` are unsupported.
+  `JOIN ... ON` are unsupported. Inside an explicit join following a comma
+  in `FROM`, its right-hand `LATERAL` may reference the immediate left input
+  or an ancestor query. A reference to a preceding comma-separated item
+  fails planning.
 - **Aggregates and grouping sets.** Grouped and global aggregates, `HAVING`,
   and supported grouping sets operate per binding. The pass rejects grouping
   shapes when it cannot preserve the original grouping ID encoding. A global
@@ -170,6 +177,9 @@ Queries_ and DuckDB's 2025 planner rewrite.
   binding columns, so `UNION` includes them when checking whether a row has
   already been visited. A recursive `LIMIT` on the work-table path fails with
   `top-down decorrelation through Limit` and `in a recursive work-table path`.
+  A nested recursive CTE can reuse an enclosing CTE's SQL name. Each uses its
+  own work table. A same-name reference in the nested CTE's seed is rejected
+  if it would resolve to the enclosing work table.
 
 ## Reproduce correctness checks and a benchmark
 

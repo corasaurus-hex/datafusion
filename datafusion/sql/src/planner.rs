@@ -11,10 +11,10 @@ use std::vec;
 use crate::utils::make_decimal_type;
 use arrow::datatypes::*;
 use arrow_schema::extension::{Json, Uuid};
-use datafusion_common::TableReference;
 use datafusion_common::config::SqlParserOptions;
 use datafusion_common::datatype::{DataTypeExt, FieldExt};
 use datafusion_common::error::add_possible_columns_to_diag;
+use datafusion_common::{Column, TableReference};
 use datafusion_common::{DFSchema, DataFusionError, Result, not_impl_err, plan_err};
 use datafusion_common::{
     DFSchemaRef, Diagnostic, SchemaError, field_not_found, internal_err,
@@ -253,6 +253,7 @@ pub struct PlannerContext {
     /// The queries schemas of outer query relations, used to resolve the outer referenced
     /// columns in subquery (recursive aware)
     outer_queries_schemas_stack: Vec<DFSchemaRef>,
+    lateral_join_inputs: HashMap<usize, DFSchemaRef>,
     /// The joined schemas of all FROM clauses planned so far. When planning LATERAL
     /// FROM clauses, this should become a suffix of the `outer_query_schema`.
     outer_from_schema: Option<DFSchemaRef>,
@@ -279,6 +280,7 @@ impl PlannerContext {
             prepare_param_data_types: Arc::new(vec![]),
             ctes: HashMap::new(),
             outer_queries_schemas_stack: vec![],
+            lateral_join_inputs: HashMap::new(),
             outer_from_schema: None,
             create_table_schema: None,
             set_expr_left_schema: None,
@@ -323,6 +325,38 @@ impl PlannerContext {
         self.outer_queries_schemas_stack.push(schema);
     }
 
+    pub(crate) fn append_lateral_scope(
+        &mut self,
+        from: DFSchemaRef,
+        join_left: Option<&DFSchemaRef>,
+    ) {
+        if let Some(left) = join_left
+            && from
+                .iter()
+                .any(|field| !left.has_column(&Column::from(field)))
+        {
+            self.lateral_join_inputs
+                .insert(self.outer_queries_schemas_stack.len(), Arc::clone(left));
+        }
+        self.append_outer_query_schema(from);
+    }
+
+    pub(crate) fn check_outer_column(&self, depth: usize, column: &Column) -> Result<()> {
+        // Checking the scope that owned the SQL binding avoids rejecting an
+        // inner alias merely because an earlier FROM item has the same name.
+        let index = self.outer_queries_schemas_stack.len() - 1 - depth;
+        if self
+            .lateral_join_inputs
+            .get(&index)
+            .is_some_and(|left| !left.has_column(column))
+        {
+            return not_impl_err!(
+                "top-down decorrelation of LATERAL referencing preceding FROM column {column} outside the join's left input"
+            );
+        }
+        Ok(())
+    }
+
     /// The schema of the adjacent outer relation
     pub fn latest_outer_query_schema(&self) -> Option<&DFSchemaRef> {
         self.outer_queries_schemas_stack.last()
@@ -330,7 +364,10 @@ impl PlannerContext {
 
     /// Remove the schema of the adjacent outer relation
     pub fn pop_outer_query_schema(&mut self) -> Option<DFSchemaRef> {
-        self.outer_queries_schemas_stack.pop()
+        let schema = self.outer_queries_schemas_stack.pop();
+        self.lateral_join_inputs
+            .remove(&self.outer_queries_schemas_stack.len());
+        schema
     }
 
     pub fn set_table_schema(

@@ -77,15 +77,14 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             }
 
             // Check the outer query schema
-            for outer in planner_context.outer_schemas_iter() {
+            for (depth, outer) in planner_context.outer_schemas_iter().enumerate() {
                 if let Ok((qualifier, field)) =
                     outer.qualified_field_with_unqualified_name(normalize_ident.as_str())
                 {
                     // Found an exact match on a qualified name in the outer plan schema, so this is an outer reference column
-                    return Ok(Expr::OuterReferenceColumn(
-                        Arc::clone(field),
-                        Column::from((qualifier, field)),
-                    ));
+                    let column = Column::from((qualifier, field));
+                    planner_context.check_outer_column(depth, &column)?;
+                    return Ok(Expr::OuterReferenceColumn(Arc::clone(field), column));
                 }
             }
 
@@ -174,7 +173,9 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                         not_impl_err!("compound identifier: {ids:?}")
                     } else {
                         // Check the outer_query_schema and try to find a match
-                        for outer in planner_context.outer_schemas_iter() {
+                        for (depth, outer) in
+                            planner_context.outer_schemas_iter().enumerate()
+                        {
                             let search_result = search_dfschema(&ids, outer);
                             let result = match search_result {
                                 // Found matching field with spare identifier(s) for nested field(s) in structure
@@ -191,9 +192,11 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                                 // Found matching field with no spare identifier(s)
                                 Some((field, qualifier, _nested_names)) => {
                                     // Found an exact match on a qualified name in the outer plan schema, so this is an outer reference column
+                                    let column = Column::from((qualifier, field));
+                                    planner_context.check_outer_column(depth, &column)?;
                                     Ok(Expr::OuterReferenceColumn(
                                         Arc::clone(field),
-                                        Column::from((qualifier, field)),
+                                        column,
                                     ))
                                 }
                                 // Found no matching field, will return a default

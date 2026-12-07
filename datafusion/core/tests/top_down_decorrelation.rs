@@ -22,6 +22,7 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::streaming::PartitionStream;
 use datafusion::physical_plan::{SendableRecordBatchStream, collect, displayable};
 use datafusion::prelude::{SessionConfig, SessionContext};
+use rand::{Rng, SeedableRng, rngs::StdRng};
 
 type Row = Vec<ScalarValue>;
 
@@ -121,6 +122,84 @@ async fn oracle_nested_exists_preserves_outer_bag() -> Result<()> {
             vec![ScalarValue::Int32(None), ScalarValue::from(20_i32)],
         ],
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn seeded_nullable_consumers_match_oracle() -> Result<()> {
+    let mut config = SessionConfig::new().with_target_partitions(2);
+    config.options_mut().optimizer.enable_top_down_decorrelation = true;
+    let ctx = SessionContext::new_with_config(config);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, true),
+        Field::new("v", DataType::Int32, true),
+    ]));
+    let group = "FROM inner_rows i WHERE i.k IS NOT DISTINCT FROM o.k";
+    let sql = format!(
+        "SELECT o.k, o.v,
+            EXISTS (SELECT 1 {group}),
+            o.v IN (SELECT i.v {group}),
+            o.v NOT IN (SELECT i.v {group}),
+            o.v < ANY (SELECT i.v {group}),
+            o.v <= ALL (SELECT i.v {group}),
+            (SELECT count(*) {group}),
+            (SELECT min(i.v) {group})
+         FROM outer_rows o"
+    );
+
+    for seed in 0..64 {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let values = [None, Some(-1), Some(0), Some(1)];
+        let mut pick = || values[rng.random_range(0..values.len())];
+        let mut outer = (0..7).map(|_| (pick(), pick())).collect::<Vec<_>>();
+        outer.push(outer[0]);
+        let inner = (0..seed % 8).map(|_| (pick(), pick())).collect::<Vec<_>>();
+        for (table, rows) in [("outer_rows", &outer), ("inner_rows", &inner)] {
+            let (keys, values): (Vec<_>, Vec<_>) = rows.iter().copied().unzip();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int32Array::from(keys)),
+                    Arc::new(Int32Array::from(values)),
+                ],
+            )?;
+            ctx.deregister_table(table)?;
+            ctx.register_batch(table, batch)?;
+        }
+        let expected = outer
+            .into_iter()
+            .map(|(key, probe)| {
+                let matches = inner
+                    .iter()
+                    .filter_map(|&(k, v)| (k == key).then_some(v))
+                    .collect::<Vec<_>>();
+                let quantify = |compare: fn(i32, i32) -> bool, decisive: bool| {
+                    let mut result = Some(!decisive);
+                    for &value in &matches {
+                        match probe.zip(value).map(|(a, b)| compare(a, b)) {
+                            Some(value) if value == decisive => return Some(value),
+                            None => result = None,
+                            _ => {}
+                        }
+                    }
+                    result
+                };
+                let membership = quantify(|a, b| a == b, true);
+                vec![
+                    ScalarValue::Int32(key),
+                    ScalarValue::Int32(probe),
+                    ScalarValue::Boolean(Some(!matches.is_empty())),
+                    ScalarValue::Boolean(membership),
+                    ScalarValue::Boolean(membership.map(|value| !value)),
+                    ScalarValue::Boolean(quantify(|a, b| a < b, true)),
+                    ScalarValue::Boolean(quantify(|a, b| a <= b, false)),
+                    ScalarValue::Int64(Some(matches.len() as i64)),
+                    ScalarValue::Int32(matches.iter().flatten().copied().min()),
+                ]
+            })
+            .collect::<Vec<_>>();
+        assert_row_bag(query_rows(&ctx, &sql, &[]).await?, &expected);
+    }
     Ok(())
 }
 

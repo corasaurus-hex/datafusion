@@ -8,7 +8,8 @@ use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
 
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{
-    DFSchema, Diagnostic, Result, Span, Spans, TableReference, not_impl_err, plan_err,
+    DFSchema, DFSchemaRef, Diagnostic, Result, Span, Spans, TableReference, not_impl_err,
+    plan_err,
 };
 use datafusion_expr::builder::subquery_alias;
 use datafusion_expr::planner::{
@@ -305,6 +306,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         &self,
         subquery: TableFactor,
         planner_context: &mut PlannerContext,
+        join_left_schema: Option<&DFSchemaRef>,
     ) -> Result<LogicalPlan> {
         // At this point for a syntactically valid query the outer_from_schema is
         // guaranteed to be set, so the `.unwrap()` call will never panic. This
@@ -315,35 +317,44 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         let old_from_schema = planner_context
             .set_outer_from_schema(None)
             .unwrap_or_else(|| Arc::new(DFSchema::empty()));
-        let outer_query_schema = planner_context.pop_outer_query_schema();
-        let new_query_schema = match outer_query_schema {
-            Some(ref old_query_schema) => {
-                let mut new_query_schema = old_from_schema.as_ref().clone();
-                new_query_schema.merge(old_query_schema.as_ref());
-                Arc::new(new_query_schema)
-            }
-            None => Arc::clone(&old_from_schema),
-        };
-        planner_context.append_outer_query_schema(new_query_schema);
+        let top_down = self
+            .context_provider
+            .options()
+            .optimizer
+            .enable_top_down_decorrelation;
+        let mut outer_query_schema = None;
+        if top_down {
+            // The lowered LATERAL join sees its immediate left input and query
+            // ancestors in separate scopes.
+            planner_context
+                .append_lateral_scope(Arc::clone(&old_from_schema), join_left_schema);
+        } else {
+            outer_query_schema = planner_context.pop_outer_query_schema();
+            let new_query_schema = match outer_query_schema {
+                Some(ref old_query_schema) => {
+                    let mut new_query_schema = old_from_schema.as_ref().clone();
+                    new_query_schema.merge(old_query_schema.as_ref());
+                    Arc::new(new_query_schema)
+                }
+                None => Arc::clone(&old_from_schema),
+            };
+            planner_context.append_outer_query_schema(new_query_schema);
+        }
 
-        let plan = self.create_relation(subquery, planner_context)?;
-        let outer_ref_columns = plan.all_out_ref_exprs();
+        let plan = self.create_relation(subquery, planner_context);
 
         planner_context.pop_outer_query_schema();
         if let Some(schema) = outer_query_schema {
             planner_context.append_outer_query_schema(schema);
         }
         planner_context.set_outer_from_schema(Some(Arc::clone(&old_from_schema)));
+        let plan = plan?;
+        let outer_ref_columns = plan.all_out_ref_exprs();
 
-        // The summary skips expression-owned subqueries, which can also capture
-        // a column from an earlier FROM item. Preserve the lexical boundary when
-        // such a column appears, leaving ownership resolution to the analyzer.
+        // The summary skips expression-owned subqueries, which can still need
+        // a lexical LATERAL boundary.
         if outer_ref_columns.is_empty()
-            && (!self
-                .context_provider
-                .options()
-                .optimizer
-                .enable_top_down_decorrelation
+            && (!top_down
                 || plan.apply_with_subqueries(|node| {
                     node.apply_expressions(|expr| {
                         expr.apply(|expr| {

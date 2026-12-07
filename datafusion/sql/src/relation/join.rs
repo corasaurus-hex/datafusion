@@ -23,7 +23,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
         let mut left = if is_lateral(&t.relation) {
-            self.create_relation_subquery(t.relation, planner_context)?
+            self.create_relation_subquery(t.relation, planner_context, None)?
         } else {
             self.create_relation(t.relation, planner_context)?
         };
@@ -43,7 +43,11 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
         let right = if is_lateral_join(&join)? {
-            self.create_relation_subquery(join.relation, planner_context)?
+            self.create_relation_subquery(
+                join.relation,
+                planner_context,
+                Some(left.schema()),
+            )?
         } else {
             self.create_relation(join.relation, planner_context)?
         };

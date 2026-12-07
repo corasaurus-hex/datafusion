@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use datafusion_common::nested_struct::is_injective_cast;
-use datafusion_common::tree_node::TreeNode;
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{
     Column, DFSchema, ExprSchema, NullEquality, Result, TableReference,
 };
@@ -428,6 +428,59 @@ fn ordinary_input_is_total(plan: &LogicalPlan) -> Result<bool> {
     })?)
 }
 
+pub(super) fn exists_body_is_total(plan: &LogicalPlan) -> Result<bool> {
+    let result = plan.apply_with_subqueries(|node| {
+        let total = match node {
+            LogicalPlan::TableScan(scan) => {
+                scan.filters.is_empty() && scan.statistics_requests.is_empty()
+            }
+            LogicalPlan::EmptyRelation(_)
+            | LogicalPlan::SubqueryAlias(_)
+            | LogicalPlan::Subquery(_) => true,
+            LogicalPlan::Values(values) => {
+                values.values.iter().flatten().all(total_value)
+            }
+            LogicalPlan::Projection(projection) => projection
+                .expr
+                .iter()
+                .all(|expr| exists_expr_is_total(expr, projection.input.schema())),
+            LogicalPlan::Filter(filter) => {
+                exists_expr_is_total(&filter.predicate, filter.input.schema())
+            }
+            _ => false,
+        };
+        Ok(if total {
+            TreeNodeRecursion::Continue
+        } else {
+            TreeNodeRecursion::Stop
+        })
+    })?;
+    Ok(result != TreeNodeRecursion::Stop)
+}
+
+#[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+fn exists_expr_is_total(expr: &Expr, schema: &DFSchema) -> bool {
+    let value = |expr: &Expr| {
+        total_value(expr) || matches!(without_alias(expr), Expr::OuterReferenceColumn(..))
+    };
+    match without_alias(expr) {
+        Expr::BinaryExpr(BinaryExpr { left, op, right }) => match op {
+            BinaryOperator::And | BinaryOperator::Or => {
+                exists_expr_is_total(left, schema) && exists_expr_is_total(right, schema)
+            }
+            BinaryOperator::IsDistinctFrom | BinaryOperator::IsNotDistinctFrom => {
+                total_comparison(left, right, schema, value)
+            }
+            _ => is_comparison(*op) && total_comparison(left, right, schema, value),
+        },
+        // apply_with_subqueries also checks the body of each EXISTS.
+        Expr::Exists(_) => true,
+        Expr::Not(expr) => exists_expr_is_total(expr, schema),
+        Expr::IsNull(expr) | Expr::IsNotNull(expr) => value(expr),
+        expr => value(expr),
+    }
+}
+
 fn total_value(expr: &Expr) -> bool {
     matches!(without_alias(expr), Expr::Column(_) | Expr::Literal(..))
 }
@@ -442,26 +495,34 @@ fn without_alias(mut expr: &Expr) -> &Expr {
 fn total_filter(expr: &Expr, schema: &DFSchema) -> bool {
     match expr {
         Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
-            let total_operand = |expr: &Expr| match expr {
-                Expr::Cast(cast) => {
-                    total_value(&cast.expr)
-                        && cast.expr.get_type(schema).is_ok_and(|source| {
-                            is_injective_cast(&source, cast.field.data_type())
-                        })
-                }
-                _ => total_value(expr),
-            };
-            is_comparison(*op)
-                && total_operand(left)
-                && total_operand(right)
-                && left.get_type(schema).is_ok_and(|data_type| {
-                    supports_null_equal_identity(&data_type)
-                        && right
-                            .get_type(schema)
-                            .is_ok_and(|right_type| data_type == right_type)
-                })
+            is_comparison(*op) && total_comparison(left, right, schema, total_value)
         }
         Expr::IsNull(expr) | Expr::IsNotNull(expr) => total_value(expr),
         _ => total_value(expr),
     }
+}
+
+fn total_comparison(
+    left: &Expr,
+    right: &Expr,
+    schema: &DFSchema,
+    total_value: impl Fn(&Expr) -> bool,
+) -> bool {
+    let total_operand = |expr: &Expr| match expr {
+        Expr::Cast(cast) => {
+            total_value(&cast.expr)
+                && cast.expr.get_type(schema).is_ok_and(|source| {
+                    is_injective_cast(&source, cast.field.data_type())
+                })
+        }
+        _ => total_value(expr),
+    };
+    total_operand(left)
+        && total_operand(right)
+        && left.get_type(schema).is_ok_and(|data_type| {
+            supports_null_equal_identity(&data_type)
+                && right
+                    .get_type(schema)
+                    .is_ok_and(|right_type| data_type == right_type)
+        })
 }

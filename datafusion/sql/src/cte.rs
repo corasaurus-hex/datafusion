@@ -4,6 +4,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
 
@@ -138,6 +139,21 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
 
         // ---------- Step 1: Compile the static term ------------------
         let static_plan = self.set_expr_to_plan(*left_expr, planner_context)?;
+        let top_down = self
+            .context_provider
+            .options()
+            .optimizer
+            .enable_top_down_decorrelation;
+        if top_down
+            && let Some(LogicalPlan::TableScan(enclosing)) =
+                planner_context.get_cte(cte_name)
+            && enclosing.source.cte_work_table_name().is_some()
+            && has_work_table_reference(&static_plan, &enclosing.source, true)
+        {
+            return plan_err!(
+                "recursive reference to {cte_name:?} must not appear in its seed"
+            );
+        }
 
         // Apply the declared column-list aliases (e.g. `t(n)`) to the static term, so
         // the work table built from its schema below exposes the declared names.
@@ -169,8 +185,17 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         // columns. Deriving them from the static term's possibly non-nullable
         // schema would let the recursive term treat values from previous
         // iterations as non-nullable.
+        // Physical work-table assignment uses this name. Keep sibling and
+        // nested producers distinct while retaining the SQL qualifier below.
+        let name = if top_down {
+            static NEXT_WORK_TABLE_ID: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT_WORK_TABLE_ID.fetch_add(1, Ordering::Relaxed);
+            format!("__df_sql_work_table_{id}")
+        } else {
+            cte_name.to_owned()
+        };
         let work_table_source = self.context_provider.create_cte_work_table(
-            cte_name,
+            &name,
             nullable_schema(static_plan.schema().inner()),
         )?;
 
@@ -182,8 +207,6 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             None,
         )?
         .build()?;
-
-        let name = cte_name.to_string();
 
         // Step 2.3: Register the temporary relation in the planning context
         // For all the self references in the variadic term, we'll replace it
@@ -201,11 +224,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         // Check if the recursive term references the CTE itself,
         // if not, it is a non-recursive CTE
         if !has_work_table_reference(&recursive_plan, &work_table_source, false) {
-            if self
-                .context_provider
-                .options()
-                .optimizer
-                .enable_top_down_decorrelation
+            if top_down
                 && has_work_table_reference(&recursive_plan, &work_table_source, true)
             {
                 return not_impl_err!(
