@@ -411,6 +411,9 @@ current row being processed.
 improve performance. In general correlated subqueries are **less performant**
 than non-correlated subqueries.
 
+See [experimental top-down decorrelation](top-down-decorrelation.md) for the
+opt-in planner, a nested example, and its supported SQL shapes.
+
 ### Non-correlated subqueries
 
 In a **non-correlated** subquery, the inner query _doesn't_ depend on the outer

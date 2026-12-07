@@ -1833,8 +1833,8 @@ config_namespace! {
         /// rule. When set to false, any rules that produce errors will cause the query to fail
         pub skip_failed_rules: bool, default = false
 
-        /// Enables experimental top-down decorrelation for deterministic correlated EXISTS
-        /// and NOT EXISTS queries. Unsupported correlated queries return an error.
+        /// Uses experimental top-down decorrelation for supported correlated subqueries
+        /// and LATERAL joins. Unsupported correlated queries return an error.
         pub enable_top_down_decorrelation: bool, default = false
 
         /// The logical optimizer applies rules in order for up to `max_passes` passes,
