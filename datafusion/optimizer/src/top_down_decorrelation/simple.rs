@@ -1,0 +1,467 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+use std::collections::BTreeMap;
+
+use datafusion_common::nested_struct::is_injective_cast;
+use datafusion_common::tree_node::TreeNode;
+use datafusion_common::{
+    Column, DFSchema, ExprSchema, NullEquality, Result, TableReference,
+};
+use datafusion_expr::expr::{BinaryExpr, SetQuantifier};
+use datafusion_expr::utils::{conjunction, split_conjunction};
+use datafusion_expr::{
+    Expr, ExprSchemable, Join, JoinConstraint, JoinType, LogicalPlan, LogicalPlanBuilder,
+    Operator as BinaryOperator, binary_expr,
+};
+
+use super::{
+    BindingId, DependentConsumer, Domain, LoweredPlan, Operator, PlanNode, Rewriter,
+    project_mark, supports_null_equal_identity,
+};
+
+struct IndependentRight {
+    plan: LogicalPlan,
+    comparisons: Vec<LiftedComparison>,
+}
+
+struct LiftedComparison {
+    binding: BindingId,
+    op: BinaryOperator,
+    column: Column,
+}
+
+enum SimpleAttachment<'a> {
+    Mark {
+        output: &'a Column,
+        membership_probe: Option<Column>,
+        nullable: bool,
+    },
+    Lateral(&'a Join),
+}
+
+impl Rewriter {
+    pub(super) fn join_exact_aggregate_input(
+        &mut self,
+        input: &LoweredPlan,
+        domain: &Domain,
+    ) -> Result<Option<(LogicalPlan, Column)>> {
+        if input.free_bindings.is_empty() {
+            return Ok(None);
+        }
+        let Some(IndependentRight {
+            plan: right,
+            comparisons,
+        }) = self.lift_comparisons(input)?
+        else {
+            return Ok(None);
+        };
+        if comparisons
+            .iter()
+            .any(|comparison| comparison.op != BinaryOperator::Eq)
+        {
+            return Ok(None);
+        }
+        let (left_keys, right_keys): (Vec<_>, Vec<_>) = comparisons
+            .into_iter()
+            .map(|comparison| {
+                (
+                    domain.columns[&comparison.binding].clone(),
+                    comparison.column,
+                )
+            })
+            .unzip();
+        let (actual, marker) = self.mark_aggregate_input(right)?;
+        let padded = LogicalPlanBuilder::from(domain.plan.clone())
+            .join_detailed(
+                actual,
+                JoinType::Left,
+                (left_keys, right_keys),
+                None,
+                NullEquality::NullEqualsNothing,
+            )?
+            .build()?;
+        Ok(Some((padded, marker)))
+    }
+
+    pub(super) fn eliminate_simple_join(
+        &mut self,
+        left: &LogicalPlan,
+        subquery: &LoweredPlan,
+        left_keys: &[Column],
+        consumer: &DependentConsumer,
+        schema: &DFSchema,
+        domain: Option<&Domain>,
+    ) -> Result<Option<LogicalPlan>> {
+        if left_keys.is_empty() {
+            return Ok(None);
+        }
+        let attachment = match consumer {
+            DependentConsumer::Exists(output) => SimpleAttachment::Mark {
+                output,
+                membership_probe: None,
+                nullable: false,
+            },
+            DependentConsumer::Quantified(comparison)
+                if comparison.op == BinaryOperator::Eq
+                    && comparison.quantifier == SetQuantifier::Any =>
+            {
+                let Expr::Column(probe) = &comparison.probe else {
+                    return Ok(None);
+                };
+                let value = subquery.schema().qualified_field(0).1;
+                let field = left.schema().field_from_column(probe)?;
+                if field.data_type() != value.data_type() {
+                    return Ok(None);
+                }
+                SimpleAttachment::Mark {
+                    output: &comparison.output,
+                    membership_probe: Some(probe.clone()),
+                    nullable: comparison.nullable,
+                }
+            }
+            DependentConsumer::Lateral {
+                join,
+                outer_references,
+            } if outer_references.is_empty()
+                && join.on.is_empty()
+                && join.join_constraint == JoinConstraint::On
+                && matches!(join.join_type, JoinType::Inner | JoinType::Left)
+                && join.filter.as_ref().is_none_or(|filter| {
+                    split_conjunction(filter).into_iter().all(|part| {
+                        // The ON expression was resolved against both visible inputs.
+                        total_filter(part, &join.schema)
+                    })
+                }) =>
+            {
+                SimpleAttachment::Lateral(join)
+            }
+            _ => return Ok(None),
+        };
+
+        let Some(IndependentRight {
+            plan: right,
+            comparisons,
+        }) = self.lift_comparisons(subquery)?
+        else {
+            return Ok(None);
+        };
+        let equality_count = comparisons
+            .iter()
+            .filter(|comparison| comparison.op == BinaryOperator::Eq)
+            .count();
+        if equality_count == 0
+            || (equality_count != comparisons.len()
+                && !matches!(consumer, DependentConsumer::Exists(_)))
+        {
+            return Ok(None);
+        }
+        let bindings: BTreeMap<_, _> =
+            subquery.free_bindings.keys().zip(left_keys).collect();
+        let mut comparisons = comparisons
+            .into_iter()
+            .map(|comparison| {
+                (
+                    bindings[&comparison.binding].clone(),
+                    comparison.op,
+                    comparison.column,
+                )
+            })
+            .collect::<Vec<_>>();
+
+        match attachment {
+            SimpleAttachment::Mark {
+                output,
+                membership_probe,
+                nullable,
+            } => {
+                if let Some(probe) = membership_probe {
+                    let value_key = (
+                        probe,
+                        BinaryOperator::Eq,
+                        Column::from(right.schema().qualified_field(0)),
+                    );
+                    if !comparisons.contains(&value_key) {
+                        // A null-aware mark treats the first key as the compared value and
+                        // the following keys as SQL equality restrictions on its scope.
+                        comparisons.insert(0, value_key);
+                    } else if nullable {
+                        return Ok(None);
+                    }
+                }
+                let right_alias = TableReference::bare(self.new_name("right"));
+                let right = LogicalPlanBuilder::from(right)
+                    .project(comparisons.iter().enumerate().map(
+                        |(index, (_, _, column))| {
+                            Expr::Column(column.clone()).alias(format!("key_{index}"))
+                        },
+                    ))?
+                    .alias(right_alias.clone())?
+                    .build()?;
+                let mut keys = Vec::new();
+                let mut residual = Vec::new();
+                for ((outer, op, _), inner) in
+                    comparisons.into_iter().zip(right.schema().columns())
+                {
+                    if op == BinaryOperator::Eq {
+                        keys.push((outer, inner));
+                    } else {
+                        residual.push(binary_expr(
+                            Expr::Column(outer),
+                            op,
+                            Expr::Column(inner),
+                        ));
+                    }
+                }
+                let (left_keys, right_keys): (Vec<_>, Vec<_>) = keys.into_iter().unzip();
+                let joined = LogicalPlanBuilder::from(left.clone())
+                    .join_detailed_with_options(
+                        right,
+                        JoinType::LeftMark,
+                        (left_keys, right_keys),
+                        conjunction(residual),
+                        NullEquality::NullEqualsNothing,
+                        nullable,
+                    )?;
+                let joined = if nullable {
+                    let LogicalPlan::Join(join) = joined.build()? else {
+                        unreachable!();
+                    };
+                    LogicalPlanBuilder::from(LogicalPlan::Join(
+                        join.with_null_aware_value_keys(1),
+                    ))
+                } else {
+                    joined
+                };
+                project_mark(
+                    joined,
+                    left.schema().columns(),
+                    right_alias,
+                    output.clone(),
+                    nullable,
+                )
+                .map(Some)
+            }
+            SimpleAttachment::Lateral(join) => {
+                let (left_keys, right_keys): (Vec<_>, Vec<_>) = comparisons
+                    .into_iter()
+                    .map(|(left, _, right)| (left, right))
+                    .unzip();
+                let hidden = domain
+                    .into_iter()
+                    .flat_map(|domain| domain.columns.values());
+                LogicalPlanBuilder::from(left.clone())
+                    .join_detailed(
+                        right,
+                        join.join_type,
+                        (left_keys, right_keys),
+                        join.filter.clone(),
+                        NullEquality::NullEqualsNothing,
+                    )?
+                    .project(
+                        schema
+                            .columns()
+                            .into_iter()
+                            .chain(hidden.cloned())
+                            .map(Expr::Column),
+                    )?
+                    .build()
+                    .map(Some)
+            }
+        }
+    }
+
+    #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+    fn lift_comparisons(
+        &mut self,
+        lowered: &LoweredPlan,
+    ) -> Result<Option<IndependentRight>> {
+        let Operator {
+            plan,
+            inputs,
+            outer_references,
+        } = match &lowered.node {
+            PlanNode::Ordinary(plan) if ordinary_input_is_total(plan)? => {
+                return Ok(Some(IndependentRight {
+                    plan: plan.clone(),
+                    comparisons: vec![],
+                }));
+            }
+            PlanNode::Operator(operator) => operator,
+            _ => return Ok(None),
+        };
+        if !matches!(
+            plan,
+            LogicalPlan::Projection(_)
+                | LogicalPlan::Filter(_)
+                | LogicalPlan::SubqueryAlias(_)
+        ) {
+            return Ok(None);
+        }
+        let [input] = inputs.as_slice() else {
+            unreachable!("selection, projection and alias have one input");
+        };
+        let Some(IndependentRight {
+            plan: input,
+            mut comparisons,
+        }) = self.lift_comparisons(input)?
+        else {
+            return Ok(None);
+        };
+        // A row with no matching outer key can now be evaluated on the right.
+        // Move the comparisons through operators whose remaining expressions are total.
+        let result = match plan {
+            LogicalPlan::Filter(filter) => {
+                let mut residual = Vec::new();
+                for part in split_conjunction(&filter.predicate) {
+                    if let Some(comparison) =
+                        lift_comparison(part, input.schema(), outer_references)
+                    {
+                        comparisons.push(comparison);
+                    } else if total_filter(part, input.schema()) {
+                        residual.push(part.clone());
+                    } else {
+                        return Ok(None);
+                    }
+                }
+                if let Some(predicate) = conjunction(residual) {
+                    plan.with_new_exprs(vec![predicate], vec![input])?
+                } else {
+                    input
+                }
+            }
+            LogicalPlan::Projection(projection) => {
+                if !projection.expr.iter().all(total_value) {
+                    return Ok(None);
+                }
+                let mut exprs = projection.expr.clone();
+                for LiftedComparison { column, .. } in &mut comparisons {
+                    if let Some(index) = projection.expr.iter().position(|expr| {
+                        matches!(without_alias(expr), Expr::Column(existing) if existing == column)
+                    }) {
+                        let (qualifier, field) = projection.schema.qualified_field(index);
+                        *column = Column::new(qualifier.cloned(), field.name());
+                    } else {
+                        let name = self.new_name("key");
+                        exprs.push(Expr::Column(column.clone()).alias(&name));
+                        *column = Column::new_unqualified(name);
+                    }
+                }
+                plan.with_new_exprs(exprs, vec![input])?
+            }
+            LogicalPlan::SubqueryAlias(alias) => {
+                for LiftedComparison { column, .. } in &mut comparisons {
+                    column.relation = Some(alias.alias.clone());
+                }
+                plan.with_new_exprs(vec![], vec![input])?
+            }
+            _ => unreachable!(),
+        };
+        Ok(Some(IndependentRight {
+            plan: result,
+            comparisons,
+        }))
+    }
+}
+
+fn lift_comparison(
+    expr: &Expr,
+    schema: &DFSchema,
+    outer_references: &BTreeMap<Column, BindingId>,
+) -> Option<LiftedComparison> {
+    let Expr::BinaryExpr(BinaryExpr { left, op, right }) = expr else {
+        return None;
+    };
+    if !is_comparison(*op) {
+        return None;
+    }
+    let (inner, field, outer, op) = match (left.as_ref(), right.as_ref()) {
+        (Expr::OuterReferenceColumn(field, outer), Expr::Column(inner)) => {
+            (inner, field, outer, *op)
+        }
+        (Expr::Column(inner), Expr::OuterReferenceColumn(field, outer)) => {
+            (inner, field, outer, op.swap()?)
+        }
+        _ => return None,
+    };
+    if !supports_null_equal_identity(field.data_type())
+        || schema.field_from_column(inner).ok()?.data_type() != field.data_type()
+    {
+        return None;
+    }
+    Some(LiftedComparison {
+        binding: *outer_references.get(outer)?,
+        op,
+        column: inner.clone(),
+    })
+}
+
+fn is_comparison(op: BinaryOperator) -> bool {
+    matches!(
+        op,
+        BinaryOperator::Eq
+            | BinaryOperator::NotEq
+            | BinaryOperator::Lt
+            | BinaryOperator::LtEq
+            | BinaryOperator::Gt
+            | BinaryOperator::GtEq
+    )
+}
+
+fn ordinary_input_is_total(plan: &LogicalPlan) -> Result<bool> {
+    Ok(!plan.exists(|node| {
+        Ok(match node {
+            LogicalPlan::TableScan(scan) => !scan.filters.is_empty(),
+            LogicalPlan::EmptyRelation(_) | LogicalPlan::SubqueryAlias(_) => false,
+            LogicalPlan::Values(values) => {
+                !values.values.iter().flatten().all(total_value)
+            }
+            LogicalPlan::Projection(projection) => {
+                !projection.expr.iter().all(total_value)
+            }
+            LogicalPlan::Filter(filter) => !split_conjunction(&filter.predicate)
+                .into_iter()
+                .all(|part| total_filter(part, filter.input.schema())),
+            _ => true,
+        })
+    })?)
+}
+
+fn total_value(expr: &Expr) -> bool {
+    matches!(without_alias(expr), Expr::Column(_) | Expr::Literal(..))
+}
+
+fn without_alias(mut expr: &Expr) -> &Expr {
+    while let Expr::Alias(alias) = expr {
+        expr = &alias.expr;
+    }
+    expr
+}
+
+fn total_filter(expr: &Expr, schema: &DFSchema) -> bool {
+    match expr {
+        Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
+            let total_operand = |expr: &Expr| match expr {
+                Expr::Cast(cast) => {
+                    total_value(&cast.expr)
+                        && cast.expr.get_type(schema).is_ok_and(|source| {
+                            is_injective_cast(&source, cast.field.data_type())
+                        })
+                }
+                _ => total_value(expr),
+            };
+            is_comparison(*op)
+                && total_operand(left)
+                && total_operand(right)
+                && left.get_type(schema).is_ok_and(|data_type| {
+                    supports_null_equal_identity(&data_type)
+                        && right
+                            .get_type(schema)
+                            .is_ok_and(|right_type| data_type == right_type)
+                })
+        }
+        Expr::IsNull(expr) | Expr::IsNotNull(expr) => total_value(expr),
+        _ => total_value(expr),
+    }
+}

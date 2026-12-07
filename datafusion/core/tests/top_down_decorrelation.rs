@@ -5,16 +5,22 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use datafusion::arrow::array::{ArrayRef, AsArray};
-use datafusion::arrow::datatypes::{DataType, Field, Int64Type};
+use datafusion::arrow::array::{ArrayRef, AsArray, Int32Array, RecordBatch};
+use datafusion::arrow::datatypes::{
+    DataType, Field, Int32Type, Int64Type, Schema, SchemaRef,
+};
+use datafusion::catalog::streaming::StreamingTable;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, Result, ScalarValue, exec_err};
 use datafusion::dataframe::DataFrame;
+use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{
     Accumulator, Aggregate, Distinct, Expr, JoinType, LogicalPlan, LogicalPlanBuilder,
     MaterializedCtePlan, Volatility, create_udaf, create_udf,
 };
-use datafusion::physical_plan::displayable;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::streaming::PartitionStream;
+use datafusion::physical_plan::{SendableRecordBatchStream, collect, displayable};
 use datafusion::prelude::{SessionConfig, SessionContext};
 
 type Row = Vec<ScalarValue>;
@@ -265,7 +271,7 @@ async fn nested_domain_contains_only_co_occurring_keys() -> Result<()> {
 }
 
 #[tokio::test]
-async fn domain_and_reattachment_share_volatile_outer_input() -> Result<()> {
+async fn outer_volatile_input_is_evaluated_once() -> Result<()> {
     let mut config = SessionConfig::new().with_target_partitions(1);
     config.options_mut().optimizer.enable_top_down_decorrelation = true;
     let ctx = SessionContext::new_with_config(config);
@@ -304,7 +310,7 @@ async fn domain_and_reattachment_share_volatile_outer_input() -> Result<()> {
         "SELECT o.k, x.matched
          FROM (SELECT ticket(v.k) AS k FROM (VALUES (1), (1), (2)) v(k)) o
          LEFT JOIN LATERAL (
-             SELECT true AS matched FROM (VALUES (1)) i(k) WHERE i.k = o.k
+             SELECT true AS matched FROM (VALUES (1)) i(k) WHERE i.k >= o.k
          ) x ON true",
         &[],
     )
@@ -318,6 +324,254 @@ async fn domain_and_reattachment_share_volatile_outer_input() -> Result<()> {
         ],
     );
     assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn simple_equalities_eliminate_the_domain() -> Result<()> {
+    let ctx = simple_equality_context().await?;
+    for (sql, reference) in [
+        (
+            "SELECT o.k, EXISTS (SELECT 1 FROM inner_rows i WHERE o.k = i.k AND i.p > 0)
+             FROM outer_rows o",
+            "SELECT k, k IS NOT NULL AND k = 1 FROM outer_rows",
+        ),
+        (
+            "SELECT o.k, EXISTS (SELECT 1 FROM inner_rows i WHERE o.k = i.k AND o.p <= i.p)
+             FROM outer_rows o",
+            "SELECT k, k IS NOT NULL AND k = 1 AND p <= 10 FROM outer_rows",
+        ),
+        (
+            "SELECT o.k, x.p FROM outer_rows o LEFT JOIN LATERAL (
+                 SELECT i.p FROM inner_rows i WHERE i.k = o.k
+             ) AS x(p) ON x.p > 0",
+            "SELECT o.k, i.p FROM outer_rows o LEFT JOIN inner_rows i
+             ON i.k = o.k AND i.p > 0",
+        ),
+        (
+            "SELECT o.k, o.p NOT IN (SELECT i.p FROM inner_rows i WHERE i.k = o.k)
+             FROM outer_rows o",
+            "SELECT k, NOT (p = 10 AND k IS NOT NULL AND k = 1) FROM outer_rows",
+        ),
+        (
+            "SELECT o.k, o.k IN (SELECT i.k FROM inner_rows i WHERE i.p = o.p)
+             FROM outer_rows o",
+            "SELECT k, CASE WHEN p <> 10 THEN false WHEN k = 1 THEN true END FROM outer_rows",
+        ),
+        (
+            "SELECT o.k, o.p IN (SELECT i.k FROM inner_rows i WHERE i.k = o.k)
+             FROM outer_rows o",
+            "SELECT k, false FROM outer_rows",
+        ),
+    ] {
+        let expected = query_rows(&ctx, reference, &[]).await?;
+        let query = ctx.sql(sql).await?;
+        let plan = query.clone().into_optimized_plan()?;
+        assert_row_bag(dataframe_rows(query).await?, &expected);
+        assert!(
+            !plan.exists(|node| Ok(matches!(node, LogicalPlan::MaterializedCte(_))))?,
+            "{}",
+            plan.display_indent()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn nullable_membership_uses_both_correlation_keys() -> Result<()> {
+    let ctx = simple_equality_context().await?;
+    for sql in [
+        "CREATE TABLE probes(id INT, a INT, b INT, probe INT) AS VALUES
+         (1, 1, 1, 10), (2, 1, 1, 20), (3, 1, 1, NULL), (4, 1, 2, 20),
+         (5, 1, 2, NULL), (6, 1, 3, NULL), (7, 1, NULL, 10), (8, NULL, 1, NULL)",
+        "CREATE TABLE compared(a INT, b INT, v INT) AS VALUES
+         (1, 1, 10), (1, 1, NULL), (1, 2, 10), (1, NULL, NULL), (NULL, 1, 10)",
+    ] {
+        query_rows(&ctx, sql, &[]).await?;
+    }
+    let query = ctx
+        .sql(
+            "SELECT id, probe IN (SELECT i.v FROM compared i WHERE i.a=o.a AND i.b=o.b)
+              FROM probes o ORDER BY id",
+        )
+        .await?;
+    let plan = query.clone().into_optimized_plan()?;
+    assert!(plan.exists(|node| Ok(matches!(node, LogicalPlan::Join(join)
+        if join.null_aware && join.null_aware_value_keys == 1 && join.on.len() == 3
+        && matches!(&join.on[0].0, Expr::Column(column) if column.name == "probe"))))?);
+    assert!(!plan.exists(|node| Ok(matches!(node, LogicalPlan::MaterializedCte(_))))?);
+    let rows = dataframe_rows(query).await?;
+    let actual = rows
+        .into_iter()
+        .map(|row| row[1].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        actual,
+        [
+            Some(true),
+            None,
+            None,
+            Some(false),
+            None,
+            Some(false),
+            Some(false),
+            Some(false)
+        ]
+        .map(ScalarValue::Boolean)
+    );
+    Ok(())
+}
+
+async fn simple_equality_context() -> Result<SessionContext> {
+    let mut config = SessionConfig::new().with_target_partitions(1);
+    config.options_mut().optimizer.enable_top_down_decorrelation = true;
+    let ctx = SessionContext::new_with_config(config);
+    for sql in [
+        "CREATE TABLE outer_rows(k INT, p INT NOT NULL) AS
+         VALUES (1, 10), (1, 10), (1, 42), (NULL, 10), (2, 10), (2, 20)",
+        "CREATE TABLE inner_rows(k INT, p INT NOT NULL) AS
+         VALUES (1, 10), (1, 10), (NULL, 10), (3, 99)",
+    ] {
+        query_rows(&ctx, sql, &[]).await?;
+    }
+    Ok(ctx)
+}
+
+#[tokio::test]
+async fn global_aggregate_uses_the_binding_domain_once_for_exact_equality() -> Result<()>
+{
+    let ctx = simple_equality_context().await?;
+    let sql = "SELECT o.k, x.c, x.s FROM outer_rows o CROSS JOIN LATERAL (
+                   SELECT count(*) AS c, sum(i.p) FILTER (WHERE i.p < 20) AS s
+                   FROM inner_rows i WHERE i.k = o.k
+               ) x";
+    let reference = "SELECT o.k, coalesce(i.c, 0), i.s FROM outer_rows o LEFT JOIN (
+                         SELECT k, count(*) AS c, sum(p) FILTER (WHERE p < 20) AS s
+                         FROM inner_rows GROUP BY k
+                     ) i ON i.k = o.k";
+    let expected = query_rows(&ctx, reference, &[]).await?;
+    let query = ctx.sql(sql).await?;
+    let mut scans = 0;
+    let plan = query.clone().into_optimized_plan()?;
+    plan.apply(|node| {
+        scans += usize::from(matches!(
+            node,
+            LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(_))
+        ));
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert_row_bag(dataframe_rows(query).await?, &expected);
+    assert_eq!(scans, 2, "{}", plan.display_indent());
+    Ok(())
+}
+
+#[tokio::test]
+async fn domain_preserves_the_evaluation_scope_of_a_bound_function() -> Result<()> {
+    let ctx = simple_equality_context().await?;
+    ctx.register_udf(create_udf(
+        "abs",
+        vec![DataType::Int32],
+        DataType::Int32,
+        Volatility::Immutable,
+        Arc::new(|args| {
+            if args[0]
+                .clone()
+                .into_array(1)?
+                .as_primitive::<Int32Type>()
+                .values()
+                .contains(&99)
+            {
+                return exec_err!("unmatched input evaluated");
+            }
+            Ok(args[0].clone())
+        }),
+    ));
+    let query = ctx
+        .sql(
+            "SELECT x.p FROM outer_rows o CROSS JOIN LATERAL (
+             SELECT abs(i.p) AS p FROM inner_rows i WHERE i.k = o.k
+         ) x",
+        )
+        .await?;
+    let plan = query.clone().into_optimized_plan()?;
+    assert!(plan.exists(|node| Ok(matches!(node, LogicalPlan::MaterializedCte(_))))?);
+    assert_row_bag(
+        dataframe_rows(query).await?,
+        &vec![vec![ScalarValue::from(10_i32)]; 6],
+    );
+    Ok(())
+}
+
+#[derive(Debug)]
+struct CountingOuterSource {
+    schema: SchemaRef,
+    executions: Arc<AtomicUsize>,
+}
+
+impl PartitionStream for CountingOuterSource {
+    fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    fn execute(&self, _: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let execution = self.executions.fetch_add(1, Ordering::Relaxed);
+        let keys = if execution == 0 { [1, 1, 2] } else { [3, 3, 4] };
+        let batch = RecordBatch::try_new(
+            Arc::clone(&self.schema),
+            vec![Arc::new(Int32Array::from(keys.to_vec()))],
+        );
+        Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&self.schema),
+            futures::stream::iter([batch.map_err(Into::into)]),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn domain_reads_each_outer_source_partition_once_per_query() -> Result<()> {
+    let ctx = simple_equality_context().await?;
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
+    let executions = Arc::new(AtomicUsize::new(0));
+    ctx.register_table(
+        "changing_outer",
+        Arc::new(StreamingTable::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(CountingOuterSource {
+                schema,
+                executions: Arc::clone(&executions),
+            })],
+        )?),
+    )?;
+    let sql = "SELECT o.k, EXISTS (SELECT 1 FROM inner_rows i WHERE i.k >= o.k) AS e
+               FROM changing_outer o ORDER BY o.k";
+    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    assert_eq!(executions.load(Ordering::Relaxed), 0);
+    let batches = collect(plan, ctx.task_ctx()).await?;
+    datafusion::assert_batches_eq!(
+        [
+            "+---+------+",
+            "| k | e    |",
+            "+---+------+",
+            "| 1 | true |",
+            "| 1 | true |",
+            "| 2 | true |",
+            "+---+------+"
+        ],
+        &batches
+    );
+    assert_eq!(executions.load(Ordering::Relaxed), 1);
+    assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
+    let rows = query_rows(&ctx, sql, &[]).await?;
+    assert_row_bag(
+        rows,
+        &[
+            vec![ScalarValue::from(3_i32), ScalarValue::from(true)],
+            vec![ScalarValue::from(3_i32), ScalarValue::from(true)],
+            vec![ScalarValue::from(4_i32), ScalarValue::from(false)],
+        ],
+    );
+    assert_eq!(executions.load(Ordering::Relaxed), 2);
     assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
     Ok(())
 }

@@ -8,6 +8,7 @@ mod ordered;
 mod quantified;
 mod scalar;
 mod sets;
+mod simple;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Not;
@@ -967,7 +968,6 @@ impl Rewriter {
             .map(|(expr, column)| with_output_name(expr, column))
             .collect::<Vec<_>>();
 
-        let input = self.rewrite(input, Some(domain))?;
         let (group_expr, aggr_expr) = expressions.split_at(group_count);
         let keys = domain.columns.values().cloned().collect::<Vec<_>>();
         let groups = group_expr
@@ -976,15 +976,22 @@ impl Rewriter {
             .chain(keys.iter().cloned().map(Expr::Column))
             .collect();
         let (input, aggr_expr) = if group_count == 0 {
-            let (input, aggr_expr, _) = self.retain_empty_aggregate_groups(
-                input,
-                aggr_expr.to_vec(),
-                domain,
-                &keys,
-            )?;
-            (input, aggr_expr)
+            if let Some((input, marker)) =
+                self.join_exact_aggregate_input(&input, domain)?
+            {
+                (input, guard_aggregate_inputs(aggr_expr.to_vec(), &marker)?)
+            } else {
+                let input = self.rewrite(input, Some(domain))?;
+                let (input, aggr_expr, _) = self.retain_empty_aggregate_groups(
+                    input,
+                    aggr_expr.to_vec(),
+                    domain,
+                    &keys,
+                )?;
+                (input, aggr_expr)
+            }
         } else {
-            (input, aggr_expr.to_vec())
+            (self.rewrite(input, Some(domain))?, aggr_expr.to_vec())
         };
         let result = LogicalPlan::Aggregate(Aggregate::try_new(
             Arc::new(input),
@@ -1002,17 +1009,8 @@ impl Rewriter {
         domain: &Domain,
         keys: &[Column],
     ) -> Result<(LogicalPlan, Vec<Expr>, Column)> {
-        let marker = self.new_name("aggregate_input");
         let actual_columns = input.schema().columns();
-        let actual = LogicalPlanBuilder::from(input)
-            .project(
-                actual_columns
-                    .iter()
-                    .cloned()
-                    .map(Expr::Column)
-                    .chain([lit(true).alias(&marker)]),
-            )?
-            .build()?;
+        let (actual, marker) = self.mark_aggregate_input(input)?;
         let left_keys = self
             .new_binding_columns(domain.columns.keys().copied())
             .into_values()
@@ -1039,52 +1037,24 @@ impl Rewriter {
                         .chain(left_keys.into_iter().zip(keys).map(|(source, target)| {
                             Expr::Column(source).alias(&target.name)
                         }))
-                        .chain([Expr::Column(Column::new_unqualified(&marker))]),
+                        .chain([Expr::Column(marker.clone())]),
                 )?
                 .build()?;
 
-        // Keep a group for a missing binding without passing the padding row
-        // to an accumulator or evaluating an original filter on it.
-        let marker = Column::new_unqualified(marker);
-        let present = Expr::Column(marker.clone()).is_not_null();
-        let names = NamePreserver::new_for_projection();
-        let aggr_expr = aggr_expr
-            .into_iter()
-            .map(|expr| {
-                let name = names.save(&expr);
-                let expr = expr
-                    .transform_down(|mut expr| {
-                        let Expr::AggregateFunction(aggregate) = &mut expr else {
-                            return Ok(Transformed::no(expr));
-                        };
-                        let filter = match aggregate.params.filter.take() {
-                            Some(filter) => {
-                                when(present.clone(), *filter).otherwise(lit(false))?
-                            }
-                            None => present.clone(),
-                        };
-                        aggregate.params.filter = Some(Box::new(filter));
-                        // A physical sort can evaluate ordering keys before the filter.
-                        // Keep matching arguments equal for DISTINCT aggregates.
-                        for sort in &mut aggregate.params.order_by {
-                            if !matches!(sort.expr, Expr::Column(_) | Expr::Literal(..)) {
-                                let guarded =
-                                    when(present.clone(), sort.expr.clone()).end()?;
-                                for arg in &mut aggregate.params.args {
-                                    if *arg == sort.expr {
-                                        *arg = guarded.clone();
-                                    }
-                                }
-                                sort.expr = guarded;
-                            }
-                        }
-                        Ok(Transformed::new(expr, true, TreeNodeRecursion::Jump))
-                    })
-                    .data()?;
-                Ok(name.restore(expr))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let aggr_expr = guard_aggregate_inputs(aggr_expr, &marker)?;
         Ok((input, aggr_expr, marker))
+    }
+
+    fn mark_aggregate_input(
+        &mut self,
+        input: LogicalPlan,
+    ) -> Result<(LogicalPlan, Column)> {
+        let marker = self.new_name("aggregate_input");
+        let columns = input.schema().columns().into_iter().map(Expr::Column);
+        let actual = LogicalPlanBuilder::from(input)
+            .project(columns.chain([lit(true).alias(&marker)]))?
+            .build()?;
+        Ok((actual, Column::new_unqualified(marker)))
     }
 
     fn rewrite_binary_join(
@@ -1216,6 +1186,12 @@ impl Rewriter {
             })
             .collect::<Result<Vec<_>>>()?;
 
+        if let Some(plan) = self.eliminate_simple_join(
+            &left, &subquery, &left_keys, &consumer, &schema, domain,
+        )? {
+            return Ok(plan);
+        }
+
         let (left, probe_column) =
             if let DependentConsumer::Quantified(comparison) = &consumer {
                 let probe = bind_expression(
@@ -1345,24 +1321,15 @@ impl Rewriter {
         let filter = right_keys
             .is_empty()
             .then(|| Expr::Column(Column::new(Some(right_alias.clone()), "matched")));
-        let mut output = left
-            .schema()
-            .columns()
-            .into_iter()
-            .map(Expr::Column)
-            .collect::<Vec<_>>();
-        let generated_mark = Expr::Column(Column::new(Some(right_alias), "mark"));
-        output.push(Expr::IsTrue(Box::new(generated_mark)).alias(mark.name));
-        LogicalPlanBuilder::from(left)
-            .join_detailed(
-                right,
-                JoinType::LeftMark,
-                (left_keys, right_keys),
-                filter,
-                NullEquality::NullEqualsNull,
-            )?
-            .project(output)?
-            .build()
+        let outer_columns = left.schema().columns();
+        let joined = LogicalPlanBuilder::from(left).join_detailed(
+            right,
+            JoinType::LeftMark,
+            (left_keys, right_keys),
+            filter,
+            NullEquality::NullEqualsNull,
+        )?;
+        project_mark(joined, outer_columns, right_alias, mark, false)
     }
 
     fn attach_quantified(
@@ -1458,6 +1425,29 @@ impl Rewriter {
     }
 }
 
+fn project_mark(
+    joined: LogicalPlanBuilder,
+    outer_columns: Vec<Column>,
+    right_alias: TableReference,
+    mark: Column,
+    nullable: bool,
+) -> Result<LogicalPlan> {
+    let generated_mark = Expr::Column(Column::new(Some(right_alias), "mark"));
+    let value = if nullable {
+        generated_mark
+    } else {
+        Expr::IsTrue(Box::new(generated_mark))
+    };
+    joined
+        .project(
+            outer_columns
+                .into_iter()
+                .map(Expr::Column)
+                .chain([value.alias(mark.name)]),
+        )?
+        .build()
+}
+
 fn attach_scalar(
     left: LogicalPlan,
     right: LogicalPlan,
@@ -1497,6 +1487,49 @@ fn attach_scalar(
             NullEquality::NullEqualsNull,
         )?
         .build()
+}
+
+fn guard_aggregate_inputs(aggr_expr: Vec<Expr>, marker: &Column) -> Result<Vec<Expr>> {
+    // Keep a group for a missing binding without passing the padding row
+    // to an accumulator or evaluating an original filter on it.
+    let present = Expr::Column(marker.clone()).is_not_null();
+    let names = NamePreserver::new_for_projection();
+    aggr_expr
+        .into_iter()
+        .map(|expr| {
+            let name = names.save(&expr);
+            let expr = expr
+                .transform_down(|mut expr| {
+                    let Expr::AggregateFunction(aggregate) = &mut expr else {
+                        return Ok(Transformed::no(expr));
+                    };
+                    let filter = match aggregate.params.filter.take() {
+                        Some(filter) => {
+                            when(present.clone(), *filter).otherwise(lit(false))?
+                        }
+                        None => present.clone(),
+                    };
+                    aggregate.params.filter = Some(Box::new(filter));
+                    // A physical sort can evaluate ordering keys before the filter.
+                    // Keep matching arguments equal for DISTINCT aggregates.
+                    for sort in &mut aggregate.params.order_by {
+                        if !matches!(sort.expr, Expr::Column(_) | Expr::Literal(..)) {
+                            let guarded =
+                                when(present.clone(), sort.expr.clone()).end()?;
+                            for arg in &mut aggregate.params.args {
+                                if *arg == sort.expr {
+                                    *arg = guarded.clone();
+                                }
+                            }
+                            sort.expr = guarded;
+                        }
+                    }
+                    Ok(Transformed::new(expr, true, TreeNodeRecursion::Jump))
+                })
+                .data()?;
+            Ok(name.restore(expr))
+        })
+        .collect()
 }
 
 fn with_output_name(expr: Expr, column: &Column) -> Expr {
