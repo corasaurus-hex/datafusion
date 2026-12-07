@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
@@ -23,12 +24,22 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         planner_context: &mut PlannerContext,
     ) -> Result<Vec<MaterializedCteBuilder>> {
         let is_recursive = with.recursive;
+        let top_down = self
+            .context_provider
+            .options()
+            .optimizer
+            .enable_top_down_decorrelation;
+        let mut local_ctes = HashSet::new();
         let mut materialized = vec![];
         // Process CTEs from top to bottom
         for cte in with.cte_tables {
             // A `WITH` block can't use the same name more than once
             let cte_name = self.ident_normalizer.normalize(cte.alias.name.clone());
-            if planner_context.contains_cte(&cte_name) {
+            if if top_down {
+                !local_ctes.insert(cte_name.clone())
+            } else {
+                planner_context.contains_cte(&cte_name)
+            } {
                 return plan_err!(
                     "WITH query name {cte_name:?} specified more than once"
                 );
@@ -45,12 +56,11 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             // Each `WITH` block can change the column names in the last projection
             // (e.g. "WITH table(t1, t2) AS SELECT 1, 2"). Recursive CTEs apply those
             // to the static term in recursive_cte(), so only the relation name here.
-            // A body that refers to an outer query would have to run once
-            // per outer row, which is not supported. Such a CTE is inlined,
-            // as if MATERIALIZED was not given.
+            // The legacy path inlines correlations it cannot transfer through a
+            // materialized producer. The top-down planner keeps the shared producer.
             let is_materialized = cte.materialized
                 == Some(CteAsMaterialized::Materialized)
-                && cte_plan.all_out_ref_exprs().is_empty();
+                && (top_down || cte_plan.all_out_ref_exprs().is_empty());
             let final_plan = if is_recursive {
                 LogicalPlanBuilder::from(cte_plan)
                     .alias(TableReference::bare(
@@ -190,7 +200,18 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
 
         // Check if the recursive term references the CTE itself,
         // if not, it is a non-recursive CTE
-        if !has_work_table_reference(&recursive_plan, &work_table_source) {
+        if !has_work_table_reference(&recursive_plan, &work_table_source, false) {
+            if self
+                .context_provider
+                .options()
+                .optimizer
+                .enable_top_down_decorrelation
+                && has_work_table_reference(&recursive_plan, &work_table_source, true)
+            {
+                return not_impl_err!(
+                    "top-down decorrelation of a recursive work table in a subquery"
+                );
+            }
             // Remove the work table plan from the context
             planner_context.remove_cte(cte_name);
             // Compile it as a non-recursive CTE
@@ -227,9 +248,10 @@ fn nullable_schema(schema: &Schema) -> SchemaRef {
 fn has_work_table_reference(
     plan: &LogicalPlan,
     work_table_source: &Arc<dyn TableSource>,
+    include_subqueries: bool,
 ) -> bool {
     let mut has_reference = false;
-    plan.apply(|node| {
+    let visit = |node: &LogicalPlan| {
         if let LogicalPlan::TableScan(scan) = node
             && Arc::ptr_eq(&scan.source, work_table_source)
         {
@@ -237,8 +259,12 @@ fn has_work_table_reference(
             return Ok(TreeNodeRecursion::Stop);
         }
         Ok(TreeNodeRecursion::Continue)
-    })
-    // Closure always return Ok
+    };
+    if include_subqueries {
+        plan.apply_with_subqueries(visit)
+    } else {
+        plan.apply(visit)
+    }
     .unwrap();
     has_reference
 }

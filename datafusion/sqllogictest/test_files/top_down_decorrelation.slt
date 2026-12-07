@@ -1068,4 +1068,250 @@ VALUES (7), (7), (9) EXCEPT ALL VALUES (10);
 9
 
 statement ok
+SET datafusion.sql_parser.dialect = 'PostgreSQL';
+
+statement ok
+CREATE TABLE cte_seeds(seed INT, cap INT) AS VALUES (1, 3), (1, 3), (2, 5), (NULL, 5), (1, NULL);
+
+statement ok
+CREATE TABLE cte_edges(src INT, dst INT) AS VALUES (1, 3), (1, 3), (2, 3), (3, 4), (4, 5), (5, 3);
+
+query III rowsort
+SELECT o.seed, a.x, a.y FROM cte_seeds o CROSS JOIN LATERAL (
+    WITH c AS MATERIALIZED (SELECT dst FROM cte_edges WHERE src = o.seed)
+    SELECT l.dst AS x, r.dst AS y FROM c l JOIN c r ON l.dst = r.dst
+) a;
+----
+1 3 3
+1 3 3
+1 3 3
+1 3 3
+1 3 3
+1 3 3
+1 3 3
+1 3 3
+1 3 3
+1 3 3
+1 3 3
+1 3 3
+2 3 3
+
+query III rowsort
+SELECT o.seed, a.x, a.y FROM cte_seeds o CROSS JOIN LATERAL (
+    WITH c AS MATERIALIZED (SELECT o.seed AS n)
+    SELECT l.n AS x, r.n AS y
+    FROM c l CROSS JOIN (
+        WITH c AS MATERIALIZED (SELECT n + 10 AS n FROM c)
+        SELECT n FROM c
+    ) r
+) a;
+----
+1 1 11
+1 1 11
+1 1 11
+2 2 12
+NULL NULL NULL
+
+query II rowsort
+SELECT o.seed, a.n FROM cte_seeds o CROSS JOIN LATERAL (
+    WITH RECURSIVE reach(n) AS (
+        SELECT o.seed
+        UNION
+        SELECT e.dst FROM reach r JOIN cte_edges e ON r.n = e.src
+    )
+    SELECT n FROM reach
+) a;
+----
+1 1
+1 1
+1 1
+1 3
+1 3
+1 3
+1 4
+1 4
+1 4
+1 5
+1 5
+1 5
+2 2
+2 3
+2 4
+2 5
+NULL NULL
+
+query III rowsort
+SELECT o.seed, o.cap, a.n FROM cte_seeds o CROSS JOIN LATERAL (
+    WITH RECURSIVE reach(n) AS (
+        SELECT CAST(3 AS INT)
+        UNION
+        SELECT e.dst FROM reach r JOIN cte_edges e ON r.n = e.src
+        WHERE e.dst <= o.cap
+    )
+    SELECT n FROM reach
+) a;
+----
+1 3 3
+1 3 3
+1 NULL 3
+2 5 3
+2 5 4
+2 5 5
+NULL 5 3
+NULL 5 4
+NULL 5 5
+
+query III rowsort
+SELECT o.seed, o.cap, a.n FROM cte_seeds o CROSS JOIN LATERAL (
+    WITH RECURSIVE reach(n) AS MATERIALIZED (
+        SELECT o.seed
+        UNION ALL
+        SELECT e.dst FROM reach r JOIN cte_edges e ON r.n = e.src
+        WHERE e.dst > e.src AND e.dst <= o.cap
+    )
+    SELECT l.n FROM reach l JOIN reach r ON l.n IS NOT DISTINCT FROM r.n
+) a;
+----
+1 3 1
+1 3 1
+1 3 3
+1 3 3
+1 3 3
+1 3 3
+1 3 3
+1 3 3
+1 3 3
+1 3 3
+1 NULL 1
+2 5 2
+2 5 3
+2 5 4
+2 5 5
+NULL 5 NULL
+
+# The producer captures just seed. Its continuation also needs cap.
+query III rowsort
+SELECT o.seed, o.cap, a.n FROM cte_seeds o CROSS JOIN LATERAL (
+    WITH c AS MATERIALIZED (SELECT dst FROM cte_edges WHERE src = o.seed)
+    SELECT c.dst AS n FROM c WHERE c.dst <= o.cap
+) a;
+----
+1 3 3
+1 3 3
+1 3 3
+1 3 3
+2 5 3
+
+# A nested subquery reads the same producer but introduces its own binding.
+query IIB rowsort
+SELECT o.seed, a.n, a.found FROM cte_seeds o CROSS JOIN LATERAL (
+    WITH c AS MATERIALIZED (SELECT dst FROM cte_edges WHERE src = o.seed)
+    SELECT p.n, EXISTS (SELECT 1 FROM c WHERE c.dst = p.n) AS found
+    FROM (VALUES (3), (4)) p(n)
+) a;
+----
+1 3 true
+1 3 true
+1 3 true
+1 4 false
+1 4 false
+1 4 false
+2 3 true
+2 4 false
+NULL 3 false
+NULL 4 false
+
+# Seed comes from the grandparent, and the term uses the nearer threshold.
+query I rowsort
+SELECT o.seed FROM cte_seeds o WHERE EXISTS (
+    SELECT 1 FROM (VALUES (4), (5)) p(n)
+    WHERE EXISTS (
+        WITH RECURSIVE reach(n) AS (
+            SELECT o.seed
+            UNION
+            SELECT e.dst FROM reach r JOIN cte_edges e ON r.n = e.src
+            WHERE e.dst <= p.n AND e.dst <= o.cap
+        )
+        SELECT 1 FROM reach WHERE n = p.n
+    )
+);
+----
+2
+
+# A nested recursion can shadow the outer producer's SQL name.
+query III rowsort
+SELECT o.seed, o.cap, a.n FROM cte_seeds o CROSS JOIN LATERAL (
+    WITH RECURSIVE reach(n) AS (
+        SELECT o.seed
+        UNION
+        SELECT e.dst
+        FROM reach r JOIN cte_edges e ON r.n = e.src
+        JOIN (
+            WITH RECURSIVE reach(n) AS (
+                SELECT CAST(3 AS INT)
+                UNION
+                SELECT CAST(i.n + 1 AS INT) FROM reach i WHERE i.n < o.cap
+            )
+            SELECT n FROM reach
+        ) bounds ON e.dst = bounds.n
+        WHERE e.dst <= o.cap
+    )
+    SELECT n FROM reach
+) a;
+----
+1 3 1
+1 3 1
+1 3 3
+1 3 3
+1 NULL 1
+2 5 2
+2 5 3
+2 5 4
+2 5 5
+NULL 5 NULL
+
+query error top-down decorrelation requires one recursive work-table reference
+SELECT o.seed FROM cte_seeds o WHERE EXISTS (
+    WITH RECURSIVE reach(n) AS (
+        SELECT o.seed
+        UNION
+        SELECT l.n FROM reach l JOIN reach r ON l.n = r.n
+    )
+    SELECT 1 FROM reach
+);
+
+query error top-down decorrelation of a recursive work table in a subquery
+SELECT o.seed FROM cte_seeds o WHERE EXISTS (
+    WITH RECURSIVE reach(n) AS (
+        SELECT o.seed
+        UNION
+        SELECT CAST(3 AS INT) WHERE EXISTS (SELECT 1 FROM reach)
+    )
+    SELECT 1 FROM reach
+);
+
+query error top-down decorrelation through Limit.* in a recursive work-table path
+SELECT o.seed FROM cte_seeds o WHERE EXISTS (
+    WITH RECURSIVE reach(n) AS (
+        SELECT o.seed
+        UNION
+        (SELECT n FROM reach LIMIT 1)
+    )
+    SELECT 1 FROM reach
+);
+
+query error top-down decorrelation of EXCEPT ALL without a DISTINCT left input requires occurrence matching
+SELECT o.seed FROM cte_seeds o WHERE EXISTS (
+    WITH c AS MATERIALIZED ((VALUES (1), (1)) EXCEPT ALL (VALUES (1)))
+    SELECT 1 FROM c WHERE c.column1 = o.seed
+);
+
+query error top-down decorrelation of EXCEPT ALL without a DISTINCT left input requires occurrence matching
+WITH c AS MATERIALIZED ((VALUES (1), (1)) EXCEPT ALL (VALUES (1)))
+SELECT o.seed FROM cte_seeds o WHERE EXISTS (SELECT 1 FROM c WHERE c.column1 = o.seed);
+
+statement ok
 RESET datafusion.optimizer.enable_top_down_decorrelation;
+
+statement ok
+RESET datafusion.sql_parser.dialect;

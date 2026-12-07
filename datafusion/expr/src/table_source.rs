@@ -9,7 +9,7 @@ use crate::{Expr, LogicalPlan};
 use arrow::datatypes::SchemaRef;
 use datafusion_common::{Constraints, Result};
 
-use std::{any::Any, borrow::Cow};
+use std::{any::Any, borrow::Cow, sync::Arc};
 
 /// Indicates how a filter expression is handled by
 /// [`TableProvider::scan`].
@@ -114,6 +114,35 @@ pub trait TableSource: Any + Sync + Send {
     ///
     /// For example, a view may have a logical plan, but a CSV file does not.
     fn get_logical_plan(&'_ self) -> Option<Cow<'_, LogicalPlan>> {
+        None
+    }
+
+    /// The run-time name of a recursive CTE work table, if this source can be
+    /// rebuilt for a wider recursive row.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn cte_work_table_name(&self) -> Option<&str> {
+        None
+    }
+
+    /// Rebuild a recursive work-table source for a new run-time name and schema.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn with_cte_work_table(
+        &self,
+        _name: &str,
+        _schema: SchemaRef,
+    ) -> Option<Arc<dyn TableSource>> {
         None
     }
 

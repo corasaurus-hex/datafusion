@@ -1097,3 +1097,166 @@ async fn set_operations_match_per_binding_bags() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn cte_rows_match_per_binding() -> Result<()> {
+    let ctx =
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
+    for sql in [
+        "SET datafusion.optimizer.enable_top_down_decorrelation = true",
+        "SET datafusion.sql_parser.dialect = 'PostgreSQL'",
+        "CREATE TABLE cte_keys(k INT, tag INT) AS VALUES (1, 1), (1, 2), (2, 1), (NULL, 3)",
+        "CREATE TABLE cte_data(k INT, n INT) AS VALUES (1, 5), (1, 5), (2, 5), (NULL, 6)",
+    ] {
+        query_rows(&ctx, sql, &[]).await?;
+    }
+    let inner = "WITH c AS MATERIALIZED (
+                     SELECT d.n FROM cte_data d WHERE d.k IS NOT DISTINCT FROM o.k
+                 )
+                 SELECT l.n AS x, r.n AS y FROM c l CROSS JOIN (
+                     WITH c AS MATERIALIZED (SELECT n + 10 AS n FROM c)
+                     SELECT n FROM c
+                 ) r";
+    let query = ctx
+        .sql(&format!(
+            "SELECT o.k, o.tag, a.x, a.y FROM cte_keys o CROSS JOIN LATERAL ({inner}) a"
+        ))
+        .await?;
+    let explained = query
+        .clone()
+        .into_optimized_plan()?
+        .display_indent()
+        .to_string();
+    assert_eq!(
+        explained.matches("MaterializedCte: name=c\n").count(),
+        2,
+        "{explained}"
+    );
+    assert!(
+        explained.matches("MaterializedCteScan: name=c").count() >= 3,
+        "{explained}"
+    );
+    let mut expected = Vec::new();
+    for binding in query_rows(&ctx, "SELECT k, tag FROM cte_keys", &[]).await? {
+        let matches = query_rows(
+            &ctx,
+            "SELECT n FROM cte_data WHERE k IS NOT DISTINCT FROM $1",
+            &binding[..1],
+        )
+        .await?;
+        for left in &matches {
+            for right in &matches {
+                let ScalarValue::Int32(Some(right)) = right[0] else {
+                    unreachable!()
+                };
+                let mut row = binding.clone();
+                row.extend([
+                    left[0].clone(),
+                    ScalarValue::Int64(Some(i64::from(right) + 10)),
+                ]);
+                expected.push(row);
+            }
+        }
+    }
+    assert_row_bag(dataframe_rows(query).await?, &expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn recursion_rows_match_per_binding() -> Result<()> {
+    let ctx =
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
+    let bindings = [
+        (Some(1), Some(3)),
+        (Some(1), Some(3)),
+        (Some(2), Some(5)),
+        (None, Some(5)),
+        (Some(1), None),
+    ];
+    let edges = [(1, 3), (1, 3), (2, 3), (3, 4), (4, 5), (5, 3)];
+    for sql in [
+        "SET datafusion.optimizer.enable_top_down_decorrelation = true",
+        "SET datafusion.sql_parser.dialect = 'PostgreSQL'",
+        "CREATE TABLE cte_seeds(seed INT, cap INT) AS VALUES (1, 3), (1, 3), (2, 5), (NULL, 5), (1, NULL)",
+        "CREATE TABLE cte_edges(src INT, dst INT) AS VALUES (1, 3), (1, 3), (2, 3), (3, 4), (4, 5), (5, 3)",
+    ] {
+        query_rows(&ctx, sql, &[]).await?;
+    }
+
+    for (dependent_seed, dependent_term, distinct) in [
+        (true, false, true),
+        (false, true, true),
+        (true, true, true),
+        (true, true, false),
+    ] {
+        let seed_term = if dependent_seed {
+            "o.seed"
+        } else {
+            "CAST(3 AS INT)"
+        };
+        let union = if distinct { "UNION" } else { "UNION ALL" };
+        let edge_filter = match (dependent_term, distinct) {
+            (true, true) => "WHERE e.dst <= o.cap",
+            (true, false) => "WHERE e.dst <= o.cap AND e.dst > e.src",
+            (false, _) => "",
+        };
+        let query = ctx.sql(&format!(
+            "SELECT o.seed, o.cap, a.n FROM cte_seeds o CROSS JOIN LATERAL (
+                WITH RECURSIVE reach(n) AS (
+                    SELECT {seed_term}
+                    {union}
+                    SELECT e.dst FROM reach r JOIN cte_edges e ON r.n = e.src {edge_filter}
+                )
+                SELECT n FROM reach
+            ) a"
+        )).await?;
+        let schema = query.schema().clone();
+        let plan = query.clone().into_optimized_plan()?;
+        assert!(plan.schema().iter().eq(schema.iter()));
+        plan.apply_with_subqueries(|plan| {
+            assert!(!plan.contains_outer_reference());
+            if let LogicalPlan::RecursiveQuery(recursion) = plan {
+                assert!(recursion.schema.fields().len() > 1);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        let physical = query.clone().create_physical_plan().await?;
+        let explained = displayable(physical.as_ref()).indent(false).to_string();
+        assert!(explained.contains("RecursiveQueryExec:"), "{explained}");
+        assert!(explained.contains("WorkTableExec:"), "{explained}");
+
+        let mut expected = Vec::new();
+        for (seed, cap) in bindings {
+            let mut frontier = vec![if dependent_seed { seed } else { Some(3) }];
+            let mut visited = Vec::new();
+            while !frontier.is_empty() {
+                assert!(visited.len() < 12, "expected a finite recursive reference");
+                visited.extend_from_slice(&frontier);
+                let mut next = Vec::new();
+                for source in frontier {
+                    for (from, to) in edges {
+                        if source == Some(from)
+                            && (!dependent_term || cap.is_some_and(|cap| to <= cap))
+                            && (distinct || from < to)
+                            && (!distinct
+                                || (!visited.contains(&Some(to))
+                                    && !next.contains(&Some(to))))
+                        {
+                            next.push(Some(to));
+                        }
+                    }
+                }
+                frontier = next;
+            }
+            expected.extend(visited.into_iter().map(|n| {
+                vec![
+                    ScalarValue::Int32(seed),
+                    ScalarValue::Int32(cap),
+                    ScalarValue::Int32(n),
+                ]
+            }));
+        }
+        assert_row_bag(dataframe_rows(query).await?, &expected);
+    }
+    Ok(())
+}

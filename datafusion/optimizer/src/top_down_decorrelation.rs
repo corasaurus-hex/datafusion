@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+mod ctes;
 mod grouping_sets;
 mod ordered;
 mod quantified;
@@ -23,8 +24,9 @@ use datafusion_common::{
 };
 use datafusion_expr::{
     Aggregate, Distinct, Expr, ExprSchemable, Join, JoinConstraint, JoinType,
-    LogicalPlan, LogicalPlanBuilder, MaterializedCteBuilder, Operator as BinaryOperator,
-    Subquery, SubqueryAlias, binary_expr, case, expr::SetQuantifier,
+    LogicalPlan, LogicalPlanBuilder, MaterializedCteBuilder, MaterializedCteId,
+    MaterializedCtePlan, MaterializedCteScan, Operator as BinaryOperator, Subquery,
+    SubqueryAlias, TableScan, binary_expr, case, expr::SetQuantifier,
     expr_rewriter::NamePreserver, lit, logical_plan::FetchType, when,
 };
 
@@ -82,12 +84,15 @@ type Bindings = BTreeMap<BindingId, FieldRef>;
 struct LoweredPlan {
     node: PlanNode,
     free_bindings: Bindings,
+    reads_work_table: bool,
 }
 
 #[derive(Debug)]
 enum PlanNode {
     Ordinary(LogicalPlan),
     Operator(Operator),
+    WorkTable(TableScan),
+    MaterializedScan(MaterializedCteScan),
     DependentJoin(DependentJoin),
 }
 
@@ -187,11 +192,28 @@ impl LoweredPlan {
                 plan.schema()
             }
             PlanNode::DependentJoin(join) => &join.schema,
+            PlanNode::WorkTable(scan) => &scan.projected_schema,
+            PlanNode::MaterializedScan(scan) => scan.schema(),
         }
     }
 
     fn is_ordinary(&self) -> bool {
         matches!(self.node, PlanNode::Ordinary(_))
+    }
+
+    #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+    fn is_ordinary_except_work_table(&self) -> bool {
+        match &self.node {
+            PlanNode::WorkTable(_) | PlanNode::Ordinary(_) => true,
+            PlanNode::Operator(operator) => {
+                self.free_bindings.is_empty()
+                    && operator
+                        .inputs
+                        .iter()
+                        .all(Self::is_ordinary_except_work_table)
+            }
+            _ => false,
+        }
     }
 
     fn exists_join(
@@ -233,6 +255,7 @@ impl LoweredPlan {
             }
         }
         Self {
+            reads_work_table: outer.reads_work_table || subquery.reads_work_table,
             node: PlanNode::DependentJoin(DependentJoin {
                 outer: Box::new(outer),
                 subquery: Box::new(subquery),
@@ -256,6 +279,7 @@ struct Lowerer {
     outer_scopes: Vec<Scope>,
     next_scope: usize,
     next_result: usize,
+    materialized_ctes: BTreeMap<MaterializedCteId, ctes::CteDefinition>,
 }
 
 fn lower(plan: &LogicalPlan) -> Result<LoweredPlan> {
@@ -269,6 +293,19 @@ impl Lowerer {
             return not_impl_err!(
                 "top-down decorrelation of a lateral subquery outside a join's right input"
             );
+        }
+
+        if let LogicalPlan::TableScan(scan) = plan
+            && scan.source.cte_work_table_name().is_some()
+        {
+            return Ok(LoweredPlan {
+                node: PlanNode::WorkTable(scan.clone()),
+                free_bindings: Bindings::new(),
+                reads_work_table: true,
+            });
+        }
+        if let LogicalPlan::MaterializedCte(cte) = plan {
+            return self.lower_materialized_cte(plan, cte);
         }
 
         let logical_inputs = plan.inputs();
@@ -350,7 +387,7 @@ impl Lowerer {
                         plan.display()
                     );
                 }
-                check_dependent_body(&subquery.subquery, consumer, true)?;
+                self.check_dependent_body(&subquery.subquery, consumer, true)?;
                 let outer = inputs.remove(0);
                 let (join, replacement) = match &expr {
                     Expr::Exists(exists) => {
@@ -442,7 +479,11 @@ impl Lowerer {
             let right = inputs.pop().expect("join has a right input");
             let left = inputs.pop().expect("join has a left input");
             if !right.is_ordinary() {
-                check_dependent_body(&body, "LATERAL", !right.free_bindings.is_empty())?;
+                self.check_dependent_body(
+                    &body,
+                    "LATERAL",
+                    !right.free_bindings.is_empty(),
+                )?;
             }
             return Ok(LoweredPlan::dependent_join(
                 left,
@@ -457,10 +498,18 @@ impl Lowerer {
             ));
         }
 
-        if used_bindings.is_empty() && inputs.iter().all(LoweredPlan::is_ordinary) {
+        let ordinary = if matches!(plan, LogicalPlan::RecursiveQuery(_)) {
+            inputs
+                .iter()
+                .all(LoweredPlan::is_ordinary_except_work_table)
+        } else {
+            inputs.iter().all(LoweredPlan::is_ordinary)
+        };
+        if used_bindings.is_empty() && ordinary {
             return Ok(LoweredPlan {
                 node: PlanNode::Ordinary(plan.clone()),
                 free_bindings: Bindings::new(),
+                reads_work_table: false,
             });
         }
 
@@ -474,6 +523,8 @@ impl Lowerer {
         }
 
         Ok(LoweredPlan {
+            reads_work_table: !matches!(plan, LogicalPlan::RecursiveQuery(_))
+                && inputs.iter().any(|input| input.reads_work_table),
             node: PlanNode::Operator(Operator {
                 plan: prepared,
                 inputs,
@@ -702,35 +753,6 @@ fn supports_null_equal_identity(data_type: &DataType) -> bool {
     )
 }
 
-fn check_dependent_body(
-    plan: &LogicalPlan,
-    consumer: &str,
-    check_determinism: bool,
-) -> Result<()> {
-    plan.apply_with_subqueries(|plan| {
-        if let LogicalPlan::Join(join) = plan
-            && sets::is_set_membership_shape(join)
-        {
-            sets::check_set_membership(join)?;
-        }
-        if !check_determinism {
-            return Ok(TreeNodeRecursion::Continue);
-        }
-        if matches!(plan, LogicalPlan::Extension(_)) {
-            return not_impl_err!("top-down decorrelation of an extension in {consumer}");
-        }
-        plan.apply_expressions(|expr| {
-            if expr.is_volatile() {
-                return not_impl_err!(
-                    "top-down decorrelation of a volatile {consumer} subquery"
-                );
-            }
-            Ok(TreeNodeRecursion::Continue)
-        })
-    })?;
-    Ok(())
-}
-
 struct Domain {
     plan: LogicalPlan,
     columns: BTreeMap<BindingId, Column>,
@@ -739,12 +761,17 @@ struct Domain {
 struct Rewriter {
     used_names: BTreeSet<String>,
     next_name: usize,
+    materialized_ctes: BTreeMap<MaterializedCteId, ctes::BoundCte>,
+    work_table: Option<ctes::BoundWorkTable>,
 }
 
 impl Rewriter {
     fn new(plan: &LogicalPlan) -> Result<Self> {
         let mut used_names = BTreeSet::new();
         plan.apply_with_subqueries(|plan| {
+            if let LogicalPlan::RecursiveQuery(query) = plan {
+                used_names.insert(query.name.clone());
+            }
             for (qualifier, field) in plan.schema().iter() {
                 used_names.insert(field.name().clone());
                 if let Some(qualifier) = qualifier {
@@ -756,6 +783,8 @@ impl Rewriter {
         Ok(Self {
             used_names,
             next_name: 0,
+            materialized_ctes: BTreeMap::new(),
+            work_table: None,
         })
     }
 
@@ -782,7 +811,13 @@ impl Rewriter {
                     .build(),
                 None => Ok(plan),
             },
-            PlanNode::Operator(operator) => self.rewrite_operator(operator, domain),
+            PlanNode::Operator(operator) => {
+                self.rewrite_operator(operator, domain, &lowered.free_bindings)
+            }
+            PlanNode::WorkTable(scan) => self.rewrite_work_table(scan, domain),
+            PlanNode::MaterializedScan(scan) => {
+                self.rewrite_materialized_scan(&scan, domain)
+            }
             PlanNode::DependentJoin(join) => self.rewrite_dependent_join(join, domain),
         }
     }
@@ -791,12 +826,22 @@ impl Rewriter {
         &mut self,
         operator: Operator,
         domain: Option<&Domain>,
+        free_bindings: &Bindings,
     ) -> Result<LogicalPlan> {
         let Operator {
             plan,
             inputs,
             outer_references,
         } = operator;
+        if matches!(
+            plan,
+            LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(_))
+        ) {
+            return self.rewrite_materialized_cte(&plan, inputs, domain);
+        }
+        if let LogicalPlan::RecursiveQuery(query) = &plan {
+            return self.rewrite_recursion(query, inputs, domain, free_bindings);
+        }
         if let LogicalPlan::Join(join) = &plan
             && matches!(join.join_type, JoinType::LeftSemi | JoinType::LeftAnti)
             && (domain.is_some() || sets::is_set_membership_shape(join))
@@ -1050,8 +1095,8 @@ impl Rewriter {
         outer_references: &BTreeMap<Column, BindingId>,
         domain: &Domain,
     ) -> Result<LogicalPlan> {
-        let left_depends = !left.free_bindings.is_empty();
-        let right_depends = !right.free_bindings.is_empty();
+        let left_depends = !left.free_bindings.is_empty() || left.reads_work_table;
+        let right_depends = !right.free_bindings.is_empty() || right.reads_work_table;
         // The preserved side must have rows for each binding even when the other
         // side has no match for that binding.
         let (bind_left, bind_right) = match join.join_type {
