@@ -6,9 +6,12 @@ use std::collections::BTreeMap;
 
 use arrow::datatypes::DataType;
 use datafusion_common::nested_struct::is_injective_cast;
-use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_common::tree_node::{
+    Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
+};
 use datafusion_common::{
     Column, DFSchema, ExprSchema, NullEquality, Result, ScalarValue, TableReference,
+    internal_datafusion_err,
 };
 use datafusion_expr::expr::{BinaryExpr, SetQuantifier};
 use datafusion_expr::logical_plan::SetOperation;
@@ -24,9 +27,10 @@ use super::{
     supports_null_equal_identity,
 };
 
-struct IndependentRight {
+struct IndependentRight<'a> {
     plan: LogicalPlan,
     comparisons: Vec<PulledUpComparison>,
+    filters: Vec<(Expr, &'a OuterReferences)>,
 }
 
 struct PulledUpComparison {
@@ -56,7 +60,8 @@ impl Rewriter {
         let Some(IndependentRight {
             plan: right,
             comparisons,
-        }) = self.pull_up_correlated_comparisons(input)?
+            ..
+        }) = self.pull_up_correlated_comparisons(input, false)?
         else {
             return Ok(None);
         };
@@ -159,7 +164,11 @@ impl Rewriter {
         let Some(IndependentRight {
             plan: right,
             comparisons,
-        }) = self.pull_up_correlated_comparisons(subquery)?
+            filters,
+        }) = self.pull_up_correlated_comparisons(
+            subquery,
+            matches!(consumer, DependentConsumer::Exists(_)),
+        )?
         else {
             return Ok(None);
         };
@@ -208,16 +217,53 @@ impl Rewriter {
                 }
                 comparisons.splice(0..0, value_keys);
                 let right_alias = TableReference::bare(self.new_name("right"));
+                let mut right_output = comparisons
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (_, _, column))| {
+                        Expr::Column(column.clone()).alias(format!("key_{index}"))
+                    })
+                    .collect::<Vec<_>>();
+                let mut filter_columns = BTreeMap::new();
+                let mut residual = filters
+                    .into_iter()
+                    .map(|(expr, outer_references)| {
+                        expr.transform_up(|expr| {
+                            if let Expr::Column(column) = expr {
+                                let output = filter_columns
+                                    .entry(column.clone())
+                                    .or_insert_with(|| {
+                                        let name = self.new_name("filter_key");
+                                        right_output
+                                            .push(Expr::Column(column).alias(&name));
+                                        Column::new(Some(right_alias.clone()), name)
+                                    });
+                                Ok(Transformed::yes(Expr::Column(output.clone())))
+                            } else if let Some(reference) =
+                                OuterReference::from_expr(&expr)
+                            {
+                                let column = outer_references
+                                    .get(&reference.key())
+                                    .and_then(|binding| bindings.get(binding))
+                                    .ok_or_else(|| {
+                                        internal_datafusion_err!(
+                                            "top-down decorrelation lost binding for {}",
+                                            reference.column
+                                        )
+                                    })?;
+                                Ok(Transformed::yes(Expr::Column((*column).clone())))
+                            } else {
+                                Ok(Transformed::no(expr))
+                            }
+                        })
+                        .data()
+                    })
+                    .collect::<Result<Vec<_>>>()?;
                 let right = LogicalPlanBuilder::from(right)
-                    .project(comparisons.iter().enumerate().map(
-                        |(index, (_, _, column))| {
-                            Expr::Column(column.clone()).alias(format!("key_{index}"))
-                        },
-                    ))?
+                    .project(right_output)?
                     .alias(right_alias.clone())?
                     .build()?;
                 let mut keys = Vec::new();
-                let mut residual = Vec::new();
                 for ((outer, op, _), inner) in
                     comparisons.into_iter().zip(right.schema().columns())
                 {
@@ -296,10 +342,11 @@ impl Rewriter {
     }
 
     #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
-    fn pull_up_correlated_comparisons(
+    fn pull_up_correlated_comparisons<'a>(
         &mut self,
-        lowered: &LoweredPlan,
-    ) -> Result<Option<IndependentRight>> {
+        lowered: &'a LoweredPlan,
+        allow_residual: bool,
+    ) -> Result<Option<IndependentRight<'a>>> {
         let Operator {
             plan,
             inputs,
@@ -310,6 +357,7 @@ impl Rewriter {
                 return Ok(Some(IndependentRight {
                     plan: plan.clone(),
                     comparisons: vec![],
+                    filters: vec![],
                 }));
             }
             PlanNode::Operator(
@@ -334,7 +382,8 @@ impl Rewriter {
         let Some(IndependentRight {
             plan: input,
             mut comparisons,
-        }) = self.pull_up_correlated_comparisons(input)?
+            mut filters,
+        }) = self.pull_up_correlated_comparisons(input, allow_residual)?
         else {
             return Ok(None);
         };
@@ -352,6 +401,17 @@ impl Rewriter {
                         comparisons.push(comparison);
                     } else if total_filter(part, input.schema()) {
                         residual.push(part.clone());
+                    } else if allow_residual
+                        && part.contains_outer()
+                        && !part.column_refs().is_empty()
+                        && matches!(
+                            part,
+                            Expr::BinaryExpr(BinaryExpr { left, op, right })
+                                if is_comparison(*op)
+                                    && total_comparison(left, right, input.schema(), subquery_value)
+                        )
+                    {
+                        filters.push((part.clone(), outer_references));
                     } else {
                         return Ok(None);
                     }
@@ -369,23 +429,35 @@ impl Rewriter {
                     return Ok(None);
                 }
                 let mut exprs = projection.expr.clone();
-                for PulledUpComparison { column, .. } in &mut comparisons {
+                let mut carry_column = |column: Column| {
                     if let Some(index) = projection.expr.iter().position(|expr| {
-                        matches!(without_alias(expr), Expr::Column(existing) if existing == column)
+                        matches!(without_alias(expr), Expr::Column(existing) if existing == &column)
                     }) {
                         let (qualifier, field) = projection.schema.qualified_field(index);
-                        *column = Column::new(qualifier.cloned(), field.name());
+                        Column::new(qualifier.cloned(), field.name())
                     } else {
                         let name = self.new_name("key");
-                        exprs.push(Expr::Column(column.clone()).alias(&name));
-                        *column = Column::new_unqualified(name);
+                        exprs.push(Expr::Column(column).alias(&name));
+                        Column::new_unqualified(name)
                     }
+                };
+                for PulledUpComparison { column, .. } in &mut comparisons {
+                    *column = carry_column(column.clone());
+                }
+                for (expr, _) in &mut filters {
+                    *expr = map_filter_columns(expr.clone(), &mut carry_column)?;
                 }
                 plan.with_new_exprs(exprs, vec![input])?
             }
             LogicalPlan::SubqueryAlias(alias) => {
                 for PulledUpComparison { column, .. } in &mut comparisons {
                     column.relation = Some(alias.alias.clone());
+                }
+                for (expr, _) in &mut filters {
+                    *expr = map_filter_columns(expr.clone(), |mut column| {
+                        column.relation = Some(alias.alias.clone());
+                        column
+                    })?;
                 }
                 plan.with_new_exprs(vec![], vec![input])?
             }
@@ -394,8 +466,19 @@ impl Rewriter {
         Ok(Some(IndependentRight {
             plan: result,
             comparisons,
+            filters,
         }))
     }
+}
+
+fn map_filter_columns(expr: Expr, mut map: impl FnMut(Column) -> Column) -> Result<Expr> {
+    expr.transform_up(|expr| {
+        Ok(match expr {
+            Expr::Column(column) => Transformed::yes(Expr::Column(map(column))),
+            expr => Transformed::no(expr),
+        })
+    })
+    .data()
 }
 
 pub(super) fn is_binding_comparison(
@@ -665,6 +748,20 @@ fn total_operand(
             total_value(&cast.expr)
                 && cast.expr.get_type(schema).is_ok_and(|source| {
                     is_injective_cast(&source, cast.field.data_type())
+                })
+        }
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: BinaryOperator::Plus,
+            right,
+        }) => {
+            // Ordinary integer SQL addition wraps on overflow. Moving a comparison
+            // containing it must still evaluate that same addition on each pair.
+            total_value(left)
+                && total_value(right)
+                && left.get_type(schema).is_ok_and(|data_type| {
+                    data_type.is_integer()
+                        && right.get_type(schema).is_ok_and(|right| right == data_type)
                 })
         }
         Expr::BinaryExpr(BinaryExpr {

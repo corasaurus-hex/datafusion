@@ -320,6 +320,28 @@ FROM outer_rows o;
 4 false
 NULL false
 
+# A lifted pair predicate must use the same wrapping addition as SQL.
+query IB rowsort
+SELECT o.id, o.skip OR EXISTS (
+    SELECT 1 FROM (VALUES (1, true), (1, true), (2, false), (NULL, true)) i(k, take)
+    WHERE o.k + i.k = CAST('-9223372036854775808' AS BIGINT) AND i.take
+)
+FROM (VALUES
+    (0, 9223372036854775807, false),
+    (0, 9223372036854775807, false),
+    (1, 1, false),
+    (2, NULL, false),
+    (3, 1, true),
+    (4, 9223372036854775806, NULL)
+) o(id, k, skip);
+----
+0 true
+0 true
+1 false
+2 false
+3 true
+4 NULL
+
 query II rowsort
 SELECT o.g, x.p FROM outer_rows o
 CROSS JOIN LATERAL (
