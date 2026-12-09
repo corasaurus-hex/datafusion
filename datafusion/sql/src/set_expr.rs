@@ -8,6 +8,7 @@ use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
 use datafusion_common::{
     DataFusionError, Diagnostic, Result, Span, not_impl_err, plan_err,
 };
+use datafusion_expr::logical_plan::SetOperation;
 use datafusion_expr::{LogicalPlan, LogicalPlanBuilder};
 use sqlparser::ast::{SetExpr, SetOperator, SetQuantifier, Spanned};
 
@@ -71,7 +72,13 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                             set_expr_span,
                         )?;
                     }
-                    self.set_operation_to_plan(op, left_plan, right_plan, set_quantifier)
+                    self.set_operation_to_plan(
+                        op,
+                        left_plan,
+                        right_plan,
+                        set_quantifier,
+                        planner_context,
+                    )
                 }
                 SetExpr::Query(q) => self.query_to_plan(*q, planner_context),
                 _ => not_impl_err!("Query {set_expr} not implemented yet"),
@@ -125,8 +132,9 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         left_plan: LogicalPlan,
         right_plan: LogicalPlan,
         set_quantifier: SetQuantifier,
+        planner_context: &PlannerContext,
     ) -> Result<LogicalPlan> {
-        match (op, set_quantifier) {
+        let plan = match (op, set_quantifier) {
             (SetOperator::Union, SetQuantifier::All) => {
                 LogicalPlanBuilder::from(left_plan)
                     .union(right_plan)?
@@ -163,6 +171,20 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             (op, quantifier) => {
                 not_impl_err!("{op} {quantifier} not implemented")
             }
+        }?;
+        // Standalone DISTINCT already lowers to an exact membership join.
+        let is_all = set_quantifier == SetQuantifier::All;
+        if matches!(op, SetOperator::Intersect | SetOperator::Except)
+            && (is_all || planner_context.latest_outer_query_schema().is_some())
+            && self
+                .context_provider
+                .options()
+                .optimizer
+                .enable_top_down_decorrelation
+        {
+            SetOperation::annotate(plan, is_all)
+        } else {
+            Ok(plan)
         }
     }
 }

@@ -11,6 +11,7 @@ use datafusion_common::{
     Column, DFSchema, ExprSchema, NullEquality, Result, ScalarValue, TableReference,
 };
 use datafusion_expr::expr::{BinaryExpr, SetQuantifier};
+use datafusion_expr::logical_plan::SetOperation;
 use datafusion_expr::utils::{can_hash, conjunction, split_conjunction};
 use datafusion_expr::{
     Expr, ExprSchemable, Join, JoinConstraint, JoinType, LogicalPlan, LogicalPlanBuilder,
@@ -20,6 +21,7 @@ use datafusion_expr::{
 use super::{
     BindingId, CorrelationScope, DependentConsumer, Domain, LoweredPlan, Operator,
     OuterReference, OuterReferences, PlanNode, QuantifiedOutput, Rewriter, project_mark,
+    supports_null_equal_identity,
 };
 
 struct IndependentRight {
@@ -514,7 +516,10 @@ pub(super) fn subquery_body_is_total(plan: &LogicalPlan) -> Result<bool> {
             LogicalPlan::EmptyRelation(_)
             | LogicalPlan::SubqueryAlias(_)
             | LogicalPlan::Subquery(_) => true,
-            LogicalPlan::Extension(_) => CorrelationScope::from_plan(node).is_some(),
+            LogicalPlan::Extension(_) => {
+                CorrelationScope::from_plan(node).is_some()
+                    || SetOperation::from_plan(node).is_some()
+            }
             LogicalPlan::Values(values) => {
                 values.values.iter().flatten().all(total_value)
             }
@@ -526,13 +531,30 @@ pub(super) fn subquery_body_is_total(plan: &LogicalPlan) -> Result<bool> {
                 subquery_expr_is_total(&filter.predicate, filter.input.schema())
             }
             LogicalPlan::Sort(sort) => total_sort(sort),
-            LogicalPlan::Join(join) => {
-                join.join_type == JoinType::Inner
-                    && join.on.is_empty()
-                    && join.filter.as_ref().is_none_or(|predicate| {
-                        subquery_expr_is_total(predicate, &join.schema)
-                    })
-            }
+            LogicalPlan::Join(join) => match join.join_type {
+                JoinType::LeftSemi | JoinType::LeftAnti => {
+                    let left = join.left.schema();
+                    let right = join.right.schema();
+                    !join.null_aware
+                        && join.filter.is_none()
+                        && join.on.iter().all(|(l, r)| {
+                            subquery_operand_is_total(l, left)
+                                && subquery_operand_is_total(r, right)
+                                && l.get_type(left).is_ok_and(|data_type| {
+                                    supports_null_equal_identity(&data_type)
+                                        && r.get_type(right)
+                                            .is_ok_and(|other| data_type == other)
+                                })
+                        })
+                }
+                JoinType::Inner => {
+                    join.on.is_empty()
+                        && join.filter.as_ref().is_none_or(|predicate| {
+                            subquery_expr_is_total(predicate, &join.schema)
+                        })
+                }
+                _ => false,
+            },
             _ => false,
         };
         Ok(if total {

@@ -45,6 +45,7 @@ use datafusion_common::{
     plan_datafusion_err, plan_err, unqualified_field_not_found,
 };
 use datafusion_expr::expr_rewriter::{normalize_col, normalize_cols};
+use datafusion_expr::logical_plan::SetOperation;
 use datafusion_expr::select_expr::SelectExpr;
 use datafusion_expr::utils::{columnize_expr, find_aggregate_exprs};
 use datafusion_expr::{
@@ -2125,6 +2126,16 @@ impl DataFrame {
         let left_plan = self.plan;
         let right_plan = dataframe.plan;
         let plan = LogicalPlanBuilder::intersect(left_plan, right_plan, true)?;
+        let plan = if self
+            .session_state
+            .config_options()
+            .optimizer
+            .enable_top_down_decorrelation
+        {
+            SetOperation::annotate(plan, true)?
+        } else {
+            plan
+        };
         Ok(DataFrame {
             session_state: self.session_state,
             plan,
@@ -2203,6 +2214,16 @@ impl DataFrame {
         let left_plan = self.plan;
         let right_plan = dataframe.plan;
         let plan = LogicalPlanBuilder::except(left_plan, right_plan, true)?;
+        let plan = if self
+            .session_state
+            .config_options()
+            .optimizer
+            .enable_top_down_decorrelation
+        {
+            SetOperation::annotate(plan, true)?
+        } else {
+            plan
+        };
         Ok(DataFrame {
             session_state: self.session_state,
             plan,

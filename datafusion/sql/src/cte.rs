@@ -239,6 +239,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 static_plan,
                 recursive_plan,
                 set_quantifier,
+                planner_context,
             );
         }
 

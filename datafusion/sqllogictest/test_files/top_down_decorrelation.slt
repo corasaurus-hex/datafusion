@@ -1573,19 +1573,68 @@ SELECT o.k, x.v FROM set_keys o CROSS JOIN LATERAL (
 2 7
 NULL NULL
 
-query error top-down decorrelation of INTERSECT ALL without a DISTINCT left input requires occurrence matching
-SELECT o.k, x.v FROM set_keys o CROSS JOIN LATERAL (
+query III rowsort
+SELECT o.k, x.v, count(*) FROM set_keys o CROSS JOIN LATERAL (
     SELECT l.v FROM set_left l WHERE l.k IS NOT DISTINCT FROM o.k
     INTERSECT ALL
     SELECT r.w FROM set_right r WHERE r.k IS NOT DISTINCT FROM o.k
-) x;
+) x GROUP BY o.k, x.v;
+----
+1 7 2
+1 NULL 2
+2 NULL 1
+NULL 7 1
 
-query error top-down decorrelation of EXCEPT ALL without a DISTINCT left input requires occurrence matching
-SELECT o.k, x.v FROM set_keys o CROSS JOIN LATERAL (
+query III rowsort
+SELECT o.k, x.v, count(*) FROM set_keys o CROSS JOIN LATERAL (
     SELECT l.v FROM set_left l WHERE l.k IS NOT DISTINCT FROM o.k
     EXCEPT ALL
-    SELECT r.w FROM set_right r WHERE r.k IS NOT DISTINCT FROM o.k
-) x;
+    SELECT CAST(r.w AS BIGINT) FROM set_right r WHERE r.k IS NOT DISTINCT FROM o.k
+) x GROUP BY o.k, x.v;
+----
+1 7 4
+1 8 2
+1 NULL 2
+2 7 2
+NULL NULL 1
+
+query III rowsort
+SELECT o.id, x.v, count(*) FROM occurrence_probes o CROSS JOIN LATERAL (
+    SELECT CASE WHEN 1.0 / o.f > 0 THEN 7 ELSE 8 END AS v
+    FROM (VALUES (1), (2), (3)) copies(n) WHERE o.f IS NOT NULL
+    EXCEPT ALL
+    SELECT 7
+) x GROUP BY o.id, x.v;
+----
+1 8 6
+2 7 2
+
+query II rowsort
+SELECT o.id, CASE WHEN o.id = 2 THEN (
+    SELECT s.v FROM (
+        SELECT 7 AS v FROM (VALUES (1), (2), (3)) l(n) WHERE o.f IS NOT NULL
+        EXCEPT ALL
+        SELECT 7 FROM (VALUES (1), (2)) r(n) WHERE o.id = 2
+    ) s
+) ELSE 99 END FROM occurrence_probes o;
+----
+1 99
+1 99
+2 7
+3 99
+
+# An ordinary semi join still keeps every matching left row.
+query III rowsort
+SELECT o.k, x.v, count(*) FROM set_keys o CROSS JOIN LATERAL (
+    SELECT l.v FROM (SELECT v FROM set_left WHERE k IS NOT DISTINCT FROM o.k) l
+    LEFT SEMI JOIN (SELECT w FROM set_right WHERE k IS NOT DISTINCT FROM o.k) r
+    ON l.v IS NOT DISTINCT FROM r.w
+) x GROUP BY o.k, x.v;
+----
+1 7 6
+1 NULL 4
+2 NULL 1
+NULL 7 1
 
 query II rowsort
 SELECT o.k, x.v FROM set_keys o CROSS JOIN LATERAL (
@@ -1648,11 +1697,14 @@ SELECT o.k, x.v FROM set_keys o CROSS JOIN LATERAL (
 2 7
 3 7
 
-query error top-down decorrelation of EXCEPT ALL without a DISTINCT left input requires occurrence matching
+query I
 SELECT o.k FROM set_keys o WHERE EXISTS (
     SELECT 1 FROM ((VALUES (1), (1)) EXCEPT ALL (VALUES (1))) s(v)
     WHERE s.v = o.k
 );
+----
+1
+1
 
 query III rowsort
 SELECT o.k, x.v, x.src FROM set_keys o CROSS JOIN LATERAL (
@@ -1969,15 +2021,23 @@ SELECT o.seed FROM cte_seeds o WHERE EXISTS (
     SELECT 1 FROM reach
 );
 
-query error top-down decorrelation of EXCEPT ALL without a DISTINCT left input requires occurrence matching
+query I
 SELECT o.seed FROM cte_seeds o WHERE EXISTS (
     WITH c AS MATERIALIZED ((VALUES (1), (1)) EXCEPT ALL (VALUES (1)))
     SELECT 1 FROM c WHERE c.column1 = o.seed
 );
+----
+1
+1
+1
 
-query error top-down decorrelation of EXCEPT ALL without a DISTINCT left input requires occurrence matching
+query I
 WITH c AS MATERIALIZED ((VALUES (1), (1)) EXCEPT ALL (VALUES (1)))
 SELECT o.seed FROM cte_seeds o WHERE EXISTS (SELECT 1 FROM c WHERE c.column1 = o.seed);
+----
+1
+1
+1
 
 query III
 SELECT o.k, x.v, x.n FROM (VALUES (1), (2)) o(k)

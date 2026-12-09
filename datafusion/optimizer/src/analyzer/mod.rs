@@ -14,6 +14,7 @@ use datafusion_common::config::ConfigOptions;
 use datafusion_common::instant::Instant;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_expr::expr_rewriter::FunctionRewrite;
+use datafusion_expr::logical_plan::SetOperation;
 use datafusion_expr::{
     BindingFrameId, CorrelationScope, Expr, InvariantLevel, LogicalPlan,
 };
@@ -178,6 +179,13 @@ impl Analyzer {
         if has_sql_bindings
             || (config.optimizer.enable_top_down_decorrelation
                 && has_correlation(&new_plan)?)
+            || new_plan.apply_with_subqueries(|plan| {
+                Ok(if SetOperation::from_plan(plan).is_some() {
+                    TreeNodeRecursion::Stop
+                } else {
+                    TreeNodeRecursion::Continue
+                })
+            })? == TreeNodeRecursion::Stop
         {
             let rule = DecorrelateSubqueries;
             if has_sql_bindings {

@@ -17,7 +17,8 @@ use datafusion::dataframe::DataFrame;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{
     Accumulator, Aggregate, CorrelationScope, Distinct, Expr, JoinType, LogicalPlan,
-    LogicalPlanBuilder, MaterializedCtePlan, Volatility, create_udaf, create_udf, lit,
+    LogicalPlanBuilder, MaterializedCtePlan, Volatility, create_udaf, create_udf, exists,
+    lit, out_ref_col,
 };
 use datafusion::optimizer::analyzer::{Analyzer, AnalyzerRule};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -1477,10 +1478,12 @@ async fn set_operations_match_per_binding_bags() -> Result<()> {
         "CREATE TABLE set_left(k INT, v INT, p INT) AS VALUES
             (1, 7, 4), (1, 7, 4), (1, 7, 4), (1, 7, NULL),
             (1, NULL, 4), (1, NULL, 4),
-            (2, 7, 4), (2, 7, 4), (2, NULL, 4), (NULL, 7, 4), (NULL, NULL, NULL)",
+            (2, 7, 4), (2, 7, 4), (2, NULL, 4), (NULL, 7, 4),
+            (NULL, NULL, NULL), (NULL, NULL, NULL)",
         "CREATE TABLE set_right(k INT, w INT, q INT) AS VALUES
             (1, 7, 4), (1, NULL, 4), (1, 9, 5),
-            (2, 8, 4), (2, NULL, 4), (2, NULL, 4), (NULL, 7, 4), (NULL, 7, 4)",
+            (2, 8, 4), (2, NULL, 4), (2, NULL, 4), (NULL, 7, 4), (NULL, 7, 4),
+            (NULL, NULL, NULL)",
     ] {
         query_rows(&ctx, sql, &[]).await?;
     }
@@ -1563,11 +1566,6 @@ async fn set_operations_match_per_binding_bags() -> Result<()> {
             let mut extra_duplicate = expected.clone();
             extra_duplicate.push(repeated_row);
             assert!(compare_row_bags(extra_duplicate, &expected).is_err());
-            follow_up::assert_unsupported(
-                &query_rows(&ctx, &sql, &[]).await.unwrap_err(),
-                "requires occurrence matching",
-            );
-            continue;
         }
         let query = ctx.sql(&sql).await?;
         let schema = query.schema().clone();
@@ -1578,6 +1576,127 @@ async fn set_operations_match_per_binding_bags() -> Result<()> {
             Ok(TreeNodeRecursion::Continue)
         })?;
         assert_row_bag(dataframe_rows(query).await?, &expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dataframe_set_operations_preserve_occurrences_after_coercion() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("SET datafusion.optimizer.enable_top_down_decorrelation = true")
+        .await?
+        .collect()
+        .await?;
+    assert!(
+        ctx.state()
+            .config_options()
+            .optimizer
+            .enable_top_down_decorrelation
+    );
+    let left = ctx
+        .sql("SELECT CAST(v AS INT) AS v FROM (VALUES (7), (7), (7), (9), (NULL), (NULL)) t(v)")
+        .await?;
+    let right = ctx
+        .sql("SELECT w FROM (VALUES (7), (8), (NULL)) t(w)")
+        .await?;
+    let schema = left.schema().clone();
+    let except = left.clone().except(right.clone())?;
+    let intersect = left.intersect(right)?;
+    let null = ScalarValue::Int32(None);
+    for (query, expected) in [
+        (
+            except,
+            vec![7_i32.into(), 7_i32.into(), 9_i32.into(), null.clone()],
+        ),
+        (intersect, vec![7_i32.into(), null]),
+    ] {
+        let unoptimized = query.logical_plan().display_indent().to_string();
+        assert!(unoptimized.starts_with("SetOperation: "), "{unoptimized}");
+        let optimized = query.clone().into_optimized_plan()?;
+        assert!(optimized.schema().iter().eq(schema.iter()));
+        let explained = optimized.display_indent().to_string();
+        assert!(!explained.contains("SetOperation:"), "{explained}");
+        assert_eq!(explained.matches("row_number()").count(), 2, "{explained}");
+        assert_row_bag(
+            dataframe_rows(query).await?,
+            &expected
+                .into_iter()
+                .map(|value| vec![value])
+                .collect::<Vec<_>>(),
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn independent_scalar_subquery_keeps_its_set_operations() -> Result<()> {
+    let mut config = SessionConfig::new();
+    config.options_mut().optimizer.enable_top_down_decorrelation = true;
+    let ctx = SessionContext::new_with_config(config);
+    let sql = "SELECT l.k
+               FROM (VALUES (2)) l(k) JOIN (VALUES (1)) r(v)
+                 ON l.k = r.v + (SELECT count(*) FROM (
+                     SELECT v FROM (VALUES (7), (7)) a(v) EXCEPT ALL SELECT 7
+                 ) bag)";
+    assert_row_bag(query_rows(&ctx, sql, &[]).await?, &[vec![2_i64.into()]]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn set_operations_preserve_duplicate_output_from_grouping_sets() -> Result<()> {
+    let mut config = SessionConfig::new();
+    config.options_mut().optimizer.enable_top_down_decorrelation = true;
+    let ctx = SessionContext::new_with_config(config);
+    let sql = "SELECT 7 AS v FROM (VALUES (1)) t(k)
+               GROUP BY GROUPING SETS ((k), ()) EXCEPT ALL SELECT 7";
+    assert_row_bag(query_rows(&ctx, sql, &[]).await?, &[vec![7_i64.into()]]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn correlated_set_operations_reject_lossy_left_comparisons() -> Result<()> {
+    let mut config = SessionConfig::new();
+    config.options_mut().optimizer.enable_top_down_decorrelation = true;
+    let ctx = SessionContext::new_with_config(config);
+    let query = ctx
+        .sql(
+            "SELECT bag.v FROM (VALUES (1), (2)) o(k) CROSS JOIN LATERAL (
+                SELECT v FROM (VALUES ('7'), ('07')) l(v) WHERE o.k = 1
+                EXCEPT ALL SELECT 7
+            ) bag",
+        )
+        .await?;
+    let error = query.into_optimized_plan().unwrap_err();
+    follow_up::assert_unsupported(&error, "non-injective left comparison cast");
+    Ok(())
+}
+
+#[tokio::test]
+async fn correlated_raw_set_membership_requires_explicit_quantifier() -> Result<()> {
+    let mut config = SessionConfig::new();
+    config.options_mut().optimizer.enable_top_down_decorrelation = true;
+    let ctx = SessionContext::new_with_config(config);
+    let outer = ctx.sql("SELECT k FROM (VALUES (7), (8)) o(k)").await?;
+    let left = ctx.sql("SELECT v FROM (VALUES (7), (7), (8)) l(v)").await?;
+    let right = ctx.sql("SELECT w FROM (VALUES (7)) r(w)").await?;
+    let left = left.into_unoptimized_plan();
+    let right = right.into_unoptimized_plan();
+    let predicate = Expr::Column(Column::new_unqualified("v")).eq(out_ref_col(
+        DataType::Int64,
+        Column::from_qualified_name("o.k"),
+    ));
+    let dependent_left = LogicalPlanBuilder::from(left.clone())
+        .filter(predicate.clone())?
+        .build()?;
+    let dependent_set = LogicalPlanBuilder::except(dependent_left, right.clone(), true)?;
+    let independent_set = LogicalPlanBuilder::except(left, right, true)?;
+    let dependent_filter = LogicalPlanBuilder::from(independent_set)
+        .filter(predicate)?
+        .build()?;
+    for membership in [dependent_set, dependent_filter] {
+        let query = outer.clone().filter(exists(Arc::new(membership)))?;
+        let error = query.into_optimized_plan().unwrap_err();
+        follow_up::assert_unsupported(&error, "unannotated full-row membership join");
     }
     Ok(())
 }

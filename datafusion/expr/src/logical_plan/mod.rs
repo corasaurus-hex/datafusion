@@ -14,6 +14,7 @@ pub mod materialized_cte;
 pub use invariants::{InvariantLevel, assert_expected_schema, check_subquery_expr};
 pub mod information_schema;
 mod plan;
+mod set_operation;
 mod statement;
 pub mod tree_node;
 
@@ -44,6 +45,8 @@ pub use plan::{
     StringifiedPlan, Subquery, SubqueryAlias, TableScan, TableScanBuilder,
     ToStringifiedPlan, Union, Unnest, Values, Window, projection_schema,
 };
+#[doc(hidden)]
+pub use set_operation::SetOperation;
 pub use statement::{
     Deallocate, Execute, Prepare, ResetVariable, SetVariable, Statement,
     TransactionAccessMode, TransactionConclusion, TransactionEnd,

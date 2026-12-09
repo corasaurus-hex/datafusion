@@ -194,8 +194,18 @@ impl Rewriter {
 }
 
 pub(super) fn binding_row_number() -> WindowFunction {
+    row_number("__df_binding_row_number")
+}
+
+pub(super) fn set_row_number() -> WindowFunction {
+    // Standalone sets can be serialized as an ordinary window and join.
+    row_number("row_number")
+}
+
+fn row_number(name: &'static str) -> WindowFunction {
     WindowFunction::new(
         Arc::new(WindowUDF::from(RowNumber {
+            name,
             signature: Signature::nullary(Volatility::Immutable),
         })),
         vec![],
@@ -217,12 +227,13 @@ fn has_sort_order(mut plan: &LogicalPlan) -> bool {
 
 #[derive(Debug, Eq, PartialEq, Hash)]
 struct RowNumber {
+    name: &'static str,
     signature: Signature,
 }
 
 impl WindowUDFImpl for RowNumber {
     fn name(&self) -> &str {
-        "__df_binding_row_number"
+        self.name
     }
 
     fn signature(&self) -> &Signature {

@@ -2,13 +2,14 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use arrow::datatypes::Schema;
 
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{Column, NullEquality, Result, internal_err, not_impl_err};
+use datafusion_expr::logical_plan::SetOperation;
 use datafusion_expr::{
     CorrelationScope, Expr, JoinType, LogicalPlan, LogicalPlanBuilder,
     MaterializedCteBuilder, MaterializedCtePlan, MaterializedCteScan, RecursiveQuery,
@@ -125,14 +126,17 @@ impl Lowerer {
         let mut volatile_projection = false;
         let mut pending = vec![(plan, check)];
         let mut visited = BTreeSet::new();
+        let mut annotated_joins = HashSet::new();
         while let Some((root, check)) = pending.pop() {
             root.apply_with_subqueries(|node| {
                 let is_terminal_projection =
                     terminal_projection && std::ptr::eq(node, plan);
-                if let LogicalPlan::Join(join) = node
-                    && sets::is_set_membership_shape(join)
+                if let Some(operation) = SetOperation::from_plan(node) {
+                    annotated_joins.insert(std::ptr::from_ref(operation.join()));
+                } else if let LogicalPlan::Join(join) = node
+                    && !annotated_joins.remove(&std::ptr::from_ref(join))
                 {
-                    sets::check_set_membership(join)?;
+                    sets::check_legacy_membership(join)?;
                 }
                 // A lexically enclosing producer is absent from this subtree.
                 // Validate its set operations without reclassifying its evaluation scope.
@@ -148,6 +152,7 @@ impl Lowerer {
                 }
                 if matches!(node, LogicalPlan::Extension(_))
                     && CorrelationScope::from_plan(node).is_none()
+                    && SetOperation::from_plan(node).is_none()
                 {
                     return not_impl_err!(
                         "top-down decorrelation of an extension in {consumer}"

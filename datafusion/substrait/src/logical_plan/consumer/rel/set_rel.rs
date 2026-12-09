@@ -8,6 +8,7 @@ use crate::logical_plan::consumer::expr::{
 use crate::logical_plan::consumer::{SubstraitConsumer, SubstraitConsumerContext};
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::{JoinType, NullEquality, not_impl_err, substrait_err};
+use datafusion::logical_expr::logical_plan::SetOperation;
 use datafusion::logical_expr::{
     Aggregate, Cast, Distinct, Expr, Limit, LogicalPlan, LogicalPlanBuilder, Projection,
     Sort, SubqueryAlias, Union, requalify_sides_if_needed,
@@ -20,6 +21,15 @@ pub async fn from_set_rel(
     consumer: &impl SubstraitConsumer,
     set: &SetRel,
     context: &SubstraitConsumerContext,
+) -> datafusion::common::Result<LogicalPlan> {
+    from_set_rel_with_multisets(consumer, set, context, false).await
+}
+
+pub(crate) async fn from_set_rel_with_multisets(
+    consumer: &impl SubstraitConsumer,
+    set: &SetRel,
+    context: &SubstraitConsumerContext,
+    enable_multisets: bool,
 ) -> datafusion::common::Result<LogicalPlan> {
     if set.inputs.len() < 2 {
         return substrait_err!("Set operation requires at least two inputs");
@@ -35,12 +45,17 @@ pub async fn from_set_rel(
         SetOp::UnionDistinct => union_plans(inputs, false),
         SetOp::IntersectionPrimary => {
             let secondary = inputs.split_off(1);
-            intersect_rel(inputs.remove(0), union_plans(secondary, true)?, false)
+            intersect_rel(
+                inputs.remove(0),
+                union_plans(secondary, true)?,
+                false,
+                false,
+            )
         }
-        SetOp::IntersectionMultiset => intersect_plans(inputs, false),
-        SetOp::IntersectionMultisetAll => intersect_plans(inputs, true),
-        SetOp::MinusPrimary => except_plans(inputs, false),
-        SetOp::MinusPrimaryAll => except_plans(inputs, true),
+        SetOp::IntersectionMultiset => intersect_plans(inputs, false, false),
+        SetOp::IntersectionMultisetAll => intersect_plans(inputs, true, enable_multisets),
+        SetOp::MinusPrimary => except_plans(inputs, false, false),
+        SetOp::MinusPrimaryAll => except_plans(inputs, true, enable_multisets),
         set_op => not_impl_err!("Unsupported set operator: {set_op:?}"),
     }
 }
@@ -208,13 +223,14 @@ fn union_plans(
 fn intersect_plans(
     inputs: Vec<LogicalPlan>,
     is_all: bool,
+    enable_multisets: bool,
 ) -> datafusion::common::Result<LogicalPlan> {
     let mut inputs = inputs.into_iter();
     let Some(mut rel) = inputs.next() else {
         return substrait_err!("Set operation requires at least two inputs");
     };
     for input in inputs {
-        rel = intersect_rel(rel, input, is_all)?;
+        rel = intersect_rel(rel, input, is_all, enable_multisets)?;
     }
     Ok(rel)
 }
@@ -266,6 +282,7 @@ fn intersect_rel(
     left: LogicalPlan,
     right: LogicalPlan,
     is_all: bool,
+    enable_multisets: bool,
 ) -> datafusion::common::Result<LogicalPlan> {
     let left_fields = left.schema().fields();
     let right_fields = right.schema().fields();
@@ -284,15 +301,26 @@ fn intersect_rel(
 
     // `intersect` also reports inputs of different widths.
     if left_fields.len() != right_fields.len() || !from_right.contains(&true) {
-        return LogicalPlanBuilder::intersect(left, right, is_all);
+        let plan = LogicalPlanBuilder::intersect(left, right, is_all)?;
+        return if is_all && enable_multisets {
+            SetOperation::annotate(plan, true)
+        } else {
+            Ok(plan)
+        };
     }
 
+    let pair_occurrences = is_all && enable_multisets;
     let (left, right, _) = requalify_sides_if_needed(
         LogicalPlanBuilder::from(left),
         LogicalPlanBuilder::from(right),
     )?;
     let left = if is_all { left } else { left.distinct()? };
-    let right = right.distinct()?.build()?;
+    let right = if pair_occurrences {
+        right
+    } else {
+        right.distinct()?
+    }
+    .build()?;
 
     let left_columns = left.schema().columns();
     let right_columns = right.schema().columns();
@@ -341,12 +369,18 @@ fn intersect_rel(
         )?
         .build()?;
 
-    LogicalPlanBuilder::from(joined).project(exprs)?.build()
+    let plan = LogicalPlanBuilder::from(joined).project(exprs)?.build()?;
+    if pair_occurrences {
+        SetOperation::annotate(plan, true)
+    } else {
+        Ok(plan)
+    }
 }
 
 fn except_plans(
     inputs: Vec<LogicalPlan>,
     is_all: bool,
+    enable_multisets: bool,
 ) -> datafusion::common::Result<LogicalPlan> {
     let mut inputs = inputs.into_iter();
     let Some(mut rel) = inputs.next() else {
@@ -354,6 +388,9 @@ fn except_plans(
     };
     for input in inputs {
         rel = LogicalPlanBuilder::except(rel, input, is_all)?;
+        if is_all && enable_multisets {
+            rel = SetOperation::annotate(rel, true)?;
+        }
     }
     Ok(rel)
 }

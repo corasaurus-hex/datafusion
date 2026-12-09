@@ -265,13 +265,16 @@ impl Lowerer {
         let inner = self.plan(body);
         self.outer_scopes.pop();
         let mut inner = inner?;
-        if inner.is_ordinary() {
+        if inner.is_ordinary_except_set_operations() {
             if !subquery.outer_ref_columns.is_empty() {
                 return plan_err!(
                     "{} has an outer reference summary but an independent body",
                     expr.variant_name()
                 );
             }
+            // Marked set operations still need relational lowering. Independence
+            // leaves the expression consumer responsible for executing its body.
+            self.has_independent_expression_sets |= !inner.is_ordinary();
             // Ordinary quantified predicates can still contain a correlated probe.
             return Ok(expr
                 .clone()

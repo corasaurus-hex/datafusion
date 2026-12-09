@@ -240,6 +240,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 plan,
                 right_plan,
                 set_quantifier,
+                planner_context,
             )?;
         }
 

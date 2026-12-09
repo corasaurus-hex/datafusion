@@ -34,7 +34,7 @@ use datafusion_expr::{
     expr::SetQuantifier,
     expr_rewriter::NamePreserver,
     lit,
-    logical_plan::FetchType,
+    logical_plan::{FetchType, SetOperation},
     try_cast,
     utils::{can_hash, conjunction, grouping_set_to_exprlist},
     when,
@@ -49,11 +49,18 @@ pub(crate) struct DecorrelateSubqueries;
 
 impl AnalyzerRule for DecorrelateSubqueries {
     fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
-        let lowered = lower(&plan)?;
+        let mut lowerer = Lowerer::default();
+        let lowered = lowerer.plan(&plan)?;
         if !lowered.free_bindings.is_empty() {
             return internal_err!("top-down decorrelation found unbound root bindings");
         }
-        let rewritten = Rewriter::new(&plan)?.rewrite(lowered, None)?;
+        let mut rewriter = Rewriter::new(&plan)?;
+        let rewritten = rewriter.rewrite(lowered, None)?;
+        let rewritten = if lowerer.has_independent_expression_sets {
+            rewriter.rewrite_independent_set_operations(rewritten)?
+        } else {
+            rewritten
+        };
         if has_correlation(&rewritten)?
             || !rewritten.schema().iter().eq(plan.schema().iter())
         {
@@ -277,11 +284,27 @@ impl LoweredPlan {
     }
 
     #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+    fn is_ordinary_except_set_operations(&self) -> bool {
+        if !self.free_bindings.is_empty() || self.reads_work_table {
+            return false;
+        }
+        match &self.node {
+            PlanNode::Ordinary(_) => true,
+            PlanNode::Operator(operator) => operator
+                .inputs
+                .iter()
+                .all(Self::is_ordinary_except_set_operations),
+            _ => false,
+        }
+    }
+
+    #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
     fn is_ordinary_except_work_table(&self) -> bool {
         match &self.node {
             PlanNode::WorkTable(_) | PlanNode::Ordinary(_) => true,
             PlanNode::Operator(operator) => {
                 self.free_bindings.is_empty()
+                    && SetOperation::from_plan(&operator.plan).is_none()
                     && operator
                         .inputs
                         .iter()
@@ -353,8 +376,10 @@ struct Lowerer {
     next_scope: usize,
     next_result: usize,
     materialized_ctes: BTreeMap<MaterializedCteId, ctes::CteDefinition>,
+    has_independent_expression_sets: bool,
 }
 
+#[cfg(test)]
 fn lower(plan: &LogicalPlan) -> Result<LoweredPlan> {
     Lowerer::default().plan(plan)
 }
@@ -385,7 +410,14 @@ impl Lowerer {
             return self.lower_materialized_cte(plan, cte);
         }
 
-        let logical_inputs = plan.inputs();
+        let set_operation = SetOperation::from_plan(plan);
+        let logical_inputs = match set_operation {
+            Some(operation) => {
+                let join = operation.join();
+                vec![join.left.as_ref(), join.right.as_ref()]
+            }
+            None => plan.inputs(),
+        };
         let lateral = match plan {
             LogicalPlan::Join(join) => lateral_body(&join.right),
             _ => None,
@@ -497,7 +529,7 @@ impl Lowerer {
         } else {
             inputs.iter().all(LoweredPlan::is_ordinary)
         };
-        if used_bindings.is_empty() && ordinary {
+        if used_bindings.is_empty() && ordinary && set_operation.is_none() {
             return Ok(LoweredPlan {
                 node: PlanNode::Ordinary(plan.clone()),
                 free_bindings: Bindings::new(),
@@ -998,11 +1030,10 @@ impl Rewriter {
         if let LogicalPlan::RecursiveQuery(query) = &plan {
             return self.rewrite_recursion(query, inputs, domain, free_bindings);
         }
-        if let LogicalPlan::Join(join) = &plan
-            && matches!(join.join_type, JoinType::LeftSemi | JoinType::LeftAnti)
-            && (domain.is_some() || sets::is_set_membership_shape(join))
-        {
-            sets::check_set_membership(join)?;
+        if let Some(operation) = SetOperation::from_plan(&plan) {
+            let [left, right] =
+                inputs.try_into().expect("a set operation has two inputs");
+            return self.rewrite_set_operation(operation, left, right, domain);
         }
         if let (LogicalPlan::Join(join), Some(domain)) = (&plan, domain) {
             let [left, right] = inputs.try_into().expect("join has two inputs");
@@ -1265,6 +1296,9 @@ impl Rewriter {
         outer_references: &OuterReferences,
         domain: &Domain,
     ) -> Result<LogicalPlan> {
+        if join.null_aware {
+            return not_impl_err!("top-down decorrelation through a null-aware join");
+        }
         let left_depends = !left.free_bindings.is_empty() || left.reads_work_table;
         let right_depends = !right.free_bindings.is_empty() || right.reads_work_table;
         // The preserved side must have rows for each binding even when the other

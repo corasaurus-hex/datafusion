@@ -2023,11 +2023,8 @@ async fn self_referential_except() -> Result<()> {
 
 #[tokio::test]
 async fn self_referential_intersect_all() -> Result<()> {
-    // Test INTERSECT ALL with the same table on both sides
-    // INTERSECT ALL preserves duplicates and does not include DISTINCT
-    // Uses **LeftSemi** join (returns rows from left that exist in right)
-    // The requalification ensures no duplicate field name errors
-    assert_expected_plan(
+    assert_expected_plan_with_context(
+        &create_context_with_legacy_set_operations().await?,
         "SELECT a FROM data WHERE a > 0 INTERSECT ALL SELECT a FROM data WHERE a < 5",
         "LeftSemi Join: left.a = right.a\
         \n  SubqueryAlias: left\
@@ -2043,11 +2040,8 @@ async fn self_referential_intersect_all() -> Result<()> {
 
 #[tokio::test]
 async fn self_referential_except_all() -> Result<()> {
-    // Test EXCEPT ALL with the same table on both sides
-    // EXCEPT ALL preserves duplicates and does not include DISTINCT
-    // Uses **LeftAnti** join (returns rows from left that don't exist in right)
-    // The requalification ensures no duplicate field name errors
-    assert_expected_plan(
+    assert_expected_plan_with_context(
+        &create_context_with_legacy_set_operations().await?,
         "SELECT a FROM data WHERE a > 0 EXCEPT ALL SELECT a FROM data WHERE a < 5",
         "LeftAnti Join: left.a = right.a\
         \n  SubqueryAlias: left\
@@ -2059,6 +2053,105 @@ async fn self_referential_except_all() -> Result<()> {
         true,
     )
     .await
+}
+
+#[tokio::test]
+async fn opt_in_multiset_set_operations_roundtrip() -> Result<()> {
+    let ctx = create_context().await?;
+    for sql in [
+        "SET datafusion.optimizer.enable_top_down_decorrelation = true",
+        "CREATE TABLE bag(a BIGINT, keep BOOLEAN) AS VALUES
+            (7, true), (7, true), (7, true), (9, true), (NULL, true), (NULL, true),
+            (7, false), (8, false), (NULL, false)",
+    ] {
+        ctx.sql(sql).await?.collect().await?;
+    }
+    for (operation, expected) in [
+        ("EXCEPT", vec![None, Some(7), Some(7), Some(9)]),
+        ("INTERSECT", vec![None, Some(7)]),
+    ] {
+        let sql = format!(
+            "SELECT a FROM bag WHERE keep {operation} ALL SELECT a FROM bag WHERE NOT keep"
+        );
+        let plan = ctx.sql(&sql).await?.into_optimized_plan()?;
+        let plan = substrait_roundtrip(&plan, &ctx).await?;
+        let rows = ctx.execute_logical_plan(plan).await?.collect().await?;
+        let mut actual = rows
+            .iter()
+            .flat_map(|batch| {
+                (0..batch.num_rows())
+                    .map(|i| ScalarValue::try_from_array(batch.column(0), i))
+            })
+            .map(|value| match value? {
+                ScalarValue::Int64(value) => Ok(value),
+                value => panic!("unexpected output field {value:?}"),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        actual.sort_unstable();
+        assert_eq!(actual, expected, "{operation} ALL");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn opt_in_set_rel_intersect_all_preserves_required_fields_and_bags() -> Result<()> {
+    use datafusion::arrow::array::Int64Array;
+    use datafusion::arrow::record_batch::RecordBatch;
+    use substrait::proto::SetRel;
+    use substrait::proto::set_rel::SetOp;
+
+    let ctx = create_context().await?;
+    ctx.sql("SET datafusion.optimizer.enable_top_down_decorrelation = true")
+        .await?
+        .collect()
+        .await?;
+    for (table, values) in [
+        ("left_bag", vec![Some(7), Some(7), Some(7), None]),
+        ("right_bag", vec![Some(7), Some(7), Some(8)]),
+    ] {
+        ctx.register_batch(
+            table,
+            RecordBatch::try_from_iter(vec![(
+                "a",
+                Arc::new(Int64Array::from(values)) as ArrayRef,
+            )])?,
+        )?;
+    }
+    let state = ctx.state();
+    let left_plan = ctx.table("left_bag").await?.into_optimized_plan()?;
+    let right_plan = ctx.table("right_bag").await?.into_optimized_plan()?;
+    let mut left = to_substrait_plan(&left_plan, &state)?;
+    let mut right = to_substrait_plan(&right_plan, &state)?;
+    let Some(plan_rel::RelType::Root(left_root)) = left.relations[0].rel_type.as_mut()
+    else {
+        panic!("expected left set input root");
+    };
+    let Some(plan_rel::RelType::Root(right_root)) = right.relations[0].rel_type.as_mut()
+    else {
+        panic!("expected right set input root");
+    };
+    left_root.input = Some(Rel {
+        rel_type: Some(RelType::Set(SetRel {
+            op: SetOp::IntersectionMultisetAll.into(),
+            inputs: vec![
+                left_root.input.take().unwrap(),
+                right_root.input.take().unwrap(),
+            ],
+            ..Default::default()
+        })),
+    });
+    let plan = from_substrait_plan(&state, &left).await?;
+    assert!(!plan.schema().field(0).is_nullable());
+    let plan = state.optimize(&plan)?;
+    let plan = substrait_roundtrip(&plan, &ctx).await?;
+    assert!(!plan.schema().field(0).is_nullable());
+    let rows = ctx.execute_logical_plan(plan).await?.collect().await?;
+    assert!(!rows[0].schema().field(0).is_nullable());
+    datafusion::assert_batches_sorted_eq!(
+        ["+---+", "| a |", "+---+", "| 7 |", "| 7 |", "+---+"],
+        &rows
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -3384,10 +3477,24 @@ async fn assert_expected_plan(
     expected_plan_str: &str,
     assert_schema: bool,
 ) -> Result<()> {
-    let ctx = create_context().await?;
+    assert_expected_plan_with_context(
+        &create_context().await?,
+        sql,
+        expected_plan_str,
+        assert_schema,
+    )
+    .await
+}
+
+async fn assert_expected_plan_with_context(
+    ctx: &SessionContext,
+    sql: &str,
+    expected_plan_str: &str,
+    assert_schema: bool,
+) -> Result<()> {
     let df = ctx.sql(sql).await?;
     let plan = df.into_optimized_plan()?;
-    let plan2 = substrait_roundtrip(&plan, &ctx).await?;
+    let plan2 = substrait_roundtrip(&plan, ctx).await?;
 
     if assert_schema {
         assert_eq!(plan.schema(), plan2.schema());
@@ -3411,7 +3518,6 @@ async fn generate_plan_from_substrait(substrait_plan: Plan) -> Result<LogicalPla
 
 async fn assert_substrait_sql(substrait_plan: Plan, sql: &str) -> Result<()> {
     let ctx = create_context().await?;
-
     let expected = ctx.sql(sql).await?.into_optimized_plan()?;
 
     let plan = from_substrait_plan(&ctx.state(), &substrait_plan).await?;
@@ -3711,6 +3817,15 @@ async fn roundtrip_all_types(sql: &str) -> Result<()> {
 
 async fn create_context() -> Result<SessionContext> {
     create_context_with_dialect(None).await
+}
+
+async fn create_context_with_legacy_set_operations() -> Result<SessionContext> {
+    let ctx = create_context().await?;
+    ctx.sql("SET datafusion.optimizer.enable_top_down_decorrelation = false")
+        .await?
+        .collect()
+        .await?;
+    Ok(ctx)
 }
 
 /// [`create_context`] with `single_distinct_aggregation_to_group_by` removed from
