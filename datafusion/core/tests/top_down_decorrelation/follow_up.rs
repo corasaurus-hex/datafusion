@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use datafusion::arrow::array::{
-    ArrayRef, Float64Array, Int32Array, RecordBatch, RunArray, UInt64Array,
+    ArrayRef, DictionaryArray, Float64Array, Int32Array, RecordBatch, RunArray,
+    StringArray, UInt64Array,
 };
 use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Schema};
 use datafusion::arrow::error::ArrowError;
@@ -165,6 +166,65 @@ async fn encoded_probe_preserves_nulls_in_nonnullable_fields() -> Result<()> {
         .await?,
         &[vec![2_i32.into()]],
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn dictionary_bindings_compare_values_and_preserve_logical_nulls() -> Result<()> {
+    let ctx = context(&[]).await?;
+    for (name, ids, keys, values) in [
+        (
+            "probes",
+            vec![1, 2, 2, 3],
+            vec![0, 1, 1, 2],
+            vec![None, Some("beta"), Some("alpha")],
+        ),
+        (
+            "items",
+            vec![1, 2, 3],
+            vec![0, 1, 2],
+            vec![Some("zulu"), Some("beta"), None],
+        ),
+    ] {
+        let values = DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(keys),
+            Arc::new(StringArray::from(values)),
+        )?;
+        let batch = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int32Array::from(ids)) as ArrayRef),
+            ("v", Arc::new(values) as ArrayRef),
+        ])?;
+        assert!(!batch.schema().field(1).is_nullable());
+        ctx.register_batch(name, batch)?;
+    }
+
+    let sql = "SELECT o.id, EXISTS (SELECT 1 FROM items i WHERE o.v = i.v) AS equal,
+                      EXISTS (SELECT 1 FROM items i WHERE o.v < i.v) AS less,
+                      (SELECT max(i.id + CASE WHEN o.v IS NULL THEN 10 ELSE 0 END)
+                       FROM items i)
+               FROM probes o";
+    assert_row_bag(
+        query_rows(&ctx, sql, &[]).await?,
+        &[
+            (1_i32, false, false, 13_i64),
+            (2, true, true, 3),
+            (2, true, true, 3),
+            (3, false, true, 3),
+        ]
+        .map(|(id, equal, less, max)| {
+            vec![id.into(), equal.into(), less.into(), max.into()]
+        }),
+    );
+    let plans = query_rows(&ctx, &format!("EXPLAIN VERBOSE {sql}"), &[]).await?;
+    let analyzed = plans
+        .iter()
+        .find(|row| {
+            row[0] == ScalarValue::from("logical_plan after decorrelate_subqueries")
+        })
+        .expect("the experimental analyzer must produce a plan")[1]
+        .to_string();
+    assert_eq!(analyzed.matches("LeftMark Join").count(), 2, "{analyzed}");
+    assert_eq!(analyzed.matches("WindowAggr").count(), 1, "{analyzed}");
     Ok(())
 }
 

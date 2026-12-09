@@ -846,10 +846,33 @@ fn supports_null_equal_identity(data_type: &DataType) -> bool {
             | DataType::UInt32
             | DataType::UInt64
             | DataType::Date32
+            | DataType::Timestamp(_, _)
+            | DataType::Decimal256(_, _)
             | DataType::Utf8
             | DataType::LargeUtf8
             | DataType::Utf8View
     )
+}
+
+#[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+fn supports_occurrence_capture(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Float64 => true,
+        DataType::Dictionary(key, value) => {
+            key.is_dictionary_key_type() && value.is_string()
+        }
+        DataType::List(element)
+        | DataType::LargeList(element)
+        | DataType::FixedSizeList(element, _) => {
+            supports_null_equal_identity(element.data_type())
+                || supports_occurrence_capture(element.data_type())
+        }
+        DataType::Struct(fields) => fields.iter().all(|field| {
+            supports_null_equal_identity(field.data_type())
+                || supports_occurrence_capture(field.data_type())
+        }),
+        _ => false,
+    }
 }
 
 fn decode_run_end_operand(expr: Expr, value_type: &DataType) -> Expr {
@@ -1045,6 +1068,7 @@ impl Rewriter {
                     | LogicalPlan::Sort(_)
                     | LogicalPlan::Filter(_)
                     | LogicalPlan::SubqueryAlias(_)
+                    | LogicalPlan::Unnest(_)
             )
         {
             return not_impl_err!("top-down decorrelation through {}", plan.display());
@@ -1489,7 +1513,7 @@ impl Rewriter {
 
         let mut use_occurrences = false;
         for field in subquery.free_bindings.values() {
-            if field.data_type() == &DataType::Float64 {
+            if supports_occurrence_capture(field.data_type()) {
                 use_occurrences = true;
             } else if !supports_null_equal_identity(field.data_type()) {
                 return not_impl_err!(
@@ -1578,7 +1602,20 @@ impl Rewriter {
             let projected_captures = captures
                 .iter()
                 .zip(capture_columns.values())
-                .map(|(src, dest)| Expr::Column(src.clone()).alias(&dest.name));
+                .map(|(src, dest)| {
+                    let (_, field) = left.schema().qualified_field_from_column(src)?;
+                    let value = Expr::Column(src.clone());
+                    // Dictionary values can be NULL even if the keys cannot.
+                    let value = if !field.is_nullable()
+                        && matches!(field.data_type(), DataType::Dictionary(..))
+                    {
+                        try_cast(value, field.data_type().clone())
+                    } else {
+                        value
+                    };
+                    Ok(value.alias(&dest.name))
+                })
+                .collect::<Result<Vec<_>>>()?;
             let input = LogicalPlanBuilder::from(left.clone());
             let input = if let Some(guard) = &guard_column {
                 input.filter(Expr::Column(guard.clone()).is_true())?
@@ -1590,6 +1627,7 @@ impl Rewriter {
                 let plan = input
                     .project(
                         projected_captures
+                            .into_iter()
                             .chain([Expr::Column(source.clone()).alias(&column.name)]),
                     )?
                     .build()?;

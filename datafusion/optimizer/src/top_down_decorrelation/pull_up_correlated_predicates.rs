@@ -11,16 +11,15 @@ use datafusion_common::{
     Column, DFSchema, ExprSchema, NullEquality, Result, ScalarValue, TableReference,
 };
 use datafusion_expr::expr::{BinaryExpr, SetQuantifier};
-use datafusion_expr::utils::{conjunction, split_conjunction};
+use datafusion_expr::utils::{can_hash, conjunction, split_conjunction};
 use datafusion_expr::{
     Expr, ExprSchemable, Join, JoinConstraint, JoinType, LogicalPlan, LogicalPlanBuilder,
-    Operator as BinaryOperator, binary_expr,
+    Operator as BinaryOperator, Sort, binary_expr,
 };
 
 use super::{
     BindingId, CorrelationScope, DependentConsumer, Domain, LoweredPlan, Operator,
     OuterReference, OuterReferences, PlanNode, QuantifiedOutput, Rewriter, project_mark,
-    supports_null_equal_identity,
 };
 
 struct IndependentRight {
@@ -162,13 +161,10 @@ impl Rewriter {
         else {
             return Ok(None);
         };
-        let equality_count = comparisons
+        if comparisons
             .iter()
-            .filter(|comparison| comparison.op == BinaryOperator::Eq)
-            .count();
-        if equality_count == 0
-            || (equality_count != comparisons.len()
-                && !matches!(consumer, DependentConsumer::Exists(_)))
+            .any(|comparison| comparison.op != BinaryOperator::Eq)
+            && !matches!(consumer, DependentConsumer::Exists(_))
         {
             return Ok(None);
         }
@@ -427,11 +423,8 @@ fn pull_up_correlated_comparison(
         _ => return None,
     };
     let data_type = reference.field.data_type();
-    // SQL equality and equijoins normalize signed zero in their keys, while
-    // sharing a domain would also identify values that the subquery can distinguish.
-    let supports_comparison = supports_null_equal_identity(data_type)
-        || (*data_type == DataType::Float64 && op == BinaryOperator::Eq);
-    if !supports_comparison
+    if !supports_native_comparison(data_type)
+        || (op == BinaryOperator::Eq && !can_hash(data_type))
         || schema.field_from_column(inner).ok()?.data_type() != data_type
     {
         return None;
@@ -441,6 +434,40 @@ fn pull_up_correlated_comparison(
         op,
         column: inner.clone(),
     })
+}
+
+#[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+fn supports_native_comparison(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Boolean
+        | DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64
+        | DataType::Float64
+        | DataType::Date32
+        | DataType::Timestamp(_, _)
+        | DataType::Decimal256(_, _)
+        | DataType::Utf8
+        | DataType::LargeUtf8
+        | DataType::Utf8View => true,
+        DataType::Dictionary(key, value) => {
+            key.is_dictionary_key_type() && value.is_string()
+        }
+        DataType::List(element)
+        | DataType::LargeList(element)
+        | DataType::FixedSizeList(element, _) => {
+            supports_native_comparison(element.data_type())
+        }
+        DataType::Struct(fields) => fields
+            .iter()
+            .all(|field| supports_native_comparison(field.data_type())),
+        _ => false,
+    }
 }
 
 fn is_comparison(op: BinaryOperator) -> bool {
@@ -472,6 +499,7 @@ fn ordinary_input_is_total(plan: &LogicalPlan) -> Result<bool> {
             LogicalPlan::Filter(filter) => !split_conjunction(&filter.predicate)
                 .into_iter()
                 .all(|part| total_filter(part, filter.input.schema())),
+            LogicalPlan::Sort(sort) => !total_sort(sort),
             _ => true,
         })
     })?)
@@ -497,6 +525,7 @@ pub(super) fn subquery_body_is_total(plan: &LogicalPlan) -> Result<bool> {
             LogicalPlan::Filter(filter) => {
                 subquery_expr_is_total(&filter.predicate, filter.input.schema())
             }
+            LogicalPlan::Sort(sort) => total_sort(sort),
             LogicalPlan::Join(join) => {
                 join.join_type == JoinType::Inner
                     && join.on.is_empty()
@@ -532,6 +561,7 @@ pub(super) fn subquery_expr_is_total(expr: &Expr, schema: &DFSchema) -> bool {
             BinaryOperator::IsDistinctFrom | BinaryOperator::IsNotDistinctFrom => {
                 total_comparison(left, right, schema, subquery_value)
             }
+            BinaryOperator::Modulo => subquery_operand_is_total(expr, schema),
             _ => {
                 is_comparison(*op)
                     && total_comparison(left, right, schema, subquery_value)
@@ -589,6 +619,17 @@ fn total_filter(expr: &Expr, schema: &DFSchema) -> bool {
     }
 }
 
+fn total_sort(sort: &Sort) -> bool {
+    sort.fetch.is_none()
+        && sort.expr.iter().all(|order| {
+            subquery_operand_is_total(&order.expr, sort.input.schema())
+                && order
+                    .expr
+                    .get_type(sort.input.schema())
+                    .is_ok_and(|data_type| supports_native_comparison(&data_type))
+        })
+}
+
 fn total_operand(
     expr: &Expr,
     schema: &DFSchema,
@@ -603,6 +644,22 @@ fn total_operand(
                 && cast.expr.get_type(schema).is_ok_and(|source| {
                     is_injective_cast(&source, cast.field.data_type())
                 })
+        }
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: BinaryOperator::Modulo,
+            right,
+        }) => {
+            let Some(divisor) = constant_value(right) else {
+                return false;
+            };
+            let data_type = divisor.data_type();
+            // A positive divisor excludes division by zero and MIN % -1.
+            total_value(left)
+                && data_type.is_integer()
+                && !divisor.is_null()
+                && left.get_type(schema).is_ok_and(|ty| ty == data_type)
+                && ScalarValue::new_zero(&data_type).is_ok_and(|zero| divisor > zero)
         }
         _ => total_value(expr),
     }
@@ -637,7 +694,7 @@ fn total_comparison(
     total_operand(left, schema, &total_value)
         && total_operand(right, schema, total_value)
         && left.get_type(schema).is_ok_and(|data_type| {
-            supports_null_equal_identity(&data_type)
+            supports_native_comparison(&data_type)
                 && right
                     .get_type(schema)
                     .is_ok_and(|right_type| data_type == right_type)

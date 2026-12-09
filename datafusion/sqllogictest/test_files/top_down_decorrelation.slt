@@ -2078,6 +2078,52 @@ SELECT o.k FROM asof_outer o WHERE EXISTS (
 );
 
 statement ok
+CREATE TABLE nested_candidates(k BIGINT[]) AS VALUES ([1, 4]), (NULL), ([1, NULL]);
+
+# A type that is safe to compare need not be safe to deduplicate as a binding.
+query IB rowsort
+SELECT o.id, o.id = 9 OR EXISTS (
+    SELECT 1 FROM nested_candidates i WHERE i.k > o.k
+)
+FROM (VALUES (1, [1, 2]), (1, [1, 2]), (2, [1, 5]), (3, NULL), (9, NULL)) o(id, k);
+----
+1 true
+1 true
+2 false
+3 false
+9 true
+
+query IB rowsort
+WITH probe AS (
+    SELECT id, arrow_cast(k, 'Dictionary(Int32, Utf8)') AS d,
+           arrow_cast(k, 'Decimal256(40, 2)') AS n,
+           arrow_cast(to_timestamp(CAST(k AS BIGINT)), 'Timestamp(Microsecond, Some("UTC"))') AS ts
+    FROM (VALUES (1, '2'), (1, '2'), (2, '1'), (3, NULL)) o(id, k)
+), candidate AS (
+    SELECT arrow_cast('2', 'Dictionary(Int32, Utf8)') AS d,
+           arrow_cast('2', 'Decimal256(40, 2)') AS n,
+           arrow_cast(to_timestamp(2), 'Timestamp(Microsecond, Some("UTC"))') AS ts
+)
+SELECT o.id, EXISTS (SELECT 1 FROM candidate i WHERE o.d = i.d AND o.n = i.n AND o.ts = i.ts)
+FROM probe o;
+----
+1 true
+1 true
+2 false
+3 false
+
+query II rowsort
+SELECT o.id, u.n
+FROM (VALUES (1, [2, 2, NULL]), (1, [2, 2, NULL]), (2, []), (3, NULL)) o(id, k)
+CROSS JOIN LATERAL (SELECT UNNEST(o.k) AS n) u
+WHERE u.n IS NOT NULL;
+----
+1 2
+1 2
+1 2
+1 2
+
+statement ok
 SET datafusion.optimizer.enable_top_down_decorrelation = false;
 
 query BB
