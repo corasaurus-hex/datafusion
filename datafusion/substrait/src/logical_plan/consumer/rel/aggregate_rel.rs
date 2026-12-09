@@ -6,7 +6,9 @@ use crate::logical_plan::consumer::SubstraitConsumerContext;
 
 use crate::logical_plan::consumer::{NameTracker, SubstraitConsumer};
 use crate::logical_plan::consumer::{from_substrait_agg_func, from_substrait_sorts};
-use datafusion::common::{Column, DFSchemaRef, internal_err, not_impl_err};
+use datafusion::common::{
+    Column, DFSchemaRef, internal_err, not_impl_err, substrait_datafusion_err,
+};
 use datafusion::logical_expr::builder::project;
 use datafusion::logical_expr::{
     Aggregate, Expr, GroupingSet, LogicalPlan, LogicalPlanBuilder,
@@ -176,19 +178,25 @@ async fn from_substrait_grouping(
     input_schema: &DFSchemaRef,
     context: &SubstraitConsumerContext,
 ) -> datafusion::common::Result<Vec<Expr>> {
-    let mut group_exprs = vec![];
-    if !grouping.grouping_expressions.is_empty() {
-        for e in &grouping.grouping_expressions {
-            let expr = consumer
-                .consume_expression(e, input_schema, context)
-                .await?;
-            group_exprs.push(expr);
-        }
-        return Ok(group_exprs);
+    if !grouping.expression_references.is_empty() {
+        // A shared slot must retain the same bound subquery scopes in every group.
+        return grouping
+            .expression_references
+            .iter()
+            .map(|&index| {
+                expressions.get(index as usize).cloned().ok_or_else(|| {
+                    substrait_datafusion_err!("Missing grouping expression {index}")
+                })
+            })
+            .collect();
     }
-    for idx in &grouping.expression_references {
-        let e = &expressions[*idx as usize];
-        group_exprs.push(e.clone());
+    let mut group_exprs = Vec::with_capacity(grouping.grouping_expressions.len());
+    for e in &grouping.grouping_expressions {
+        group_exprs.push(
+            consumer
+                .consume_expression(e, input_schema, context)
+                .await?,
+        );
     }
     Ok(group_exprs)
 }

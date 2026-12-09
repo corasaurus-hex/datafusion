@@ -24,6 +24,7 @@ pub use sort_rel::*;
 
 use crate::logical_plan::producer::SubstraitProducer;
 use datafusion::common::not_impl_err;
+use datafusion::logical_expr::logical_plan::SetOperation;
 use datafusion::logical_expr::{LogicalPlan, MaterializedCtePlan};
 use substrait::proto::Rel;
 
@@ -52,7 +53,10 @@ pub fn to_substrait_rel(
         LogicalPlan::Values(plan) => producer.handle_values(plan),
         LogicalPlan::Explain(plan) => not_impl_err!("Unsupported plan type: {plan:?}")?,
         LogicalPlan::Analyze(plan) => not_impl_err!("Unsupported plan type: {plan:?}")?,
-        LogicalPlan::Extension(plan) => producer.handle_extension(plan),
+        LogicalPlan::Extension(extension) => match SetOperation::from_plan(plan) {
+            Some(operation) => from_set_operation(producer, operation),
+            None => producer.handle_extension(extension),
+        },
         LogicalPlan::Distinct(plan) => producer.handle_distinct(plan),
         LogicalPlan::Dml(plan) => not_impl_err!("Unsupported plan type: {plan:?}")?,
         LogicalPlan::Ddl(plan) => not_impl_err!("Unsupported plan type: {plan:?}")?,

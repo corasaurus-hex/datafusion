@@ -15876,7 +15876,7 @@ impl<'de> serde::Deserialize<'de> for MaterializedCteExecNode {
                             if id__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("id"));
                             }
-                            id__ =
+                            id__ = 
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -16044,7 +16044,7 @@ impl<'de> serde::Deserialize<'de> for MaterializedCteScanExecNode {
                             if id__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("id"));
                             }
-                            id__ =
+                            id__ = 
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -16064,7 +16064,7 @@ impl<'de> serde::Deserialize<'de> for MaterializedCteScanExecNode {
                             if partitions__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("partitions"));
                             }
-                            partitions__ =
+                            partitions__ = 
                                 Some(map_.next_value::<::pbjson::private::NumberDeserialize<_>>()?.0)
                             ;
                         }
@@ -16174,7 +16174,7 @@ impl<'de> serde::Deserialize<'de> for materialized_cte_scan_exec_node::Projectio
                             if indices__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("indices"));
                             }
-                            indices__ =
+                            indices__ = 
                                 Some(map_.next_value::<Vec<::pbjson::private::NumberDeserialize<_>>>()?
                                     .into_iter().map(|x| x.0).collect())
                             ;
@@ -16503,7 +16503,7 @@ impl<'de> serde::Deserialize<'de> for MemoryScanExecNode {
                             if partitions__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("partitions"));
                             }
-                            partitions__ =
+                            partitions__ = 
                                 Some(map_.next_value::<Vec<::pbjson::private::BytesDeserialize<_>>>()?
                                     .into_iter().map(|x| x.0).collect())
                             ;
@@ -16518,7 +16518,7 @@ impl<'de> serde::Deserialize<'de> for MemoryScanExecNode {
                             if projection__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("projection"));
                             }
-                            projection__ =
+                            projection__ = 
                                 Some(map_.next_value::<Vec<::pbjson::private::NumberDeserialize<_>>>()?
                                     .into_iter().map(|x| x.0).collect())
                             ;
@@ -16539,7 +16539,7 @@ impl<'de> serde::Deserialize<'de> for MemoryScanExecNode {
                             if fetch__.is_some() {
                                 return Err(serde::de::Error::duplicate_field("fetch"));
                             }
-                            fetch__ =
+                            fetch__ = 
                                 map_.next_value::<::std::option::Option<::pbjson::private::NumberDeserialize<_>>>()?.map(|x| x.0)
                             ;
                         }

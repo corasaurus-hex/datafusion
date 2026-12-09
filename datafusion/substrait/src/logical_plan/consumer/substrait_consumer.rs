@@ -4,10 +4,11 @@
 
 use super::{
     from_aggregate_rel, from_cast, from_cross_rel, from_exchange_rel, from_fetch_rel,
-    from_field_reference, from_filter_rel, from_if_then, from_join_rel, from_literal,
-    from_nested, from_project_rel, from_read_rel, from_scalar_function, from_set_rel,
-    from_set_rel_with_multisets, from_singular_or_list, from_sort_rel, from_subquery,
-    from_substrait_rel, from_substrait_rex, from_window_function,
+    from_field_reference, from_filter_rel, from_if_then, from_join_rel,
+    from_join_rel_with_outer_bindings, from_literal, from_nested, from_project_rel,
+    from_read_rel, from_scalar_function, from_set_rel, from_set_rel_with_decorrelation,
+    from_singular_or_list, from_sort_rel, from_subquery, from_substrait_rel,
+    from_substrait_rex, from_window_function,
 };
 use crate::extensions::Extensions;
 use crate::logical_plan::consumer::{
@@ -564,6 +565,19 @@ impl SubstraitConsumer for DefaultSubstraitConsumer<'_> {
         self.state
     }
 
+    async fn consume_join(
+        &self,
+        rel: &JoinRel,
+        context: &SubstraitConsumerContext,
+    ) -> datafusion::common::Result<LogicalPlan> {
+        let enabled = self
+            .state
+            .config_options()
+            .optimizer
+            .enable_top_down_decorrelation;
+        from_join_rel_with_outer_bindings(self, rel, context, enabled).await
+    }
+
     async fn consume_set(
         &self,
         rel: &SetRel,
@@ -574,7 +588,7 @@ impl SubstraitConsumer for DefaultSubstraitConsumer<'_> {
             .config_options()
             .optimizer
             .enable_top_down_decorrelation;
-        from_set_rel_with_multisets(self, rel, context, enabled).await
+        from_set_rel_with_decorrelation(self, rel, context, enabled).await
     }
 
     async fn consume_extension_leaf(

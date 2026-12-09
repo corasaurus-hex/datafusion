@@ -101,7 +101,7 @@ fn flatten_expr_groups(expr_groups: Vec<Vec<Expr>>) -> Vec<Expr> {
     expr_groups.into_iter().flatten().collect()
 }
 
-fn has_bound_subquery(expr: &Expr) -> Result<bool> {
+pub(crate) fn has_bound_subquery(expr: &Expr) -> Result<bool> {
     expr.exists(|expr| {
         let subquery = match expr {
             Expr::Exists(exists) => &exists.subquery,

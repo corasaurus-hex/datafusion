@@ -2,7 +2,9 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use crate::logical_plan::consumer::{SubstraitConsumer, SubstraitConsumerContext};
+use crate::logical_plan::consumer::{
+    PreserveOuterReferenceSlots, SubstraitConsumer, SubstraitConsumerContext,
+};
 use datafusion::common::{
     Column, DFSchema, JoinType, NullEquality, not_impl_err, plan_err,
 };
@@ -13,6 +15,7 @@ use datafusion::logical_expr::utils::{
 use datafusion::logical_expr::{
     BinaryExpr, Expr, LogicalPlan, LogicalPlanBuilder, Operator,
 };
+use std::sync::Arc;
 
 use substrait::proto::{JoinRel, join_rel};
 
@@ -20,6 +23,15 @@ pub async fn from_join_rel(
     consumer: &impl SubstraitConsumer,
     join: &JoinRel,
     context: &SubstraitConsumerContext,
+) -> datafusion::common::Result<LogicalPlan> {
+    from_join_rel_with_outer_bindings(consumer, join, context, false).await
+}
+
+pub(crate) async fn from_join_rel_with_outer_bindings(
+    consumer: &impl SubstraitConsumer,
+    join: &JoinRel,
+    context: &SubstraitConsumerContext,
+    preserve_outer_bindings: bool,
 ) -> datafusion::common::Result<LogicalPlan> {
     if join.post_join_filter.is_some() {
         return not_impl_err!("JoinRel with post_join_filter is not yet supported");
@@ -46,6 +58,18 @@ pub async fn from_join_rel(
     // Otherwise, build join with only the filter, without join keys
     match &join.expression.as_ref() {
         Some(expr) => {
+            // Moving an ON subquery to one input requires proving which
+            // input owns every outer reference.
+            let bound_context;
+            let context = if preserve_outer_bindings
+                && matches!(join_type, JoinType::Left | JoinType::Right | JoinType::Full)
+            {
+                bound_context =
+                    context.with_extension(Arc::new(PreserveOuterReferenceSlots));
+                &bound_context
+            } else {
+                context
+            };
             let on = consumer
                 .consume_expression(expr, &in_join_schema, context)
                 .await?;

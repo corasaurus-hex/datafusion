@@ -20,6 +20,7 @@ use super::{
         unproject_unnest_expr_as_flatten_value, unproject_window_exprs,
     },
 };
+use crate::select::has_bound_subquery;
 use crate::unparser::utils::{find_unnest_node_until_relation, unproject_agg_exprs};
 use crate::unparser::{
     ast::FlattenRelationBuilder, ast::UnnestRelationBuilder, rewrite::rewrite_qualify,
@@ -39,8 +40,8 @@ use datafusion_expr::expr::{OUTER_REFERENCE_COLUMN_PREFIX, UNNEST_COLUMN_PREFIX}
 use datafusion_expr::{
     Aggregate, AsOfJoin, BinaryExpr, CorrelationScope, Distinct, Expr, FetchType,
     JoinConstraint, JoinType, LogicalPlan, LogicalPlanBuilder, Operator, Projection,
-    SkipType, Sort, SortExpr, TableScan, Unnest, UserDefinedLogicalNode, Window,
-    expr::Alias,
+    SetOperation, SkipType, Sort, SortExpr, TableScan, Unnest, UserDefinedLogicalNode,
+    Window, expr::Alias,
 };
 use sqlparser::ast::{self, Ident, OrderByKind, SetExpr, TableAliasColumnDef};
 use std::{collections::HashSet, sync::Arc, vec};
@@ -140,6 +141,39 @@ impl<'a> UnparserAggScope<'a> {
         }
     }
 
+    fn prepare_group_expr(&self, expr: Expr, projections: &[Expr]) -> Result<Expr> {
+        let expr = self.normalize(expr)?;
+        if !matches!(expr, Expr::GroupingSet(_)) {
+            return Ok(expr);
+        }
+        expr.map_children(|key| {
+            if !has_bound_subquery(&key)? {
+                return Ok(Transformed::no(key));
+            }
+            let alias = projections.iter().find_map(|expr| match expr {
+                Expr::Alias(alias)
+                    if alias.expr.as_ref() == &key
+                        && !self
+                            .agg
+                            .input
+                            .schema()
+                            .has_column_with_unqualified_name(&alias.name) =>
+                {
+                    Some(&alias.name)
+                }
+                _ => None,
+            });
+            // The alias retains the same bound subqueries in every set.
+            Ok(match alias {
+                Some(name) => {
+                    Transformed::yes(Expr::Column(Column::new_unqualified(name)))
+                }
+                None => Transformed::no(key),
+            })
+        })
+        .data()
+    }
+
     /// Unproject a sort expression onto this aggregate, then normalize it so
     /// ORDER BY uses the same scope as the other clauses.
     fn prepare_sort_expr(
@@ -190,6 +224,9 @@ impl Unparser<'_> {
             | LogicalPlan::Values(_)
             | LogicalPlan::Distinct(_) => self.select_to_sql_statement(&plan),
             LogicalPlan::Dml(_) => self.dml_to_sql(&plan),
+            LogicalPlan::Extension(_) if SetOperation::from_plan(&plan).is_some() => {
+                self.select_to_sql_statement(&plan)
+            }
             LogicalPlan::Extension(extension) => {
                 self.extension_to_statement(extension.node.as_ref())
             }
@@ -250,13 +287,68 @@ impl Unparser<'_> {
     }
 
     fn select_to_sql_statement(&self, plan: &LogicalPlan) -> Result<ast::Statement> {
+        Ok(ast::Statement::Query(Box::new(
+            self.select_to_sql_query(plan)?,
+        )))
+    }
+
+    fn select_to_sql_query(&self, plan: &LogicalPlan) -> Result<ast::Query> {
         let mut query_builder = Some(QueryBuilder::default());
 
         let body = self.select_to_sql_expr(plan, &mut query_builder)?;
 
-        let query = query_builder.unwrap().body(Box::new(body)).build()?;
+        Ok(query_builder.unwrap().body(Box::new(body)).build()?)
+    }
 
-        Ok(ast::Statement::Query(Box::new(query)))
+    fn set_operation_to_sql(&self, operation: &SetOperation) -> Result<SetExpr> {
+        let join = operation.join();
+        let op = match join.join_type {
+            JoinType::LeftSemi => ast::SetOperator::Intersect,
+            JoinType::LeftAnti => ast::SetOperator::Except,
+            _ => {
+                return not_impl_err!(
+                    "Unparsing a set operation with a right-side output projection"
+                );
+            }
+        };
+        let set_quantifier = if operation.is_all() {
+            ast::SetQuantifier::All
+        } else {
+            ast::SetQuantifier::None
+        };
+        Ok(SetExpr::SetOperation {
+            op,
+            set_quantifier,
+            left: self.set_operand_to_sql(&join.left)?,
+            right: self.set_operand_to_sql(&join.right)?,
+        })
+    }
+
+    fn set_operand_to_sql(&self, plan: &LogicalPlan) -> Result<Box<SetExpr>> {
+        let query = self.select_to_sql_query(plan)?;
+        let limit_is_empty = match &query.limit_clause {
+            None => true,
+            Some(ast::LimitClause::LimitOffset {
+                limit,
+                offset,
+                limit_by,
+            }) => limit.is_none() && offset.is_none() && limit_by.is_empty(),
+            _ => false,
+        };
+        // A scalar subquery starting with "(SELECT ...)" can parse as a
+        // parenthesized scalar expression before the set operator is seen.
+        if matches!(query.body.as_ref(), SetExpr::Select(_) | SetExpr::Values(_))
+            && query.with.is_none()
+            && query.order_by.is_none()
+            && limit_is_empty
+            && query.fetch.is_none()
+            && query.locks.is_empty()
+            && query.for_clause.is_none()
+        {
+            Ok(query.body)
+        } else {
+            Ok(Box::new(SetExpr::Query(Box::new(query))))
+        }
     }
 
     fn select_to_sql_expr(
@@ -264,6 +356,9 @@ impl Unparser<'_> {
         plan: &LogicalPlan,
         query: &mut Option<QueryBuilder>,
     ) -> Result<SetExpr> {
+        if let Some(operation) = SetOperation::from_plan(unscoped_plan(plan)) {
+            return self.set_operation_to_sql(operation);
+        }
         let mut select_builder = SelectBuilder::default();
         select_builder.push_from(TableWithJoinsBuilder::default());
         let mut relation_builder = RelationBuilder::default();
@@ -380,22 +475,26 @@ impl Unparser<'_> {
             (Some(agg), window) => {
                 let window_option = window.as_deref();
                 let unparser_agg_scope = UnparserAggScope::new(agg);
-                let items = exprs
+                let projections = exprs
                     .into_iter()
-                    .map(|proj_expr| {
-                        let unproj =
-                            unparser_agg_scope.prepare(proj_expr, window_option)?;
-                        self.select_item_to_sql(&unproj)
-                    })
+                    .map(|proj_expr| unparser_agg_scope.prepare(proj_expr, window_option))
                     .collect::<Result<Vec<_>>>()?;
 
-                select.projection(items);
+                select.projection(
+                    projections
+                        .iter()
+                        .map(|expr| self.select_item_to_sql(expr))
+                        .collect::<Result<Vec<_>>>()?,
+                );
                 select.group_by(ast::GroupByExpr::Expressions(
                     agg.group_expr
                         .iter()
                         .cloned()
                         .map(|expr| {
-                            self.expr_to_sql(&unparser_agg_scope.normalize(expr)?)
+                            self.expr_to_sql(
+                                &unparser_agg_scope
+                                    .prepare_group_expr(expr, &projections)?,
+                            )
                         })
                         .collect::<Result<Vec<_>>>()?,
                     vec![],
@@ -463,6 +562,9 @@ impl Unparser<'_> {
             LogicalPlan::Limit(_) => Some("derived_limit"),
             LogicalPlan::Sort(_) => Some("derived_sort"),
             LogicalPlan::Distinct(_) => Some("derived_distinct"),
+            LogicalPlan::Extension(_) if SetOperation::from_plan(plan).is_some() => {
+                Some("derived_set_operation")
+            }
             LogicalPlan::Filter(filter) => {
                 Self::derived_input_alias(filter.input.as_ref())
             }
@@ -535,6 +637,12 @@ impl Unparser<'_> {
             }
             LogicalPlan::Repartition(repartition) => {
                 Self::derived_input_scope(repartition.input.as_ref(), select)
+            }
+            LogicalPlan::Extension(_) if SetOperation::from_plan(plan).is_some() => {
+                Some(DerivedInputScope {
+                    alias: "derived_set_operation",
+                    schema: plan.schema().as_ref(),
+                })
             }
             _ => None,
         }
@@ -1770,7 +1878,13 @@ impl Unparser<'_> {
                 let input_exprs: Vec<SetExpr> = union
                     .inputs
                     .iter()
-                    .map(|input| self.select_to_sql_expr(input, query))
+                    .map(|input| {
+                        if SetOperation::from_plan(unscoped_plan(input)).is_some() {
+                            Ok(SetExpr::Query(Box::new(self.select_to_sql_query(input)?)))
+                        } else {
+                            self.select_to_sql_expr(input, query)
+                        }
+                    })
                     .collect::<Result<Vec<_>>>()?;
 
                 assert_or_internal_err!(
@@ -1857,6 +1971,15 @@ impl Unparser<'_> {
                         query,
                         select,
                         relation,
+                    );
+                }
+                if SetOperation::from_plan(plan).is_some() {
+                    return self.derive_with_dialect_alias(
+                        "derived_set_operation",
+                        plan,
+                        relation,
+                        false,
+                        vec![],
                     );
                 }
                 let mut query = query.as_mut();
@@ -2363,14 +2486,15 @@ impl Unparser<'_> {
     /// Plans like Aggregate or Window build their own SELECT clauses (GROUP BY,
     /// window functions).
     fn requires_derived_subquery(plan: &LogicalPlan) -> bool {
-        matches!(
-            plan,
-            LogicalPlan::Aggregate(_)
-                | LogicalPlan::Window(_)
-                | LogicalPlan::Sort(_)
-                | LogicalPlan::Limit(_)
-                | LogicalPlan::Union(_)
-        )
+        SetOperation::from_plan(plan).is_some()
+            || matches!(
+                plan,
+                LogicalPlan::Aggregate(_)
+                    | LogicalPlan::Window(_)
+                    | LogicalPlan::Sort(_)
+                    | LogicalPlan::Limit(_)
+                    | LogicalPlan::Union(_)
+            )
     }
 
     fn asof_input_requires_derived(plan: &LogicalPlan) -> bool {

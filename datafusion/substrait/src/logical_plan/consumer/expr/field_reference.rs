@@ -11,6 +11,8 @@ use substrait::proto::expression::field_reference::ReferenceType::DirectReferenc
 use substrait::proto::expression::field_reference::{LambdaParameterReference, RootType};
 use substrait::proto::expression::reference_segment::ReferenceType::StructField;
 
+pub(crate) struct PreserveOuterReferenceSlots;
+
 pub async fn from_field_reference(
     consumer: &impl SubstraitConsumer,
     field_ref: &FieldReference,
@@ -93,7 +95,12 @@ fn resolve_outer_reference(
     let same_slot = outer_schema
         .qualified_field_with_name(col.relation.as_ref(), &col.name)
         .is_ok_and(|(_, named_field)| std::ptr::eq(named_field, field));
-    if shadowed || !same_slot {
+    let name_resolves_to_binding = !shadowed && same_slot;
+    if !name_resolves_to_binding
+        || context
+            .get_extension::<PreserveOuterReferenceSlots>()
+            .is_some()
+    {
         use datafusion::logical_expr::{BoundOuterReferenceColumn, OuterBinding};
         return Ok(Expr::BoundOuterReferenceColumn(Arc::new(
             BoundOuterReferenceColumn {
@@ -103,7 +110,7 @@ fn resolve_outer_reference(
                     frame: *frame,
                     slot: field_idx,
                 },
-                name_resolves_to_binding: false,
+                name_resolves_to_binding,
             },
         )));
     }

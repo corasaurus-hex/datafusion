@@ -79,6 +79,20 @@ async fn context(statements: &[&str]) -> Result<SessionContext> {
     Ok(ctx)
 }
 
+async fn set_layout(
+    ctx: &SessionContext,
+    partitions: usize,
+    batch_size: usize,
+) -> Result<()> {
+    for statement in [
+        format!("SET datafusion.execution.target_partitions = {partitions}"),
+        format!("SET datafusion.execution.batch_size = {batch_size}"),
+    ] {
+        query_rows(ctx, &statement, &[]).await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn correlated_tuple_membership_matches_truth_table() -> Result<()> {
     let ctx = context(&[
@@ -290,6 +304,22 @@ async fn float_equality_and_having_have_independent_oracles() -> Result<()> {
         &[vec![1_i32.into()], vec![3_i32.into()]],
     );
     assert_row_bag(query_rows(&ctx, &mixed, &[]).await?, &expected);
+    let guarded_having = format!(
+        "SELECT o.id, CASE WHEN {direct} THEN EXISTS (
+            SELECT count(*) FROM hits i WHERE i.k = o.k HAVING count(*) + o.k > 1
+         ) END FROM probes o"
+    );
+    for (partitions, batch_size) in [(1, 64), (4, 1)] {
+        set_layout(&ctx, partitions, batch_size).await?;
+        assert_row_bag(
+            query_rows(&ctx, &guarded_having, &[]).await?,
+            &[
+                vec![1_i32.into(), false.into()],
+                vec![2_i32.into(), ScalarValue::Boolean(None)],
+                vec![3_i32.into(), true.into()],
+            ],
+        );
+    }
 
     query_rows(
         &ctx,
@@ -739,6 +769,106 @@ async fn guarded_scalar_demand_preserves_results_and_runtime_errors() -> Result<
 }
 
 #[tokio::test]
+async fn set_bags_and_windows_are_local_to_the_selected_binding() -> Result<()> {
+    let ctx = context(&[
+        "CREATE TABLE probes(id INT, k INT, needed BOOLEAN) AS
+         VALUES (1, 10, true), (1, 10, true), (2, 20, false),
+                (3, 30, true), (4, 40, NULL), (5, 50, true)",
+        "CREATE TABLE set_left(k INT, v INT) AS VALUES
+         (10, 9), (10, 7), (10, 7), (10, NULL), (20, 2), (20, 1),
+         (50, 6), (50, 4), (50, 4), (50, NULL), (50, NULL)",
+        "CREATE TABLE set_right(k INT, v BIGINT) AS VALUES
+         (10, 7), (10, NULL), (10, NULL), (50, 4), (50, 4), (50, NULL)",
+        "CREATE TABLE hazardous(k INT, v VARCHAR) AS VALUES (20, 'bad'), (40, 'bad')",
+    ])
+    .await?;
+    let window = "SELECT o.id, (
+        SELECT w.v FROM (
+            SELECT v, row_number() OVER (ORDER BY v DESC NULLS LAST) AS rn
+            FROM set_left i WHERE i.k = o.k AND o.needed
+        ) w WHERE w.rn = 2
+    ) FROM probes o";
+    let mut expected_window = Vec::new();
+    for probe in query_rows(&ctx, "SELECT id, k, needed FROM probes", &[]).await? {
+        let value = if probe[2] == true.into() {
+            let values = query_rows(
+                &ctx,
+                "SELECT v FROM set_left WHERE k = $1 ORDER BY v DESC NULLS LAST",
+                &probe[1..2],
+            )
+            .await?;
+            values
+                .get(1)
+                .map_or(ScalarValue::Int32(None), |row| row[0].clone())
+        } else {
+            ScalarValue::Int32(None)
+        };
+        expected_window.push(vec![probe[0].clone(), value]);
+    }
+
+    for (partitions, batch_size) in [(1, 64), (2, 2), (4, 1)] {
+        set_layout(&ctx, partitions, batch_size).await?;
+        assert_row_bag(query_rows(&ctx, window, &[]).await?, &expected_window);
+        for op in ["EXCEPT ALL", "INTERSECT ALL"] {
+            let query = format!(
+                "SELECT o.id, CASE WHEN o.id IN (1, 3) AND o.needed THEN (
+                    SELECT l.v FROM set_left l WHERE l.k = o.k AND l.v IS NOT NULL AND l.v <> 9
+                    {op}
+                    SELECT r.v FROM set_right r WHERE r.k = o.k AND r.v IS NOT NULL
+                ) WHEN o.id = 0 THEN (
+                    SELECT CAST(h.v AS BIGINT) FROM hazardous h WHERE h.k = o.k
+                ) ELSE -1 END FROM probes o"
+            );
+            assert_row_bag(
+                query_rows(&ctx, &query, &[]).await?,
+                &[
+                    (1_i32, Some(7_i64)),
+                    (1, Some(7)),
+                    (2, Some(-1)),
+                    (3, None),
+                    (4, Some(-1)),
+                    (5, Some(-1)),
+                ]
+                .map(|(id, value)| vec![id.into(), ScalarValue::Int64(value)]),
+            );
+            let demanded = query.replace("WHEN o.id = 0", "WHEN o.id = 2");
+            let error = query_rows(&ctx, &demanded, &[]).await.unwrap_err();
+            assert_eq!(failure_kind(&error), Some(FailureKind::Cast), "{error}");
+
+            let count = format!(
+                "SELECT o.id, (SELECT count(*) FROM (
+                    SELECT l.v FROM set_left l WHERE l.k = o.k
+                    {op}
+                    SELECT r.v FROM set_right r WHERE r.k = o.k
+                ) s) FROM probes o"
+            );
+            let (one, two, five) = if op == "EXCEPT ALL" {
+                (2_i64, 2, 2)
+            } else {
+                (2, 0, 3)
+            };
+            assert_row_bag(
+                query_rows(&ctx, &count, &[]).await?,
+                &[(1_i32, one), (1, one), (2, two), (3, 0), (4, 0), (5, five)]
+                    .map(|(id, value)| vec![id.into(), value.into()]),
+            );
+            let invalid_scalar = if op == "EXCEPT ALL" {
+                query.replace("o.id IN (1, 3) AND o.needed", "o.id = 2")
+            } else {
+                query.replace("o.id IN (1, 3) AND o.needed", "o.id = 5")
+            };
+            let error = query_rows(&ctx, &invalid_scalar, &[]).await.unwrap_err();
+            assert_eq!(
+                failure_kind(&error),
+                Some(FailureKind::Cardinality),
+                "{error}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn guarded_scalar_builds_its_domain_from_selected_rows() -> Result<()> {
     let ctx = demand_context().await?;
     let query = "EXPLAIN VERBOSE SELECT CASE WHEN o.needed THEN
@@ -950,6 +1080,7 @@ async fn occurrence_keys_preserve_capture_bits_across_partitions() -> Result<()>
 
     for (partitions, batch_size, pairs) in [
         (1, 64, [zeroes, nan_values]),
+        (2, 2, [nan_values, zeroes]),
         (4, 1, [nan_values, [zeroes[2], zeroes[0], zeroes[1]]]),
     ] {
         let mut config = SessionConfig::new()
@@ -1098,18 +1229,7 @@ async fn volatile_consumer_counts_each_demanded_occurrence() -> Result<()> {
         inner.replace("$1", "o.k")
     );
     for (partitions, batch_size) in [(1, 4), (4, 1)] {
-        query_rows(
-            &ctx,
-            &format!("SET datafusion.execution.target_partitions = {partitions}"),
-            &[],
-        )
-        .await?;
-        query_rows(
-            &ctx,
-            &format!("SET datafusion.execution.batch_size = {batch_size}"),
-            &[],
-        )
-        .await?;
+        set_layout(&ctx, partitions, batch_size).await?;
         assert_row_bag(query_rows(&ctx, &query, &[]).await?, &expected);
         assert_eq!(guard_calls.swap(0, Ordering::Relaxed), expected.len());
         assert_eq!(calls.swap(0, Ordering::Relaxed), 2);
@@ -1212,21 +1332,26 @@ async fn volatile_quantified_input_is_evaluated_for_each_demand() -> Result<()> 
     let absent = query_rows(&ctx, &bound, &[42_i32.into()]).await?;
     assert_eq!(calls.load(Ordering::Relaxed), 0);
     let query = format!(
-        "SELECT o.id, CASE WHEN o.id IN (2, 3, 4) THEN 8::INT IN ({}) END
+        "SELECT o.id, CASE WHEN o.id <> 1 THEN
+            CASE WHEN o.id IN (2, 3, 4) THEN 8::INT IN ({}) END
+         END
          FROM demands o",
         inner.replace("$1", "o.k")
     );
-    assert_row_bag(
-        query_rows(&ctx, &query, &[]).await?,
-        &[
-            vec![1_i32.into(), ScalarValue::Boolean(None)],
-            vec![2_i32.into(), matched[0][0].clone()],
-            vec![3_i32.into(), absent[0][0].clone()],
-            vec![4_i32.into(), matched[0][0].clone()],
-            vec![5_i32.into(), ScalarValue::Boolean(None)],
-            vec![6_i32.into(), ScalarValue::Boolean(None)],
-        ],
-    );
-    assert_eq!(calls.load(Ordering::Relaxed), 4);
+    for (partitions, batch_size) in [(1, 64), (4, 1)] {
+        set_layout(&ctx, partitions, batch_size).await?;
+        assert_row_bag(
+            query_rows(&ctx, &query, &[]).await?,
+            &[
+                vec![1_i32.into(), ScalarValue::Boolean(None)],
+                vec![2_i32.into(), matched[0][0].clone()],
+                vec![3_i32.into(), absent[0][0].clone()],
+                vec![4_i32.into(), matched[0][0].clone()],
+                vec![5_i32.into(), ScalarValue::Boolean(None)],
+                vec![6_i32.into(), ScalarValue::Boolean(None)],
+            ],
+        );
+        assert_eq!(calls.swap(0, Ordering::Relaxed), 4);
+    }
     Ok(())
 }

@@ -7,8 +7,8 @@ use std::{fmt, sync::Arc};
 use datafusion_common::{DFSchemaRef, NullEquality, Result, internal_err};
 
 use super::{
-    Extension, InvariantLevel, Join, JoinConstraint, JoinType, LogicalPlan, Projection,
-    UserDefinedLogicalNodeCore,
+    Distinct, Extension, InvariantLevel, Join, JoinConstraint, JoinType, LogicalPlan,
+    Projection, UserDefinedLogicalNodeCore,
 };
 use crate::Expr;
 
@@ -61,9 +61,16 @@ impl SetOperation {
         let right = join.right.schema();
         let valid_kind = match input {
             LogicalPlan::Projection(projection) => {
-                is_all
-                    && join.join_type == JoinType::Inner
+                join.join_type == JoinType::Inner
                     && projection.expr.len() == left.fields().len()
+                    && (is_all
+                        || (matches!(
+                            join.left.as_ref(),
+                            LogicalPlan::Distinct(Distinct::All(_))
+                        ) && matches!(
+                            join.right.as_ref(),
+                            LogicalPlan::Distinct(Distinct::All(_))
+                        )))
             }
             _ => matches!(join.join_type, JoinType::LeftSemi | JoinType::LeftAnti),
         };

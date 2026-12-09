@@ -190,17 +190,22 @@ impl Rewriter {
     ) -> Result<LogicalPlan> {
         let join = operation.join();
         if let Some(domain) = domain {
-            return self.rewrite_binary_join(
+            let plan = self.rewrite_binary_join(
                 join,
                 left,
                 right,
                 &OuterReferences::new(),
                 domain,
-            );
+            )?;
+            return if operation.projection().is_some() {
+                project_set_output(operation, plan, Some(domain))
+            } else {
+                Ok(plan)
+            };
         }
         let left = self.rewrite(left, None)?;
         let right = self.rewrite(right, None)?;
-        let right = if operation.projection().is_some() {
+        let right = if operation.is_all() && operation.projection().is_some() {
             // Preserve the legacy Substrait field projection for unproven bag types.
             LogicalPlanBuilder::from(right).distinct()?.build()?
         } else {

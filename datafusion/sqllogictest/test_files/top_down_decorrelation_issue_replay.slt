@@ -15,7 +15,7 @@ statement ok
 CREATE TABLE set_outer(k INT) AS VALUES (1), (2), (3);
 
 statement ok
-CREATE TABLE set_inner(k INT, v INT) AS VALUES (1, 10), (1, 11), (2, 20);
+CREATE TABLE set_inner(k INT, v INT) AS VALUES (1, 10), (1, 10), (1, 11), (2, 20);
 
 query I
 SELECT k FROM set_outer l
@@ -38,6 +38,37 @@ WHERE k IN (SELECT r.k FROM set_inner r WHERE r.v > l.k EXCEPT SELECT 1)
 ORDER BY k;
 ----
 2
+
+query I
+SELECT k FROM set_outer l
+WHERE EXISTS (
+  SELECT r.v FROM set_inner r WHERE r.k = l.k AND r.v = 10
+  EXCEPT ALL SELECT 10
+)
+ORDER BY k;
+----
+1
+
+query error Scalar subquery returned more than one row
+SELECT (
+  SELECT r.v FROM set_inner r WHERE r.k = l.k
+  INTERSECT ALL SELECT r2.v FROM set_inner r2 WHERE r2.k = 1 AND r2.v = 10
+) FROM set_outer l WHERE l.k = 1;
+
+query I
+SELECT l.k FROM set_outer l
+WHERE EXISTS (
+  SELECT 10
+  UNION ALL (
+    SELECT r.v FROM set_inner r WHERE r.k = l.k AND r.v = 10
+    EXCEPT ALL SELECT 10
+  )
+)
+ORDER BY l.k;
+----
+1
+2
+3
 
 # https://github.com/apache/datafusion/issues/27781
 statement ok

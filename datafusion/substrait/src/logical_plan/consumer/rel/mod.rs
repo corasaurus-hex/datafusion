@@ -72,14 +72,14 @@ pub async fn from_substrait_rel(
         },
         None => return substrait_err!("rel must set rel_type"),
     };
-    apply_emit_kind(retrieve_rel_common(relation), plan?)
+    apply_emit_kind(relation, plan?)
 }
 
 fn apply_emit_kind(
-    rel_common: Option<&RelCommon>,
+    relation: &Rel,
     plan: LogicalPlan,
 ) -> datafusion::common::Result<LogicalPlan> {
-    match retrieve_emit_kind(rel_common) {
+    match retrieve_emit_kind(retrieve_rel_common(relation)) {
         EmitKind::Direct(_) => Ok(plan),
         EmitKind::Emit(Emit { output_mapping }) => {
             // It is valid to reference the same field multiple times in the Emit
@@ -104,6 +104,21 @@ fn apply_emit_kind(
                     }
 
                     let input = Arc::unwrap_or_clone(proj.input);
+                    // AggregateRel's Emit can undo the grouping-id reorder. Avoid
+                    // passing the internal field through a redundant projection:
+                    // resolving GROUPING() removes it from the aggregate's outputs.
+                    if matches!(
+                            &relation.rel_type,
+                            Some(RelType::Aggregate(aggregate)) if aggregate.groupings.len() > 1
+                        )
+                        && matches!(&input, LogicalPlan::Aggregate(_))
+                        && exprs.len() == input.schema().fields().len()
+                        && input.schema().iter().zip(&exprs).all(|(field, expr)| {
+                            matches!(expr, Expr::Column(column) if *column == Column::from(field))
+                        })
+                    {
+                        return Ok(input);
+                    }
                     project(input, exprs)
                 }
                 // Otherwise we just handle the output_mapping as a projection
