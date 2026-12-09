@@ -98,6 +98,8 @@ pub struct BoundOuterReferenceColumn {
     pub column: Column,
     /// The original lexical owner and slot.
     pub binding: OuterBinding,
+    /// Whether name lookup would select this binding in the original scope.
+    pub name_resolves_to_binding: bool,
 }
 
 /// Annotates the body of a subquery with the frame the enclosing operator supplies.

@@ -3,4 +3,5 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 pub mod consumer;
+mod materialized_cte;
 pub mod producer;

@@ -14,6 +14,7 @@ use datafusion::physical_plan::analyze::AnalyzeExec;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::explain::ExplainExec;
 use datafusion::physical_plan::expressions::{PhysicalSortExpr, col, lit};
+use datafusion::physical_plan::materialized_cte::MaterializedCteScanExec;
 use datafusion::physical_plan::metrics::{MetricCategory, MetricType};
 use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
@@ -24,11 +25,11 @@ use datafusion::physical_plan::unnest::{ListUnnest, UnnestExec};
 use datafusion::physical_plan::{
     ExecutionPlan, Partitioning, RangePartitioning, SplitPoint,
 };
-use datafusion::prelude::SessionContext;
+use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion::scalar::ScalarValue;
 use datafusion_common::display::{PlanType, StringifiedPlan};
 use datafusion_common::format::ExplainFormat;
-use datafusion_common::{DataFusionError, Result, UnnestOptions};
+use datafusion_common::{DataFusionError, Result, UnnestOptions, assert_batches_eq};
 use datafusion_proto::physical_plan::to_proto::serialize_physical_expr_with_converter;
 use datafusion_proto::physical_plan::{
     AsExecutionPlan, DefaultPhysicalExtensionCodec, DefaultPhysicalProtoConverter,
@@ -39,6 +40,73 @@ use datafusion_proto::protobuf::PhysicalPlanNode;
 use prost::Message;
 use std::sync::Arc;
 use std::vec;
+
+#[tokio::test]
+async fn roundtrip_nested_materialized_cte_rows() -> Result<()> {
+    use datafusion::physical_plan::collect;
+    use datafusion_proto::bytes::{physical_plan_from_bytes, physical_plan_to_bytes};
+    let ctx = SessionContext::new_with_config(
+        SessionConfig::new()
+            .set_bool("datafusion.optimizer.enable_top_down_decorrelation", true),
+    );
+    ctx.sql("SET datafusion.sql_parser.dialect = 'PostgreSQL'")
+        .await?;
+    let sql = "WITH c AS MATERIALIZED (
+          SELECT value AS k, value + 10 AS v FROM generate_series(1, 3)
+        ), d AS MATERIALIZED (
+          SELECT v FROM c WHERE k < 3
+        )
+        SELECT c.k, d.v, (SELECT count(*) FROM c) AS total
+        FROM c JOIN d ON c.v = d.v ORDER BY c.k";
+    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    let bytes = physical_plan_to_bytes(plan)?;
+    let plan = physical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+    let expected = [
+        "+---+----+-------+",
+        "| k | v  | total |",
+        "+---+----+-------+",
+        "| 1 | 11 | 3     |",
+        "| 2 | 12 | 3     |",
+        "+---+----+-------+",
+    ];
+    assert_batches_eq!(expected, &collect(plan, ctx.task_ctx()).await?);
+    Ok(())
+}
+
+#[test]
+fn materialized_cte_wire_rejects_orphan_scan() -> Result<()> {
+    use datafusion_proto::bytes::{physical_plan_from_bytes, physical_plan_to_bytes};
+    let ctx = SessionContext::new();
+    let schema = Arc::new(Schema::empty());
+    let scan = Arc::new(MaterializedCteScanExec::new(1, "c", schema, 1));
+    let bytes = physical_plan_to_bytes(scan)?;
+    let error = physical_plan_from_bytes(&bytes, &ctx.task_ctx()).unwrap_err();
+    assert!(error.to_string().contains("has no producer for id 1"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_decorrelated_scalar_cardinality_error() -> Result<()> {
+    use datafusion::physical_plan::collect;
+    use datafusion_proto::bytes::{physical_plan_from_bytes, physical_plan_to_bytes};
+    let ctx = SessionContext::new_with_config(
+        SessionConfig::new()
+            .set_bool("datafusion.optimizer.enable_top_down_decorrelation", true),
+    );
+    let sql = "SELECT (
+        SELECT i.value FROM generate_series(1, 2) AS i WHERE i.value >= o.value
+    ) AS x FROM generate_series(1, 1) AS o";
+    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    let bytes = physical_plan_to_bytes(plan)?;
+    let plan = physical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+    let error = collect(plan, ctx.task_ctx()).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Scalar subquery returned more than one row")
+    );
+    Ok(())
+}
 
 #[test]
 fn roundtrip_analyze() -> Result<()> {

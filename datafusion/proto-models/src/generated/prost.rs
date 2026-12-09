@@ -1393,7 +1393,7 @@ pub mod table_reference {
 pub struct PhysicalPlanNode {
     #[prost(
         oneof = "physical_plan_node::PhysicalPlanType",
-        tags = "3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23, 25, 26, 27, 30, 32, 33, 34, 36, 37, 39, 40, 41, 42, 43"
+        tags = "3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23, 25, 26, 27, 30, 32, 33, 34, 36, 37, 39, 40, 41, 42, 43, 44, 45"
     )]
     pub physical_plan_type: ::core::option::Option<physical_plan_node::PhysicalPlanType>,
 }
@@ -1471,6 +1471,10 @@ pub mod physical_plan_node {
         DataSource(super::DataSourceExecNode),
         #[prost(message, tag = "43")]
         DataSink(::prost::alloc::boxed::Box<super::DataSinkExecNode>),
+        #[prost(message, tag = "44")]
+        MaterializedCte(::prost::alloc::boxed::Box<super::MaterializedCteExecNode>),
+        #[prost(message, tag = "45")]
+        MaterializedCteScan(super::MaterializedCteScanExecNode),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -2545,6 +2549,9 @@ pub struct CteWorkTableScanNode {
     pub name: ::prost::alloc::string::String,
     #[prost(message, optional, tag = "2")]
     pub schema: ::core::option::Option<super::datafusion_common::Schema>,
+    /// The scan qualifier may differ from the runtime work table name.
+    #[prost(message, optional, tag = "3")]
+    pub table_name: ::core::option::Option<TableReference>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct EmptyTableScanNode {
@@ -2714,6 +2721,43 @@ pub struct ScalarSubqueryExecNode {
     pub input: ::core::option::Option<::prost::alloc::boxed::Box<PhysicalPlanNode>>,
     #[prost(message, repeated, tag = "2")]
     pub subqueries: ::prost::alloc::vec::Vec<PhysicalPlanNode>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MaterializedCteExecNode {
+    #[prost(uint64, tag = "1")]
+    pub id: u64,
+    #[prost(string, tag = "2")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(message, optional, boxed, tag = "3")]
+    pub body: ::core::option::Option<::prost::alloc::boxed::Box<PhysicalPlanNode>>,
+    #[prost(message, optional, boxed, tag = "4")]
+    pub continuation: ::core::option::Option<
+        ::prost::alloc::boxed::Box<PhysicalPlanNode>,
+    >,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MaterializedCteScanExecNode {
+    #[prost(uint64, tag = "1")]
+    pub id: u64,
+    #[prost(string, tag = "2")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "3")]
+    pub schema: ::core::option::Option<super::datafusion_common::Schema>,
+    #[prost(uint64, tag = "4")]
+    pub partitions: u64,
+    /// A present, empty projection preserves rows with zero columns.
+    #[prost(message, optional, tag = "5")]
+    pub projection: ::core::option::Option<materialized_cte_scan_exec_node::Projection>,
+    #[prost(message, optional, tag = "6")]
+    pub statistics: ::core::option::Option<super::datafusion_common::Statistics>,
+}
+/// Nested message and enum types in `MaterializedCteScanExecNode`.
+pub mod materialized_cte_scan_exec_node {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+    pub struct Projection {
+        #[prost(uint64, repeated, tag = "1")]
+        pub indices: ::prost::alloc::vec::Vec<u64>,
+    }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PhysicalScalarSubqueryExprNode {

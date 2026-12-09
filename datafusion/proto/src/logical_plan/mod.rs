@@ -1343,11 +1343,20 @@ impl AsLogicalPlan for LogicalPlanNode {
                 .map(LogicalPlan::RecursiveQuery)
             }
             LogicalPlanType::CteWorkTableScan(cte_work_table_scan_node) => {
-                let CteWorkTableScanNode { name, schema } = cte_work_table_scan_node;
+                let CteWorkTableScanNode {
+                    name,
+                    schema,
+                    table_name,
+                } = cte_work_table_scan_node;
                 let schema = convert_required!(*schema)?;
                 let cte_work_table = CteWorkTable::new(name.as_str(), Arc::new(schema));
+                let table_name = table_name
+                    .clone()
+                    .map(TableReference::try_from)
+                    .transpose()?
+                    .unwrap_or_else(|| TableReference::bare(name.as_str()));
                 LogicalPlanBuilder::scan(
-                    name.as_str(),
+                    table_name,
                     provider_as_source(Arc::new(cte_work_table)),
                     None,
                 )?
@@ -1604,6 +1613,8 @@ impl AsLogicalPlan for LogicalPlanNode {
                     Ok(LogicalPlanNode {
                         logical_plan_type: Some(LogicalPlanType::CteWorkTableScan(
                             CteWorkTableScanNode {
+                                table_name: (table_name != &TableReference::bare(name.as_str()))
+                                    .then(|| table_name.clone().into()),
                                 name,
                                 schema: Some(schema),
                             },

@@ -419,6 +419,7 @@ impl PlannerContext {
                             field: Arc::clone(field),
                             column,
                             binding: OuterBinding { frame, slot },
+                            name_resolves_to_binding: true,
                         },
                     )));
                 }

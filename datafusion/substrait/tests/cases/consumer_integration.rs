@@ -471,7 +471,70 @@ mod tests {
 
     #[tokio::test]
     async fn tpch_test_21() -> Result<()> {
-        let plan_str = tpch_plan_to_string(21).await?;
+        use datafusion::common::{ScalarValue, TableReference};
+
+        let proto = serde_json::from_str::<Plan>(include_str!(
+            "../testdata/tpch_substrait_plans/query_21_plan.json"
+        ))
+        .expect("failed to parse json");
+        let ctx = add_plan_schemas_to_ctx(SessionContext::new(), &proto)?;
+        // The second order has two late suppliers, and the third has only one supplier.
+        let tables = [
+            (
+                "SUPPLIER",
+                vec![
+                    ("S_SUPPKEY", vec![1_i64.into()]),
+                    ("S_NAME", vec!["Supplier A".into()]),
+                ],
+            ),
+            (
+                "LINEITEM",
+                vec![
+                    (
+                        "L_ORDERKEY",
+                        [101_i64, 101, 102, 102, 103].map(Into::into).to_vec(),
+                    ),
+                    ("L_SUPPKEY", [1_i64, 2, 1, 2, 1].map(Into::into).to_vec()),
+                    (
+                        "L_RECEIPTDATE",
+                        [1, 0, 1, 1, 1]
+                            .map(|day| ScalarValue::Date32(Some(day)))
+                            .to_vec(),
+                    ),
+                ],
+            ),
+            (
+                "ORDERS",
+                vec![
+                    ("O_ORDERKEY", [101_i64, 102, 103].map(Into::into).to_vec()),
+                    ("O_ORDERSTATUS", vec!["F".into(); 3]),
+                ],
+            ),
+            ("NATION", vec![("N_NAME", vec!["SAUDI ARABIA".into()])]),
+        ];
+        for (name, values) in tables {
+            let table = TableReference::bare(name);
+            let schema = ctx.table_provider(table.clone()).await?.schema();
+            let row_count = values[0].1.len();
+            let columns = schema
+                .fields()
+                .iter()
+                .map(|field| {
+                    if let Some((_, values)) =
+                        values.iter().find(|(name, _)| *name == field.name())
+                    {
+                        ScalarValue::iter_to_array(values.iter().cloned())
+                    } else {
+                        ScalarValue::new_default(field.data_type())?
+                            .to_array_of_size(row_count)
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?;
+            ctx.deregister_table(table.clone())?;
+            ctx.register_batch(table, RecordBatch::try_new(schema, columns)?)?;
+        }
+        let plan = from_substrait_plan(&ctx.state(), &proto).await?;
+        let plan_str = format!("{plan}");
         assert_snapshot!(
         plan_str,
         @r#"
@@ -482,11 +545,13 @@ mod tests {
                 Projection: SUPPLIER.S_NAME
                   Filter: SUPPLIER.S_SUPPKEY = LINEITEM.L_SUPPKEY AND ORDERS.O_ORDERKEY = LINEITEM.L_ORDERKEY AND ORDERS.O_ORDERSTATUS = Utf8("F") AND LINEITEM.L_RECEIPTDATE > LINEITEM.L_COMMITDATE AND EXISTS (<subquery>) AND NOT EXISTS (<subquery>) AND SUPPLIER.S_NATIONKEY = NATION.N_NATIONKEY AND NATION.N_NAME = Utf8("SAUDI ARABIA")
                     Subquery:
-                      Filter: LINEITEM.L_ORDERKEY = outer_ref(LINEITEM.L_ORDERKEY) AND LINEITEM.L_SUPPKEY != outer_ref(LINEITEM.L_SUPPKEY)
-                        TableScan: LINEITEM
+                      CorrelationScope
+                        Filter: LINEITEM.L_ORDERKEY = outer_ref(LINEITEM.L_ORDERKEY) AND LINEITEM.L_SUPPKEY != outer_ref(LINEITEM.L_SUPPKEY)
+                          TableScan: LINEITEM
                     Subquery:
-                      Filter: LINEITEM.L_ORDERKEY = outer_ref(LINEITEM.L_ORDERKEY) AND LINEITEM.L_SUPPKEY != outer_ref(LINEITEM.L_SUPPKEY) AND LINEITEM.L_RECEIPTDATE > LINEITEM.L_COMMITDATE
-                        TableScan: LINEITEM
+                      CorrelationScope
+                        Filter: LINEITEM.L_ORDERKEY = outer_ref(LINEITEM.L_ORDERKEY) AND LINEITEM.L_SUPPKEY != outer_ref(LINEITEM.L_SUPPKEY) AND LINEITEM.L_RECEIPTDATE > LINEITEM.L_COMMITDATE
+                          TableScan: LINEITEM
                     Cross Join:
                       Cross Join:
                         Cross Join:
@@ -496,6 +561,17 @@ mod tests {
                       TableScan: NATION
         "#
                         );
+        let batches = ctx.execute_logical_plan(plan).await?.collect().await?;
+        datafusion::assert_batches_eq!(
+            [
+                "+------------+---------+",
+                "| S_NAME     | NUMWAIT |",
+                "+------------+---------+",
+                "| Supplier A | 1       |",
+                "+------------+---------+",
+            ],
+            &batches
+        );
         Ok(())
     }
 

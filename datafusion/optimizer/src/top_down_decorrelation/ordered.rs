@@ -2,19 +2,13 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use std::ops::Range;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, UInt64Array};
-use arrow::datatypes::{DataType, Field, FieldRef};
-use datafusion_common::{Column, Result, ScalarValue, exec_datafusion_err, not_impl_err};
+use datafusion_common::{Column, Result, not_impl_err};
 use datafusion_expr::expr::{Sort as SortExpr, WindowFunction};
-use datafusion_expr::function::{PartitionEvaluatorArgs, WindowUDFFieldArgs};
 use datafusion_expr::logical_plan::{FetchType, Limit, SkipType, Sort, Window};
-use datafusion_expr::{
-    Expr, LogicalPlan, LogicalPlanBuilder, PartitionEvaluator, Signature, Volatility,
-    WindowUDF, WindowUDFImpl, lit,
-};
+use datafusion_expr::subquery_functions::DecorrelatorRowNumber;
+use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, WindowUDF, lit};
 
 use super::{Domain, LoweredPlan, Rewriter, with_output_name};
 
@@ -194,20 +188,17 @@ impl Rewriter {
 }
 
 pub(super) fn binding_row_number() -> WindowFunction {
-    row_number("__df_binding_row_number")
+    row_number(false)
 }
 
 pub(super) fn set_row_number() -> WindowFunction {
     // Standalone sets can be serialized as an ordinary window and join.
-    row_number("row_number")
+    row_number(true)
 }
 
-fn row_number(name: &'static str) -> WindowFunction {
+fn row_number(set_operation: bool) -> WindowFunction {
     WindowFunction::new(
-        Arc::new(WindowUDF::from(RowNumber {
-            name,
-            signature: Signature::nullary(Volatility::Immutable),
-        })),
+        Arc::new(WindowUDF::from(DecorrelatorRowNumber::new(set_operation))),
         vec![],
     )
 }
@@ -222,58 +213,5 @@ fn has_sort_order(mut plan: &LogicalPlan) -> bool {
             LogicalPlan::Limit(limit) => &limit.input,
             _ => return false,
         };
-    }
-}
-
-#[derive(Debug, Eq, PartialEq, Hash)]
-struct RowNumber {
-    name: &'static str,
-    signature: Signature,
-}
-
-impl WindowUDFImpl for RowNumber {
-    fn name(&self) -> &str {
-        self.name
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn field(&self, args: WindowUDFFieldArgs) -> Result<FieldRef> {
-        Ok(Arc::new(Field::new(args.name(), DataType::UInt64, false)))
-    }
-
-    fn partition_evaluator(
-        &self,
-        _: PartitionEvaluatorArgs,
-    ) -> Result<Box<dyn PartitionEvaluator>> {
-        Ok(Box::<RowNumberEvaluator>::default())
-    }
-}
-
-#[derive(Debug, Default)]
-struct RowNumberEvaluator {
-    position: u64,
-}
-
-impl PartitionEvaluator for RowNumberEvaluator {
-    fn is_causal(&self) -> bool {
-        true
-    }
-
-    fn supports_bounded_execution(&self) -> bool {
-        true
-    }
-
-    fn evaluate_all(&mut self, _: &[ArrayRef], num_rows: usize) -> Result<ArrayRef> {
-        Ok(Arc::new(UInt64Array::from_iter_values(1..=num_rows as u64)))
-    }
-
-    fn evaluate(&mut self, _: &[ArrayRef], _: &Range<usize>) -> Result<ScalarValue> {
-        self.position = self.position.checked_add(1).ok_or_else(|| {
-            exec_datafusion_err!("top-down decorrelation row position overflow")
-        })?;
-        Ok(ScalarValue::UInt64(Some(self.position)))
     }
 }

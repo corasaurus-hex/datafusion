@@ -159,11 +159,13 @@ struct DerivedInputScope<'a> {
     schema: &'a DFSchema,
 }
 
+fn unscoped_plan(plan: &LogicalPlan) -> &LogicalPlan {
+    CorrelationScope::from_plan(plan).map_or(plan, |scope| scope.body.as_ref())
+}
+
 impl Unparser<'_> {
     pub fn plan_to_sql(&self, plan: &LogicalPlan) -> Result<ast::Statement> {
-        if CorrelationScope::from_plan(plan).is_some() {
-            return not_impl_err!("Analyze experimental SQL bindings before unparsing");
-        }
+        let plan = unscoped_plan(plan);
         let mut plan = normalize_union_schema(plan)?;
         if !self.dialect.supports_qualify() {
             plan = rewrite_qualify(plan)?;
@@ -1849,9 +1851,12 @@ impl Unparser<'_> {
                 Ok(())
             }
             LogicalPlan::Extension(extension) => {
-                if CorrelationScope::from_plan(plan).is_some() {
-                    return not_impl_err!(
-                        "Analyze experimental SQL bindings before unparsing"
+                if let Some(scope) = CorrelationScope::from_plan(plan) {
+                    return self.select_to_sql_recursively(
+                        &scope.body,
+                        query,
+                        select,
+                        relation,
                     );
                 }
                 let mut query = query.as_mut();
@@ -1916,23 +1921,22 @@ impl Unparser<'_> {
                     internal_err!("Unnest input is not a Projection: {unnest:?}")
                 }
             }
-            LogicalPlan::Subquery(subquery)
-                if find_unnest_node_until_relation(subquery.subquery.as_ref())
-                    .is_some() =>
-            {
-                if self.dialect.unnest_as_table_factor()
-                    || self.dialect.unnest_as_lateral_flatten()
+            LogicalPlan::Subquery(subquery) => {
+                let body = unscoped_plan(&subquery.subquery);
+                let unnest = find_unnest_node_until_relation(body).is_some();
+                if unnest
+                    && (self.dialect.unnest_as_table_factor()
+                        || self.dialect.unnest_as_lateral_flatten())
                 {
-                    self.select_to_sql_recursively(
-                        subquery.subquery.as_ref(),
-                        query,
-                        select,
-                        relation,
-                    )
+                    self.select_to_sql_recursively(body, query, select, relation)
                 } else {
                     self.derive_with_dialect_alias(
-                        "derived_unnest",
-                        subquery.subquery.as_ref(),
+                        if unnest {
+                            "derived_unnest"
+                        } else {
+                            "derived_lateral"
+                        },
+                        body,
                         relation,
                         true,
                         vec![],
@@ -2247,7 +2251,7 @@ impl Unparser<'_> {
     /// Returns true if a plan tree contains an Unnest node, searching
     /// through Projection, Subquery, and SubqueryAlias wrappers.
     fn contains_unnest(plan: &LogicalPlan) -> bool {
-        match plan {
+        match unscoped_plan(plan) {
             LogicalPlan::Unnest(_) => true,
             LogicalPlan::Projection(p) => Self::contains_unnest(&p.input),
             LogicalPlan::Subquery(s) => Self::contains_unnest(&s.subquery),

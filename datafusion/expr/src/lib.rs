@@ -44,6 +44,8 @@ pub mod extension_types;
 pub mod function;
 pub mod physical_planning_context;
 pub mod select_expr;
+#[doc(hidden)]
+pub mod subquery_functions;
 pub mod groups_accumulator {
     pub use datafusion_expr_common::groups_accumulator::*;
 }

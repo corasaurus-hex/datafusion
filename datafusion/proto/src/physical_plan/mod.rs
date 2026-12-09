@@ -7,8 +7,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use arrow::datatypes::Schema;
+use arrow::datatypes::{DataType, Field, Schema};
 use datafusion_catalog::memory::MemorySourceConfig;
 use datafusion_common::{
     DataFusionError, Result, internal_datafusion_err, internal_err, not_impl_err,
@@ -32,6 +33,10 @@ use datafusion_datasource_parquet::file_format::ParquetSink;
 use datafusion_datasource_parquet::source::ParquetSource;
 use datafusion_execution::{FunctionRegistry, TaskContext};
 use datafusion_expr::physical_planning_context::ScalarSubqueryResults;
+use datafusion_expr::subquery_functions::{
+    CheckScalarRows, DecorrelatorRowNumber, QuantifiedOutcomesAggregate,
+    ScalarRowsAggregate,
+};
 use datafusion_expr::{AggregateUDF, HigherOrderUDF, ScalarUDF, WindowUDF};
 use datafusion_functions_table::generate_series;
 use datafusion_physical_expr_common::physical_expr::proto_decode::PhysicalExprDecodeCtx;
@@ -55,6 +60,9 @@ use datafusion_physical_plan::joins::{
     PiecewiseMergeJoinExec, SortMergeJoinExec, SymmetricHashJoinExec,
 };
 use datafusion_physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
+use datafusion_physical_plan::materialized_cte::{
+    MaterializedCteBuffer, MaterializedCteExec, MaterializedCteScanExec,
+};
 use datafusion_physical_plan::memory::LazyMemoryExec;
 use datafusion_physical_plan::placeholder_row::PlaceholderRowExec;
 use datafusion_physical_plan::projection::ProjectionExec;
@@ -82,6 +90,7 @@ use crate::protobuf::{
 };
 
 pub mod from_proto;
+mod materialized_cte;
 pub mod to_proto;
 
 const HUMAN_DISPLAY_ALIAS_PREFIX: &str = "\u{1f}datafusion_human_display_alias_v1:";
@@ -1040,6 +1049,7 @@ pub struct PhysicalPlanDecodeContext<'a> {
     task_ctx: &'a TaskContext,
     codec: &'a dyn PhysicalExtensionCodec,
     scalar_subquery_results: Option<ScalarSubqueryResults>,
+    has_materialized_cte: Option<&'a AtomicBool>,
 }
 
 impl<'a> PhysicalPlanDecodeContext<'a> {
@@ -1049,6 +1059,7 @@ impl<'a> PhysicalPlanDecodeContext<'a> {
             task_ctx,
             codec,
             scalar_subquery_results: None,
+            has_materialized_cte: None,
         }
     }
 
@@ -1075,9 +1086,8 @@ impl<'a> PhysicalPlanDecodeContext<'a> {
         scalar_subquery_results: ScalarSubqueryResults,
     ) -> Self {
         Self {
-            task_ctx: self.task_ctx,
-            codec: self.codec,
             scalar_subquery_results: Some(scalar_subquery_results),
+            ..self.clone()
         }
     }
 }
@@ -1204,6 +1214,20 @@ pub trait PhysicalPlanNodeExt: Sized {
         ctx: &PhysicalPlanDecodeContext<'_>,
         proto_converter: &dyn PhysicalProtoConverterExtension,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        let Some(has_materialized_cte) = ctx.has_materialized_cte else {
+            let has_materialized_cte = AtomicBool::new(false);
+            let scoped = PhysicalPlanDecodeContext {
+                has_materialized_cte: Some(&has_materialized_cte),
+                ..ctx.clone()
+            };
+            let plan =
+                self.try_into_physical_plan_with_context(&scoped, proto_converter)?;
+            return if has_materialized_cte.load(Relaxed) {
+                materialized_cte::bind_scans(plan)
+            } else {
+                Ok(plan)
+            };
+        };
         let plan = self.node().physical_plan_type.as_ref().ok_or_else(|| {
             proto_error(format!(
                 "physical_plan::from_proto() Unsupported physical plan '{:?}'",
@@ -1317,6 +1341,34 @@ pub trait PhysicalPlanNodeExt: Sized {
             }
             PhysicalPlanType::PiecewiseMergeJoin(_) => {
                 PiecewiseMergeJoinExec::try_from_proto(self.node(), &decode_ctx)
+            }
+            PhysicalPlanType::MaterializedCte(cte) => {
+                has_materialized_cte.store(true, Relaxed);
+                let protobuf::MaterializedCteExecNode {
+                    id,
+                    name,
+                    body,
+                    continuation,
+                } = &**cte;
+                let body = body
+                    .as_deref()
+                    .ok_or_else(|| proto_error("Missing materialized CTE body"))?;
+                let continuation = continuation.as_deref().ok_or_else(|| {
+                    proto_error("Missing materialized CTE continuation")
+                })?;
+                let body = proto_converter.proto_to_execution_plan(body, ctx)?;
+                let continuation =
+                    proto_converter.proto_to_execution_plan(continuation, ctx)?;
+                let buffer = Arc::new(MaterializedCteBuffer::new(*id, name));
+                Ok(Arc::new(MaterializedCteExec::new(
+                    body,
+                    continuation,
+                    buffer,
+                )))
+            }
+            PhysicalPlanType::MaterializedCteScan(scan) => {
+                has_materialized_cte.store(true, Relaxed);
+                Ok(Arc::new(MaterializedCteScanExec::try_from_proto(scan)?))
             }
         }
     }
@@ -1603,6 +1655,77 @@ impl PhysicalExtensionCodec for DefaultPhysicalExtensionCodec {
         _proto_converter: &dyn PhysicalProtoConverterExtension,
     ) -> Result<()> {
         not_impl_err!("PhysicalExtensionCodec is not provided")
+    }
+
+    fn try_encode_udf(&self, node: &ScalarUDF, buf: &mut Vec<u8>) -> Result<()> {
+        if let Some(check) = node.inner().downcast_ref::<CheckScalarRows>() {
+            let field: protobuf::Field = check.output_field().as_ref().try_into()?;
+            buf.extend(field.encode_to_vec());
+        }
+        Ok(())
+    }
+
+    fn try_decode_udf(&self, name: &str, buf: &[u8]) -> Result<Arc<ScalarUDF>> {
+        if name != "__df_check_scalar_rows" || buf.is_empty() {
+            return not_impl_err!(
+                "PhysicalExtensionCodec is not provided for scalar function {name}"
+            );
+        }
+        let field =
+            protobuf::Field::decode(buf).map_err(|e| proto_error(e.to_string()))?;
+        Ok(Arc::new(ScalarUDF::from(CheckScalarRows::new(Arc::new(
+            Field::try_from(&field)?,
+        )))))
+    }
+
+    fn try_encode_udaf(&self, node: &AggregateUDF, buf: &mut Vec<u8>) -> Result<()> {
+        if let Some(aggregate) = node.inner().downcast_ref::<ScalarRowsAggregate>() {
+            let data_type: protobuf::ArrowType = aggregate.value_type().try_into()?;
+            buf.extend(data_type.encode_to_vec());
+        } else if node.inner().is::<QuantifiedOutcomesAggregate>() {
+            buf.push(1);
+        }
+        Ok(())
+    }
+
+    fn try_decode_udaf(&self, name: &str, buf: &[u8]) -> Result<Arc<AggregateUDF>> {
+        if name == "__df_quantified_outcomes" && buf == [1] {
+            return Ok(Arc::new(AggregateUDF::from(
+                QuantifiedOutcomesAggregate::default(),
+            )));
+        }
+        if name != "__df_scalar_rows" || buf.is_empty() {
+            return not_impl_err!(
+                "PhysicalExtensionCodec is not provided for aggregate function {name}"
+            );
+        }
+        let data_type =
+            protobuf::ArrowType::decode(buf).map_err(|e| proto_error(e.to_string()))?;
+        Ok(Arc::new(AggregateUDF::from(ScalarRowsAggregate::new(
+            DataType::try_from(&data_type)?,
+        ))))
+    }
+
+    fn try_encode_udwf(&self, node: &WindowUDF, buf: &mut Vec<u8>) -> Result<()> {
+        if node
+            .inner()
+            .downcast_ref::<DecorrelatorRowNumber>()
+            .is_some()
+        {
+            buf.push(1);
+        }
+        Ok(())
+    }
+
+    fn try_decode_udwf(&self, name: &str, buf: &[u8]) -> Result<Arc<WindowUDF>> {
+        if buf != [1] || !matches!(name, "__df_binding_row_number" | "row_number") {
+            return not_impl_err!(
+                "PhysicalExtensionCodec is not provided for window function {name}"
+            );
+        }
+        Ok(Arc::new(WindowUDF::from(DecorrelatorRowNumber::new(
+            name == "row_number",
+        ))))
     }
 }
 

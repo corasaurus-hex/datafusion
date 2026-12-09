@@ -21,7 +21,7 @@ pub async fn from_field_reference(
 }
 
 pub(crate) fn from_substrait_field_reference(
-    consumer: &impl SubstraitConsumer,
+    _consumer: &impl SubstraitConsumer,
     field_ref: &FieldReference,
     input_schema: &DFSchema,
     context: &SubstraitConsumerContext,
@@ -39,9 +39,12 @@ pub(crate) fn from_substrait_field_reference(
                     Some(RootType::RootReference(_)) | None => Ok(Expr::Column(
                         Column::from(input_schema.qualified_field(field_idx)),
                     )),
-                    Some(RootType::OuterReference(outer_ref)) => {
-                        resolve_outer_reference(consumer, outer_ref, field_idx, context)
-                    }
+                    Some(RootType::OuterReference(outer_ref)) => resolve_outer_reference(
+                        outer_ref,
+                        field_idx,
+                        input_schema,
+                        context,
+                    ),
                     Some(RootType::Expression(_)) => not_impl_err!(
                         "Expression root type in field reference is not supported"
                     ),
@@ -59,20 +62,51 @@ pub(crate) fn from_substrait_field_reference(
 }
 
 fn resolve_outer_reference(
-    _consumer: &impl SubstraitConsumer,
     outer_ref: &substrait::proto::expression::field_reference::OuterReference,
     field_idx: usize,
+    input_schema: &DFSchema,
     context: &SubstraitConsumerContext,
 ) -> datafusion::common::Result<Expr> {
     let steps_out = outer_ref.steps_out as usize;
-    let Some(outer_schema) = context.get_outer_schema(steps_out) else {
+    let Some((outer_schema, frame)) = context.outer_scope(steps_out) else {
         return substrait_err!(
             "OuterReference with steps_out={steps_out} \
              but no outer schema is available"
         );
     };
+    if field_idx >= outer_schema.fields().len() {
+        return substrait_err!(
+            "OuterReference field {field_idx} is out of range at depth {steps_out}"
+        );
+    }
     let (qualifier, field) = outer_schema.qualified_field(field_idx);
     let col = Column::from((qualifier, field));
+    // The wire can name a slot that is hidden by an enclosing name, or one
+    // of several slots with the same name. Only keep a name reference if
+    // resolving it can reproduce the original owner and slot.
+    let shadowed = input_schema.has_column(&col)
+        || (1..steps_out).any(|depth| {
+            context
+                .get_outer_schema(depth)
+                .is_some_and(|schema| schema.has_column(&col))
+        });
+    let same_slot = outer_schema
+        .qualified_field_with_name(col.relation.as_ref(), &col.name)
+        .is_ok_and(|(_, named_field)| std::ptr::eq(named_field, field));
+    if shadowed || !same_slot {
+        use datafusion::logical_expr::{BoundOuterReferenceColumn, OuterBinding};
+        return Ok(Expr::BoundOuterReferenceColumn(Arc::new(
+            BoundOuterReferenceColumn {
+                field: Arc::clone(field),
+                column: col,
+                binding: OuterBinding {
+                    frame: *frame,
+                    slot: field_idx,
+                },
+                name_resolves_to_binding: false,
+            },
+        )));
+    }
     Ok(Expr::OuterReferenceColumn(Arc::clone(field), col))
 }
 

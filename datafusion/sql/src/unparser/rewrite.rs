@@ -325,9 +325,9 @@ pub(super) fn subquery_alias_inner_query_and_columns(
     let plan: &LogicalPlan = subquery_alias.input.as_ref();
 
     if let LogicalPlan::Subquery(subquery) = plan {
-        let (inner_projection, Some(column)) =
-            find_unnest_column_alias(subquery.subquery.as_ref())
-        else {
+        let body = datafusion_expr::CorrelationScope::from_plan(&subquery.subquery)
+            .map_or_else(|| subquery.subquery.as_ref(), |scope| scope.body.as_ref());
+        let (inner_projection, Some(column)) = find_unnest_column_alias(body) else {
             return (plan, vec![]);
         };
         return (inner_projection, vec![Ident::new(column)]);

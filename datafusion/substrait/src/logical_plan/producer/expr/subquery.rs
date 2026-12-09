@@ -5,7 +5,7 @@
 use crate::logical_plan::producer::{SubstraitProducer, negate};
 use datafusion::common::{DFSchemaRef, substrait_err};
 use datafusion::logical_expr::expr::{Exists, InSubquery, SetComparison, SetQuantifier};
-use datafusion::logical_expr::{LogicalPlan, Operator, Subquery};
+use datafusion::logical_expr::{CorrelationScope, LogicalPlan, Operator, Subquery};
 use std::sync::Arc;
 use substrait::proto::expression::RexType;
 use substrait::proto::expression::subquery::set_comparison::{ComparisonOp, ReductionOp};
@@ -23,7 +23,9 @@ fn produce_subquery_rel(
     plan: &LogicalPlan,
     outer_schema: &DFSchemaRef,
 ) -> datafusion::common::Result<Box<Rel>> {
-    producer.push_outer_schema(Arc::clone(outer_schema));
+    let scope = CorrelationScope::from_plan(plan);
+    producer.push_outer_scope(Arc::clone(outer_schema), scope);
+    let plan = scope.map_or(plan, |scope| scope.body.as_ref());
     let result = producer.handle_plan(plan);
     producer.pop_outer_schema();
     result

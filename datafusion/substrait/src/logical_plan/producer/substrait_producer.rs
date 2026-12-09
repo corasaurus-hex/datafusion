@@ -26,11 +26,13 @@ use datafusion::logical_expr::expr::{
     SetComparison, WindowFunction,
 };
 use datafusion::logical_expr::{
-    Aggregate, Between, BinaryExpr, Case, Cast, Distinct, EmptyRelation, Expr, Extension,
-    Filter, Join, Like, Limit, LogicalPlan, Projection, Repartition, Sort, SubqueryAlias,
-    TableScan, TryCast, Union, Values, Window, expr,
+    Aggregate, Between, BinaryExpr, BindingFrameId, BoundOuterReferenceColumn, Case,
+    Cast, CorrelationScope, Distinct, EmptyRelation, Expr, Extension, Filter, Join, Like,
+    Limit, LogicalPlan, Projection, Repartition, Sort, SubqueryAlias, TableScan, TryCast,
+    Union, Values, Window, expr,
 };
 use pbjson_types::Any as ProtoAny;
+use std::sync::Arc;
 use substrait::proto::aggregate_rel::Measure;
 use substrait::proto::rel::RelType;
 use substrait::proto::{
@@ -450,6 +452,16 @@ pub trait SubstraitProducer: Send + Sync + Sized {
     /// Push an outer schema onto the stack when entering a subquery.
     fn push_outer_schema(&mut self, _schema: DFSchemaRef) {}
 
+    /// Push the enclosing schema and, when available, its SQL binding frame.
+    #[doc(hidden)]
+    fn push_outer_scope(
+        &mut self,
+        schema: DFSchemaRef,
+        _scope: Option<&CorrelationScope>,
+    ) {
+        self.push_outer_schema(schema);
+    }
+
     /// Pop an outer schema from the stack when leaving a subquery.
     fn pop_outer_schema(&mut self) {}
 
@@ -459,6 +471,18 @@ pub trait SubstraitProducer: Send + Sync + Sized {
     /// exceeds the current nesting depth.
     fn get_outer_schema(&self, _steps_out: usize) -> Option<DFSchemaRef> {
         None
+    }
+
+    /// Resolve a bound reference to its wire depth and field position.
+    #[doc(hidden)]
+    fn resolve_outer_binding(
+        &self,
+        reference: &BoundOuterReferenceColumn,
+    ) -> datafusion::common::Result<(usize, usize)> {
+        substrait_err!(
+            "Outer reference {} has no enclosing binding frame",
+            reference.column
+        )
     }
 
     fn handle_lambda(
@@ -519,7 +543,12 @@ pub struct DefaultSubstraitProducer<'a> {
     extensions: Extensions,
     serializer_registry: &'a dyn SerializerRegistry,
     lambda_producer: DefaultSubstraitLambdaProducer,
-    outer_schemas: Vec<DFSchemaRef>,
+    outer_schemas: Vec<OuterScope>,
+}
+
+struct OuterScope {
+    schema: DFSchemaRef,
+    binding_schema: Option<(BindingFrameId, DFSchemaRef)>,
 }
 
 impl<'a> DefaultSubstraitProducer<'a> {
@@ -585,7 +614,19 @@ impl SubstraitProducer for DefaultSubstraitProducer<'_> {
     }
 
     fn push_outer_schema(&mut self, schema: DFSchemaRef) {
-        self.outer_schemas.push(schema);
+        self.push_outer_scope(schema, None);
+    }
+
+    fn push_outer_scope(
+        &mut self,
+        schema: DFSchemaRef,
+        scope: Option<&CorrelationScope>,
+    ) {
+        self.outer_schemas.push(OuterScope {
+            schema,
+            binding_schema: scope
+                .map(|scope| (scope.id, Arc::clone(&scope.original_schema))),
+        });
     }
 
     fn pop_outer_schema(&mut self) {
@@ -598,7 +639,67 @@ impl SubstraitProducer for DefaultSubstraitProducer<'_> {
         self.outer_schemas
             .len()
             .checked_sub(steps_out)
-            .and_then(|idx| self.outer_schemas.get(idx).cloned())
+            .and_then(|idx| {
+                self.outer_schemas
+                    .get(idx)
+                    .map(|scope| Arc::clone(&scope.schema))
+            })
+    }
+
+    fn resolve_outer_binding(
+        &self,
+        reference: &BoundOuterReferenceColumn,
+    ) -> datafusion::common::Result<(usize, usize)> {
+        let Some((depth, schema, original_schema)) = self
+            .outer_schemas
+            .iter()
+            .rev()
+            .enumerate()
+            .find_map(|(index, scope)| {
+                let (frame, original_schema) = scope.binding_schema.as_ref()?;
+                (*frame == reference.binding.frame).then_some((
+                    index + 1,
+                    &scope.schema,
+                    original_schema,
+                ))
+            })
+        else {
+            return substrait_err!(
+                "Outer reference {} has no enclosing binding frame",
+                reference.column
+            );
+        };
+        let slot = reference.binding.slot;
+        if slot >= original_schema.fields().len()
+            || Column::from(original_schema.qualified_field(slot)) != reference.column
+            || original_schema.field(slot).data_type() != reference.field.data_type()
+        {
+            return substrait_err!(
+                "Outer reference {} does not match its original binding slot {slot}",
+                reference.column
+            );
+        }
+        if schema == original_schema {
+            return Ok((depth, slot));
+        }
+
+        // If the plan changed the layout, only a unique match identifies the
+        // original field. Equal names alone cannot identify a reordered slot.
+        let mut slots = schema.iter().enumerate().filter(|(_, (relation, field))| {
+            *relation == reference.column.relation.as_ref()
+                && field.name() == &reference.column.name
+        });
+        match (slots.next(), slots.next()) {
+            (Some((slot, (_, field))), None)
+                if field.data_type() == reference.field.data_type() =>
+            {
+                Ok((depth, slot))
+            }
+            _ => substrait_err!(
+                "Cannot remap outer reference {} in its enclosing binding frame",
+                reference.column
+            ),
+        }
     }
 
     fn push_lambda_parameters(

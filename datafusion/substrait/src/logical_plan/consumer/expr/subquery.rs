@@ -5,7 +5,7 @@
 use crate::logical_plan::consumer::{SubstraitConsumer, SubstraitConsumerContext};
 use datafusion::common::{DFSchema, Spans, substrait_datafusion_err, substrait_err};
 use datafusion::logical_expr::expr::{Exists, InSubquery, SetComparison, SetQuantifier};
-use datafusion::logical_expr::{Expr, LogicalPlan, Operator, Subquery};
+use datafusion::logical_expr::{CorrelationScope, Expr, LogicalPlan, Operator, Subquery};
 use std::sync::Arc;
 use substrait::proto::Rel;
 use substrait::proto::expression as substrait_expression;
@@ -26,7 +26,19 @@ async fn consume_subquery_rel(
     context: &SubstraitConsumerContext,
 ) -> datafusion::common::Result<LogicalPlan> {
     let child_context = context.with_outer_schema(Arc::new(outer_schema.clone()));
-    consumer.consume_rel(rel, &child_context).await
+    let plan = consumer.consume_rel(rel, &child_context).await?;
+    let (schema, frame) = child_context
+        .outer_scope(1)
+        .expect("the enclosing query was just added");
+    if frame.is_referenced_by(&plan)? {
+        return Ok(CorrelationScope {
+            id: *frame,
+            original_schema: Arc::clone(schema),
+            body: Arc::new(plan),
+        }
+        .into_plan());
+    }
+    Ok(plan)
 }
 
 pub async fn from_subquery(

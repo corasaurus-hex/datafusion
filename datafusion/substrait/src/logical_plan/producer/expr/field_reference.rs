@@ -4,7 +4,7 @@
 
 use crate::logical_plan::producer::SubstraitProducer;
 use datafusion::common::{Column, DFSchemaRef, substrait_err};
-use datafusion::logical_expr::Expr;
+use datafusion::logical_expr::{BoundOuterReferenceColumn, Expr};
 use substrait::proto::Expression;
 use substrait::proto::expression::field_reference::{
     OuterReference, ReferenceType, RootReference, RootType,
@@ -99,6 +99,19 @@ pub fn from_outer_reference_column(
         "Outer reference column '{col}' could not be resolved against any outer \
          query schema. If using a custom SubstraitProducer, ensure it maintains \
          the outer schema stack (push_outer_schema/pop_outer_schema/get_outer_schema)"
+    )
+}
+
+pub(crate) fn from_bound_outer_reference_column(
+    producer: &impl SubstraitProducer,
+    reference: &BoundOuterReferenceColumn,
+) -> datafusion::common::Result<Expression> {
+    let (steps_out, index) = producer.resolve_outer_binding(reference)?;
+    substrait_field_ref_with_root(
+        index,
+        RootType::OuterReference(OuterReference {
+            steps_out: steps_out as u32,
+        }),
     )
 }
 

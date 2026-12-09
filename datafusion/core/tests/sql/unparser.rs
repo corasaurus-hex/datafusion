@@ -33,7 +33,7 @@ use datafusion::datasource::empty::EmptyTable;
 use datafusion::optimizer::{
     OptimizerRule, single_distinct_to_groupby::SingleDistinctToGroupBy,
 };
-use datafusion::prelude::{ParquetReadOptions, SessionContext};
+use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
 use datafusion_catalog::memory::MemorySchemaProvider;
 use datafusion_catalog::{CatalogProvider, MemoryCatalogProvider, SchemaProvider};
 use datafusion_common::Column;
@@ -1118,6 +1118,41 @@ async fn run_roundtrip_tests<F, Fut>(
 async fn test_clickbench_unparser_roundtrip() {
     run_roundtrip_tests("Clickbench", clickbench_queries(), clickbench_test_context)
         .await;
+}
+
+#[tokio::test]
+async fn unparse_enabled_lateral_and_shadowed_subquery() -> Result<()> {
+    let ctx = SessionContext::new_with_config(
+        SessionConfig::new()
+            .set_bool("datafusion.optimizer.enable_top_down_decorrelation", true),
+    );
+    ctx.sql("CREATE TABLE unparse_numbers(k INT) AS VALUES (1), (2), (3)")
+        .await?
+        .collect()
+        .await?;
+    let sql = "SELECT o.k, r.v FROM unparse_numbers AS o
+        CROSS JOIN LATERAL (
+            SELECT o.k + 10 AS v
+            WHERE EXISTS (
+                SELECT 1 FROM unparse_numbers AS o
+                WHERE EXISTS (SELECT 1 WHERE o.k = 3)
+            )
+        ) AS r WHERE o.k < 3 ORDER BY o.k";
+    let raw = ctx.state().create_logical_plan(sql).await?;
+    let sql = plan_to_sql(&raw)?.to_string();
+    let batches = ctx.sql(&sql).await?.collect().await?;
+    datafusion_common::assert_batches_eq!(
+        [
+            "+---+----+",
+            "| k | v  |",
+            "+---+----+",
+            "| 1 | 11 |",
+            "| 2 | 12 |",
+            "+---+----+",
+        ],
+        &batches
+    );
+    Ok(())
 }
 
 #[tokio::test]

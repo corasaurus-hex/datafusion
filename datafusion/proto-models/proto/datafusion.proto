@@ -921,6 +921,8 @@ message PhysicalPlanNode {
     AsOfJoinExecNode as_of_join = 41;
     DataSourceExecNode data_source = 42;
     DataSinkExecNode data_sink = 43;
+    MaterializedCteExecNode materialized_cte = 44;
+    MaterializedCteScanExecNode materialized_cte_scan = 45;
   }
 }
 
@@ -1684,6 +1686,8 @@ message RecursiveQueryNode {
 message CteWorkTableScanNode {
   string name = 1;
   datafusion_common.Schema schema = 2;
+  // The scan qualifier may differ from the runtime work table name.
+  TableReference table_name = 3;
 }
 
 message EmptyTableScanNode {
@@ -1792,6 +1796,27 @@ message BufferExecNode {
 message ScalarSubqueryExecNode {
   PhysicalPlanNode input = 1;
   repeated PhysicalPlanNode subqueries = 2;
+}
+
+message MaterializedCteExecNode {
+  uint64 id = 1;
+  string name = 2;
+  PhysicalPlanNode body = 3;
+  PhysicalPlanNode continuation = 4;
+}
+
+message MaterializedCteScanExecNode {
+  message Projection {
+    repeated uint64 indices = 1;
+  }
+
+  uint64 id = 1;
+  string name = 2;
+  datafusion_common.Schema schema = 3;
+  uint64 partitions = 4;
+  // A present, empty projection preserves rows with zero columns.
+  Projection projection = 5;
+  datafusion_common.Statistics statistics = 6;
 }
 
 message PhysicalScalarSubqueryExprNode {

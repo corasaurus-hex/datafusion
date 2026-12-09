@@ -624,6 +624,27 @@ impl ExecutionPlan for MaterializedCteExec {
         CardinalityEffect::Equal
     }
 
+    #[cfg(feature = "proto")]
+    fn try_to_proto(
+        &self,
+        ctx: &crate::proto::ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<datafusion_proto_models::protobuf::PhysicalPlanNode>> {
+        use datafusion_proto_models::protobuf::{
+            MaterializedCteExecNode, PhysicalPlanNode,
+            physical_plan_node::PhysicalPlanType,
+        };
+        Ok(Some(PhysicalPlanNode {
+            physical_plan_type: Some(PhysicalPlanType::MaterializedCte(Box::new(
+                MaterializedCteExecNode {
+                    id: self.buffer.id,
+                    name: self.buffer.name.clone(),
+                    body: Some(Box::new(ctx.encode_child(&self.body)?)),
+                    continuation: Some(Box::new(ctx.encode_child(&self.continuation)?)),
+                },
+            ))),
+        }))
+    }
+
     /// The output is the output of the continuation, so parent filters go to
     /// the continuation only. The body is shared by every scan and must not
     /// be filtered for one consumer.
@@ -675,6 +696,66 @@ pub struct MaterializedCteScanExec {
 }
 
 impl MaterializedCteScanExec {
+    /// Reconstruct the scan before binding it to its producer.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[cfg(feature = "proto")]
+    #[doc(hidden)]
+    pub fn try_from_proto(
+        node: &datafusion_proto_models::protobuf::MaterializedCteScanExecNode,
+    ) -> Result<Self> {
+        use datafusion_common::internal_datafusion_err;
+        use datafusion_proto_models::protobuf::MaterializedCteScanExecNode;
+
+        let MaterializedCteScanExecNode {
+            id,
+            name,
+            schema,
+            partitions,
+            projection,
+            statistics,
+        } = node;
+        let schema = schema.as_ref().ok_or_else(|| {
+            internal_datafusion_err!("Missing materialized CTE scan schema")
+        })?;
+        let partitions = usize::try_from(*partitions)
+            .ok()
+            .filter(|&count| count > 0)
+            .ok_or_else(|| {
+                internal_datafusion_err!("Invalid materialized CTE scan partition count")
+            })?;
+        let mut scan =
+            Self::new(*id, name, Arc::new(Schema::try_from(schema)?), partitions);
+        if let Some(projection) = projection {
+            let indices = projection
+                .indices
+                .iter()
+                .map(|&index| {
+                    usize::try_from(index).map_err(|_| {
+                        internal_datafusion_err!(
+                            "Invalid materialized CTE scan projection index"
+                        )
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            scan = scan.with_body_projection(indices)?;
+        }
+        if let Some(statistics) = statistics {
+            let statistics = Statistics::try_from(statistics)?;
+            if statistics.column_statistics.len() != scan.schema.fields().len() {
+                return internal_err!(
+                    "Materialized CTE scan statistics do not match its schema"
+                );
+            }
+            scan.statistics = Some(Arc::new(statistics));
+        }
+        Ok(scan)
+    }
+
     /// Create a scan that is not yet bound to a buffer. See [`Self::bind`].
     ///
     /// The scan outputs all the columns of the body, which must have the
@@ -925,6 +1006,32 @@ impl ExecutionPlan for MaterializedCteScanExec {
 
     fn metrics(&self) -> Option<MetricsSet> {
         Some(self.metrics.clone_inner())
+    }
+
+    #[cfg(feature = "proto")]
+    fn try_to_proto(
+        &self,
+        _: &crate::proto::ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<datafusion_proto_models::protobuf::PhysicalPlanNode>> {
+        use datafusion_proto_models::protobuf::{
+            MaterializedCteScanExecNode, PhysicalPlanNode,
+            materialized_cte_scan_exec_node::Projection,
+            physical_plan_node::PhysicalPlanType,
+        };
+        Ok(Some(PhysicalPlanNode {
+            physical_plan_type: Some(PhysicalPlanType::MaterializedCteScan(
+                MaterializedCteScanExecNode {
+                    id: self.id,
+                    name: self.name.clone(),
+                    schema: Some(self.schema.as_ref().try_into()?),
+                    partitions: self.cache.partitioning.partition_count() as u64,
+                    projection: self.projection.as_ref().map(|indices| Projection {
+                        indices: indices.iter().map(|&index| index as u64).collect(),
+                    }),
+                    statistics: self.statistics.as_deref().map(Into::into),
+                },
+            )),
+        }))
     }
 
     /// Returns the statistics that the planner copied from the CTE body.

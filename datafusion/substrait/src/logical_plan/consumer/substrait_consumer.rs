@@ -23,7 +23,7 @@ use datafusion::common::{
 };
 use datafusion::execution::{FunctionRegistry, SessionState};
 use datafusion::logical_expr::expr::LambdaVariable;
-use datafusion::logical_expr::{Expr, Extension, LogicalPlan};
+use datafusion::logical_expr::{BindingFrameId, Expr, Extension, LogicalPlan};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use substrait::proto::expression as substrait_expression;
@@ -580,11 +580,15 @@ impl SubstraitConsumer for DefaultSubstraitConsumer<'_> {
     async fn consume_extension_leaf(
         &self,
         rel: &ExtensionLeafRel,
-        _context: &SubstraitConsumerContext,
+        context: &SubstraitConsumerContext,
     ) -> datafusion::common::Result<LogicalPlan> {
         let Some(ext_detail) = &rel.detail else {
             return substrait_err!("Unexpected empty detail in ExtensionLeafRel");
         };
+        use crate::logical_plan::materialized_cte::{SCAN_URL, consume_scan};
+        if ext_detail.type_url == SCAN_URL {
+            return consume_scan(&ext_detail.value, context);
+        }
         let plan = self
             .state
             .serializer_registry()
@@ -622,6 +626,10 @@ impl SubstraitConsumer for DefaultSubstraitConsumer<'_> {
         let Some(ext_detail) = &rel.detail else {
             return substrait_err!("Unexpected empty detail in ExtensionMultiRel");
         };
+        use crate::logical_plan::materialized_cte::{CTE_URL, consume_cte};
+        if ext_detail.type_url == CTE_URL {
+            return consume_cte(self, &ext_detail.value, &rel.inputs, context).await;
+        }
         let plan = self
             .state
             .serializer_registry()
@@ -643,7 +651,7 @@ impl SubstraitConsumer for DefaultSubstraitConsumer<'_> {
 /// cancellation. Independent inputs may borrow the same context concurrently.
 #[derive(Debug, Clone, Default)]
 pub struct SubstraitConsumerContext {
-    outer_schemas: Vec<Arc<DFSchema>>,
+    outer_schemas: Vec<(Arc<DFSchema>, BindingFrameId)>,
     lambda_parameters: VecDeque<Vec<FieldRef>>,
     next_lambda_parameter: usize,
     extensions: ContextExtensions,
@@ -671,20 +679,27 @@ impl SubstraitConsumerContext {
     /// Derives a child scope whose immediately enclosing query has `schema`.
     pub fn with_outer_schema(&self, schema: Arc<DFSchema>) -> Self {
         let mut child = self.clone();
-        child.outer_schemas.push(schema);
+        child
+            .outer_schemas
+            .push((schema, BindingFrameId::allocate()));
         child
     }
 
     /// Returns the enclosing query schema; one means the immediate parent.
     /// Zero or a depth beyond the enclosing queries returns `None`.
     pub fn get_outer_schema(&self, steps_out: usize) -> Option<Arc<DFSchema>> {
-        if steps_out == 0 {
-            return None;
-        }
+        self.outer_scope(steps_out)
+            .map(|(schema, _)| Arc::clone(schema))
+    }
+
+    pub(crate) fn outer_scope(
+        &self,
+        steps_out: usize,
+    ) -> Option<&(Arc<DFSchema>, BindingFrameId)> {
         self.outer_schemas
             .len()
             .checked_sub(steps_out)
-            .map(|index| Arc::clone(&self.outer_schemas[index]))
+            .and_then(|index| self.outer_schemas.get(index))
     }
 
     /// Derives a child lambda scope and returns its assigned parameter names.

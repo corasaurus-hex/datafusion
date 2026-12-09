@@ -321,7 +321,7 @@ async fn replanning_bound_sql_with_experiment_disabled() -> Result<()> {
 }
 
 #[tokio::test]
-async fn raw_sql_unparse_requires_analysis_of_bound_captures() -> Result<()> {
+async fn raw_sql_unparse_preserves_bound_captures() -> Result<()> {
     use datafusion::sql::unparser::plan_to_sql;
 
     let mut config = SessionConfig::new();
@@ -331,21 +331,16 @@ async fn raw_sql_unparse_requires_analysis_of_bound_captures() -> Result<()> {
         .await?
         .collect()
         .await?;
-    let (_, plan) = ctx
-        .sql(
+    let plan = ctx
+        .state()
+        .create_logical_plan(
             "SELECT o.k FROM bound_keys o WHERE EXISTS (
-        SELECT 1 FROM bound_keys i WHERE i.k = o.k
+        SELECT 1 FROM bound_keys i WHERE i.k = o.k AND i.k > 1
     )",
         )
-        .await?
-        .into_parts();
-    let error = plan_to_sql(&plan).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("Analyze experimental SQL bindings before unparsing"),
-        "{error}"
-    );
+        .await?;
+    let sql = plan_to_sql(&plan)?.to_string();
+    assert_row_bag(query_rows(&ctx, &sql, &[]).await?, &[vec![2_i32.into()]]);
     Ok(())
 }
 

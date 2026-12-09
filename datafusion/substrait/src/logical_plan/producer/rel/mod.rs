@@ -63,10 +63,10 @@ pub fn to_substrait_rel(
             not_impl_err!("Unsupported plan type: {plan:?}")?
         }
         LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(plan)) => {
-            not_impl_err!("Substrait MATERIALIZED CTE is not supported: {plan:?}")?
+            crate::logical_plan::materialized_cte::produce_cte(producer, plan)
         }
         LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(plan)) => {
-            not_impl_err!("Substrait MATERIALIZED CTE is not supported: {plan:?}")?
+            Ok(crate::logical_plan::materialized_cte::produce_scan(plan))
         }
     }
 }

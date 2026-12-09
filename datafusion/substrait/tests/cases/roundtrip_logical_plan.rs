@@ -1029,23 +1029,33 @@ async fn roundtrip_non_equi_join() -> Result<()> {
 
 #[tokio::test]
 async fn roundtrip_exists_filter() -> Result<()> {
-    let plan = generate_plan_from_sql(
-        "SELECT b FROM data d1 WHERE EXISTS (SELECT * FROM data2 d2 WHERE d2.a = d1.a AND d2.e != d1.e)",
-        false,
-        true,
-    )
-    .await?;
+    let sql = "SELECT b FROM data d1 WHERE EXISTS (SELECT * FROM data2 d2 WHERE d2.a = d1.a AND d2.e != d1.e)";
+    let ctx = create_context().await?;
+    let plan = generate_plan_from_sql_with_ctx(sql, false, true, &ctx).await?;
 
-    assert_snapshot!(
-    plan,
-    @r"
-    Projection: data.b
-      LeftSemi Join: data.a = data2.a Filter: data2.e != CAST(data.e AS Int64)
-        TableScan: data projection=[a, b, e]
-        TableScan: data2 projection=[a, e]
-    "
-            );
-    Ok(())
+    if ctx
+        .state()
+        .config_options()
+        .optimizer
+        .enable_top_down_decorrelation
+    {
+        assert_snapshot!(plan, @r"
+        Projection: data.b
+          Filter: data2.mark IS TRUE
+            Projection: data.b, data2.mark
+              LeftMark Join: data.a = data2.a Filter: data2.e != CAST(data.e AS Int64)
+                TableScan: data projection=[a, b, e]
+                TableScan: data2 projection=[a, e]
+        ");
+    } else {
+        assert_snapshot!(plan, @r"
+        Projection: data.b
+          LeftSemi Join: data.a = data2.a Filter: data2.e != CAST(data.e AS Int64)
+            TableScan: data projection=[a, b, e]
+            TableScan: data2 projection=[a, e]
+        ");
+    }
+    assert_imported_rows(&ctx, sql, plan).await
 }
 
 // assemble logical plan manually to ensure SetComparison expr is present (not rewrite away)
@@ -1348,23 +1358,174 @@ async fn roundtrip_correlated_subquery_shadowed_outer_column() -> Result<()> {
 }
 
 #[tokio::test]
-async fn roundtrip_not_exists_filter_left_anti_join() -> Result<()> {
-    let plan = generate_plan_from_sql(
-        "SELECT ba.isbn, ba.author FROM book_author ba WHERE NOT EXISTS (SELECT 1 FROM book b WHERE b.isbn = ba.isbn)",
-        false,
-        true,
-    )
-    .await?;
+async fn bound_reference_keeps_duplicate_slot() -> Result<()> {
+    use datafusion::common::{Column, TableReference};
+    use datafusion::logical_expr::{
+        BindingFrameId, BoundOuterReferenceColumn, CorrelationScope, OuterBinding,
+    };
 
-    assert_snapshot!(
-    plan,
-    @r"
-    LeftAnti Join: book_author.isbn = book.isbn
-      TableScan: book_author projection=[isbn, author]
-      TableScan: book projection=[isbn]
-    "
-            );
+    let ctx = SessionContext::new_with_config(
+        SessionConfig::new()
+            .set_bool("datafusion.optimizer.enable_top_down_decorrelation", true),
+    );
+    let field = Arc::new(Field::new("k", DataType::Int32, false));
+    let schema = Arc::new(
+        DFSchema::new_with_metadata(
+            vec![
+                (Some(TableReference::bare("first")), Arc::clone(&field)),
+                (Some(TableReference::bare("second")), Arc::clone(&field)),
+            ],
+            std::collections::HashMap::new(),
+        )?
+        .with_field_specific_qualified_schema(vec![None, None])?,
+    );
+    let outer = LogicalPlan::Values(Values {
+        schema: Arc::clone(&schema),
+        values: vec![vec![lit(1_i32), lit(2_i32)]],
+    });
+    let frame = BindingFrameId::allocate();
+    let reference =
+        Expr::BoundOuterReferenceColumn(Arc::new(BoundOuterReferenceColumn {
+            column: Column::new_unqualified("k"),
+            binding: OuterBinding { frame, slot: 1 },
+            field,
+            name_resolves_to_binding: false,
+        }));
+    let inner = LogicalPlanBuilder::empty(true)
+        .project([reference.clone()])?
+        .build()?;
+    let subquery = Expr::ScalarSubquery(Subquery {
+        subquery: Arc::new(
+            CorrelationScope {
+                id: frame,
+                original_schema: schema,
+                body: Arc::new(inner),
+            }
+            .into_plan(),
+        ),
+        outer_ref_columns: vec![reference],
+        spans: Spans::new(),
+    });
+    let plan = LogicalPlanBuilder::from(outer)
+        .project([subquery.alias("captured")])?
+        .build()?;
+    let wire = to_substrait_plan(&plan, &ctx.state())?;
+    assert_eq!(outer_references(&wire), vec![(1, 1)]);
     Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_substrait_keeps_binding_after_aliases_are_erased() -> Result<()> {
+    let ctx = SessionContext::new_with_config(
+        SessionConfig::new()
+            .set_bool("datafusion.optimizer.enable_top_down_decorrelation", true),
+    );
+    ctx.sql("CREATE TABLE numbers AS VALUES (1), (2)")
+        .await?
+        .collect()
+        .await?;
+    for (predicate, depth) in [
+        ("o.column1 = 2", 1),
+        ("EXISTS (SELECT 1 WHERE o.column1 = 2)", 2),
+    ] {
+        let sql = format!(
+            "SELECT o.column1 FROM numbers o WHERE EXISTS (
+                SELECT 1 FROM numbers m WHERE {predicate}
+            )"
+        );
+        let raw = ctx.state().create_logical_plan(&sql).await?;
+        let wire = to_substrait_plan(&raw, &ctx.state())?;
+        assert_eq!(outer_references(&wire), vec![(depth, 0)]);
+        let imported = from_substrait_plan(&ctx.state(), &wire).await?;
+        let wire_again = to_substrait_plan(&imported, &ctx.state())?;
+        assert_eq!(outer_references(&wire_again), vec![(depth, 0)]);
+        let error = datafusion::sql::unparser::plan_to_sql(&imported).unwrap_err();
+        datafusion::common::assert_contains!(
+            error.to_string(),
+            "cannot identify its binding in SQL"
+        );
+        let rows = ctx.execute_logical_plan(imported).await?.collect().await?;
+        datafusion::assert_batches_eq!(
+            [
+                "+---------+",
+                "| column1 |",
+                "+---------+",
+                "| 2       |",
+                "+---------+"
+            ],
+            &rows
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_not_exists_filter_left_anti_join() -> Result<()> {
+    let sql = "SELECT ba.isbn, ba.author FROM book_author ba WHERE NOT EXISTS (SELECT 1 FROM book b WHERE b.isbn = ba.isbn)";
+    let ctx = create_context().await?;
+    let plan = generate_plan_from_sql_with_ctx(sql, false, true, &ctx).await?;
+
+    if ctx
+        .state()
+        .config_options()
+        .optimizer
+        .enable_top_down_decorrelation
+    {
+        assert_snapshot!(plan, @r"
+        Projection: book_author.isbn, book_author.author
+          Filter: NOT book.mark IS TRUE
+            LeftMark Join: book_author.isbn = book.isbn
+              TableScan: book_author projection=[isbn, author]
+              TableScan: book projection=[isbn]
+        ");
+    } else {
+        assert_snapshot!(plan, @r"
+        LeftAnti Join: book_author.isbn = book.isbn
+          TableScan: book_author projection=[isbn, author]
+          TableScan: book projection=[isbn]
+        ");
+    }
+    assert_imported_rows(&ctx, sql, plan).await
+}
+
+async fn assert_imported_rows(
+    ctx: &SessionContext,
+    sql: &str,
+    imported: LogicalPlan,
+) -> Result<()> {
+    use datafusion::arrow::util::pretty::pretty_format_batches;
+    let expected = ctx.sql(sql).await?.collect().await?;
+    let actual = ctx.execute_logical_plan(imported).await?.collect().await?;
+    let expected = pretty_format_batches(&expected)?.to_string();
+    let lines = expected.lines().collect::<Vec<_>>();
+    datafusion::assert_batches_sorted_eq!(lines, &actual);
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_optimized_materialized_binding() -> Result<()> {
+    let ctx = SessionContext::new_with_config(
+        SessionConfig::new()
+            .set_bool("datafusion.optimizer.enable_top_down_decorrelation", true),
+    );
+    ctx.sql("SET datafusion.sql_parser.dialect = 'PostgreSQL'")
+        .await?;
+    ctx.sql("CREATE TABLE cte_numbers(k INT) AS VALUES (1), (2), (3)")
+        .await?
+        .collect()
+        .await?;
+    let sql = "WITH c AS MATERIALIZED (SELECT k, k + 10 AS v FROM cte_numbers),
+        d AS MATERIALIZED (SELECT v FROM c WHERE k < 3)
+        SELECT c.k, d.v FROM c JOIN d ON c.v = d.v ORDER BY c.k";
+    let plan = ctx.sql(sql).await?.into_optimized_plan()?;
+    assert!(
+        plan.display_indent()
+            .to_string()
+            .contains("MaterializedCteScan")
+    );
+    let proto = to_substrait_plan(&plan, &ctx.state())?;
+    let imported = from_substrait_plan(&ctx.state(), &proto).await?;
+    assert_imported_rows(&ctx, sql, imported).await
 }
 
 #[tokio::test]
