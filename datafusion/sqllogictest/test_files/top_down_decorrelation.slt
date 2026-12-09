@@ -1260,6 +1260,23 @@ query error top-down decorrelation of a volatile quantified comparison subquery
 SELECT o.v = ANY (SELECT CAST(random() AS INT) FROM quantified_values i WHERE i.k = o.k)
 FROM quantified_probes o;
 
+query IBB rowsort
+WITH items(k) AS (VALUES (1), (2), (2))
+SELECT o.id,
+    CASE WHEN o.needed THEN (SELECT random() >= 0.0 FROM items i WHERE i.k = o.k)
+         ELSE false END,
+    CASE WHEN o.needed THEN 100::INT > ALL (
+        SELECT CAST(10 * random() AS INT) FROM items i WHERE i.k = o.k)
+         ELSE false END
+FROM (VALUES (1, 1, true), (2, 1, true), (3, 2, false), (4, 2, NULL), (5, 3, true))
+    o(id, k, needed);
+----
+1 true true
+2 true true
+3 false false
+4 false false
+5 NULL true
+
 query B rowsort
 SELECT CASE WHEN o.id < 0 THEN o.v IN (
     SELECT 1 / (i.v - i.v) FROM quantified_values i WHERE i.k = o.k

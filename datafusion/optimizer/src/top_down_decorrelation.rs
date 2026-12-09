@@ -189,6 +189,7 @@ struct SubqueryGuard {
     predicate: Expr,
     column: Column,
     outer_references: OuterReferences,
+    per_occurrence: bool,
 }
 
 #[derive(Debug)]
@@ -468,7 +469,11 @@ impl Lowerer {
                 self.check_dependent_body(
                     &body,
                     "LATERAL",
-                    !right.free_bindings.is_empty(),
+                    if right.free_bindings.is_empty() {
+                        ctes::DependentBodyCheck::SetOperations
+                    } else {
+                        ctes::DependentBodyCheck::Deterministic
+                    },
                 )?;
             }
             return Ok(LoweredPlan::dependent_join(
@@ -1511,7 +1516,8 @@ impl Rewriter {
             return Ok(plan);
         }
 
-        let mut use_occurrences = false;
+        let mut use_occurrences =
+            guard.as_ref().is_some_and(|guard| guard.per_occurrence);
         for field in subquery.free_bindings.values() {
             if supports_occurrence_capture(field.data_type()) {
                 use_occurrences = true;

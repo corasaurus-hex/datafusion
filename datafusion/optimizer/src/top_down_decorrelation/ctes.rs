@@ -68,7 +68,11 @@ impl Lowerer {
 
         let body = self.plan(cte.body())?;
         if !body.free_bindings.is_empty() {
-            self.check_dependent_body(cte.body(), "MATERIALIZED CTE", true)?;
+            self.check_dependent_body(
+                cte.body(),
+                "MATERIALIZED CTE",
+                DependentBodyCheck::Deterministic,
+            )?;
         }
         self.materialized_ctes.insert(
             cte.id(),
@@ -102,18 +106,30 @@ impl Lowerer {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum DependentBodyCheck {
+    SetOperations,
+    Deterministic,
+    TerminalProjection,
+}
+
 impl Lowerer {
     pub(super) fn check_dependent_body(
         &self,
         plan: &LogicalPlan,
         consumer: &str,
-        check_determinism: bool,
-    ) -> Result<()> {
-        let mut pending = vec![(plan, check_determinism)];
+        check: DependentBodyCheck,
+    ) -> Result<bool> {
+        let terminal_projection = matches!(check, DependentBodyCheck::TerminalProjection)
+            && matches!(plan, LogicalPlan::Projection(_));
+        let mut volatile_projection = false;
+        let mut pending = vec![(plan, check)];
         let mut visited = BTreeSet::new();
-        while let Some((plan, check_determinism)) = pending.pop() {
-            plan.apply_with_subqueries(|plan| {
-                if let LogicalPlan::Join(join) = plan
+        while let Some((root, check)) = pending.pop() {
+            root.apply_with_subqueries(|node| {
+                let is_terminal_projection =
+                    terminal_projection && std::ptr::eq(node, plan);
+                if let LogicalPlan::Join(join) = node
                     && sets::is_set_membership_shape(join)
                 {
                     sets::check_set_membership(join)?;
@@ -121,33 +137,37 @@ impl Lowerer {
                 // A lexically enclosing producer is absent from this subtree.
                 // Validate its set operations without reclassifying its evaluation scope.
                 if let LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(scan)) =
-                    plan
+                    node
                     && let Some(cte) = self.materialized_ctes.get(&scan.id())
                     && visited.insert(scan.id())
                 {
-                    pending.push((cte.plan.as_ref(), false));
+                    pending.push((cte.plan.as_ref(), DependentBodyCheck::SetOperations));
                 }
-                if !check_determinism {
+                if matches!(check, DependentBodyCheck::SetOperations) {
                     return Ok(TreeNodeRecursion::Continue);
                 }
-                if matches!(plan, LogicalPlan::Extension(_))
-                    && CorrelationScope::from_plan(plan).is_none()
+                if matches!(node, LogicalPlan::Extension(_))
+                    && CorrelationScope::from_plan(node).is_none()
                 {
                     return not_impl_err!(
                         "top-down decorrelation of an extension in {consumer}"
                     );
                 }
-                plan.apply_expressions(|expr| {
+                node.apply_expressions(|expr| {
                     if expr.is_volatile() {
-                        return not_impl_err!(
-                            "top-down decorrelation of a volatile {consumer} subquery"
-                        );
+                        if is_terminal_projection {
+                            volatile_projection = true;
+                        } else {
+                            return not_impl_err!(
+                                "top-down decorrelation of a volatile {consumer} subquery"
+                            );
+                        }
                     }
                     Ok(TreeNodeRecursion::Continue)
                 })
             })?;
         }
-        Ok(())
+        Ok(volatile_projection)
     }
 }
 

@@ -19,6 +19,7 @@ use datafusion_expr::{
     when,
 };
 
+use super::ctes::DependentBodyCheck;
 use super::pull_up_correlated_predicates::{
     case_guard_is_total, subquery_body_is_total, subquery_operand_is_total,
 };
@@ -321,12 +322,31 @@ impl Lowerer {
                             .is_ok_and(|ty| field.data_type() == &ty)
                 })
         });
-        let eager =
-            body_is_total && probe_is_total && !matches!(expr, Expr::ScalarSubquery(_));
+        let check = if matches!(demand, Demand::Selected(_))
+            && !matches!(expr, Expr::Exists(_))
+            && !inner.free_bindings.is_empty()
+        {
+            DependentBodyCheck::TerminalProjection
+        } else {
+            DependentBodyCheck::Deterministic
+        };
+        let volatile_projection = self.check_dependent_body(body, consumer, check)?;
+        let eager = body_is_total
+            && probe_is_total
+            && !matches!(expr, Expr::ScalarSubquery(_))
+            && !volatile_projection;
         let predicate = match demand {
             Demand::All => None,
             Demand::Unknown if eager => None,
             Demand::Selected(_) if eager => None,
+            Demand::Selected(predicate) if volatile_projection => {
+                if !inner.protect_volatile_projection()? {
+                    return not_impl_err!(
+                        "top-down decorrelation of a volatile {consumer} subquery without a protected projection"
+                    );
+                }
+                Some(predicate)
+            }
             Demand::Selected(predicate)
                 if body_is_total
                     || (!inner.free_bindings.is_empty()
@@ -340,7 +360,6 @@ impl Lowerer {
                 );
             }
         };
-        self.check_dependent_body(body, consumer, true)?;
         let (dependent_consumer, replacement, output, mut free_bindings) = match expr {
             Expr::Exists(exists) => {
                 let column = self.new_result_column(outer.schema(), "exists");
@@ -409,6 +428,7 @@ impl Lowerer {
                 predicate,
                 column,
                 outer_references,
+                per_occurrence: volatile_projection,
             }))
         } else {
             None

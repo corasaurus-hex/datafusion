@@ -18,6 +18,27 @@ pub(super) enum EvaluationBoundary {
 }
 
 impl LoweredPlan {
+    pub(super) fn protect_volatile_projection(&mut self) -> Result<bool> {
+        let PlanNode::Operator(operator) = &mut self.node else {
+            return Ok(false);
+        };
+        let (LogicalPlan::Projection(projection), [input]) =
+            (&operator.plan, operator.inputs.as_mut_slice())
+        else {
+            return Ok(false);
+        };
+        for expr in &projection.expr {
+            if !supports_protected_expression(expr, true)? {
+                return Ok(false);
+            }
+        }
+        if input.protect_after_binding_filter()? != Some(true) {
+            return Ok(false);
+        }
+        operator.evaluation_boundary = Some(EvaluationBoundary::ProjectionInput);
+        Ok(true)
+    }
+
     pub(super) fn protect_fallible_evaluation(&mut self) -> Result<bool> {
         Ok(self.protect_after_binding_filter()?.is_some())
     }
@@ -44,7 +65,7 @@ impl LoweredPlan {
                 let conjuncts = split_conjunction(&filter.predicate);
                 let mut total_prefix = 0;
                 for (index, conjunct) in conjuncts.iter().enumerate() {
-                    if !supports_protected_expression(conjunct)? {
+                    if !supports_protected_expression(conjunct, false)? {
                         return Ok(None);
                     }
                     if subquery_expr_is_total(conjunct, filter.input.schema()) {
@@ -69,7 +90,7 @@ impl LoweredPlan {
             }
             LogicalPlan::Projection(projection) => {
                 for expr in &projection.expr {
-                    if !supports_protected_expression(expr)? {
+                    if !supports_protected_expression(expr, false)? {
                         return Ok(None);
                     }
                     if !subquery_expr_is_total(expr, projection.input.schema()) {
@@ -105,8 +126,11 @@ impl LoweredPlan {
     }
 }
 
-fn supports_protected_expression(expr: &Expr) -> Result<bool> {
+fn supports_protected_expression(expr: &Expr, allow_scalar_calls: bool) -> Result<bool> {
     Ok(!expr.exists(|part| {
+        if allow_scalar_calls && matches!(part, Expr::ScalarFunction(_)) {
+            return Ok(false);
+        }
         Ok(!matches!(
             part,
             Expr::Alias(_)

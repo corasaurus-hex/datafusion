@@ -1038,14 +1038,125 @@ async fn occurrence_keys_preserve_capture_bits_across_partitions() -> Result<()>
 #[tokio::test]
 async fn volatile_consumer_counts_each_demanded_occurrence() -> Result<()> {
     let ctx = demand_context().await?;
+    let (calls, invocations) = register_count_evaluation(&ctx);
+    let guard_calls = Arc::new(AtomicUsize::new(0));
+    let guard_count = Arc::clone(&guard_calls);
+    ctx.register_udf(create_udf(
+        "count_guard",
+        vec![DataType::Boolean],
+        DataType::Boolean,
+        Volatility::Volatile,
+        Arc::new(move |args| {
+            let rows = match &args[0] {
+                ColumnarValue::Scalar(_) => 1,
+                ColumnarValue::Array(array) => array.len(),
+            };
+            guard_count.fetch_add(rows, Ordering::Relaxed);
+            Ok(args[0].clone())
+        }),
+    ));
+    let inner = "SELECT count_evaluation(i.v) FROM scalar_rows i WHERE i.k = $1";
+    let expected = demanded_scalar(&ctx, &format!("SELECT ({inner})")).await?;
+    assert_eq!(calls.swap(0, Ordering::Relaxed), 2);
+
+    let query = format!(
+        "SELECT o.id, CASE WHEN count_guard(o.needed) THEN ({}) ELSE 99::INT END AS result
+         FROM demands o",
+        inner.replace("$1", "o.k")
+    );
+    for (partitions, batch_size) in [(1, 4), (4, 1)] {
+        query_rows(
+            &ctx,
+            &format!("SET datafusion.execution.target_partitions = {partitions}"),
+            &[],
+        )
+        .await?;
+        query_rows(
+            &ctx,
+            &format!("SET datafusion.execution.batch_size = {batch_size}"),
+            &[],
+        )
+        .await?;
+        assert_row_bag(query_rows(&ctx, &query, &[]).await?, &expected);
+        assert_eq!(guard_calls.swap(0, Ordering::Relaxed), expected.len());
+        assert_eq!(calls.swap(0, Ordering::Relaxed), 2);
+    }
+
+    for (predicate, expected_calls) in [
+        ("o.id IN (2, 4, 5)", 0),
+        ("o.id = 3", 0),
+        ("o.id IN (1, 3, 5)", 1),
+    ] {
+        invocations.store(0, Ordering::Relaxed);
+        query_rows(&ctx, &format!("{query} WHERE {predicate}"), &[]).await?;
+        assert_eq!(calls.swap(0, Ordering::Relaxed), expected_calls);
+        if expected_calls == 0 {
+            assert_eq!(invocations.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    let unused = format!("SELECT id FROM ({query}) q");
+    guard_calls.store(0, Ordering::Relaxed);
+    invocations.store(0, Ordering::Relaxed);
+    query_rows(&ctx, &unused, &[]).await?;
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert_eq!(guard_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(invocations.load(Ordering::Relaxed), 0);
+
+    let plans = query_rows(&ctx, &format!("EXPLAIN VERBOSE {query}"), &[]).await?;
+    let physical = plans
+        .iter()
+        .find(|row| row[0] == ScalarValue::from("physical_plan"))
+        .expect("the volatile scalar has a physical plan")[1]
+        .to_string();
+    assert!(
+        physical.lines().collect::<Vec<_>>().windows(2).any(|pair| {
+            pair[0].contains("ProjectionExec:")
+                && pair[0].contains("count_evaluation(")
+                && pair[1].contains("MaterializedCteScanExec: name=__df_exists_matched")
+        }),
+        "{physical}"
+    );
+    assert_eq!(
+        physical
+            .lines()
+            .filter(|line| line.contains("WindowAggExec:") && line.contains("occurrence"))
+            .count(),
+        1,
+        "{physical}"
+    );
+
+    let demanded_duplicates = query.replace("count_guard(o.needed)", "o.id = 2");
+    let error = query_rows(&ctx, &demanded_duplicates, &[])
+        .await
+        .unwrap_err();
+    assert_eq!(failure_kind(&error), Some(FailureKind::Cardinality));
+
+    let unsupported = format!(
+        "SELECT coalesce(o.id, ({})) FROM demands o",
+        inner.replace("$1", "o.k")
+    );
+    assert_unsupported(
+        &query_rows(&ctx, &unsupported, &[]).await.unwrap_err(),
+        "volatile scalar",
+    );
+    Ok(())
+}
+
+fn register_count_evaluation(
+    ctx: &SessionContext,
+) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let function_calls = Arc::clone(&calls);
+    let invocations = Arc::new(AtomicUsize::new(0));
+    let function_invocations = Arc::clone(&invocations);
     ctx.register_udf(create_udf(
         "count_evaluation",
         vec![DataType::Int32],
         DataType::Int32,
         Volatility::Volatile,
         Arc::new(move |args| {
+            function_invocations.fetch_add(1, Ordering::Relaxed);
             let rows = match &args[0] {
                 ColumnarValue::Scalar(_) => 1,
                 ColumnarValue::Array(array) => array.len(),
@@ -1054,18 +1165,35 @@ async fn volatile_consumer_counts_each_demanded_occurrence() -> Result<()> {
             Ok(args[0].clone())
         }),
     ));
-    let inner = "SELECT count_evaluation(i.v) FROM scalar_rows i WHERE i.k = $1";
-    demanded_scalar(&ctx, &format!("SELECT ({inner})")).await?;
-    assert_eq!(calls.swap(0, Ordering::Relaxed), 2);
+    (calls, invocations)
+}
 
+#[tokio::test]
+async fn volatile_quantified_input_is_evaluated_for_each_demand() -> Result<()> {
+    let ctx = demand_context().await?;
+    let (calls, _) = register_count_evaluation(&ctx);
+    let inner = "SELECT count_evaluation(i.v) FROM scalar_rows i WHERE i.k = $1";
+    let bound = format!("SELECT 8::INT IN ({inner})");
+    let matched = query_rows(&ctx, &bound, &[99_i32.into()]).await?;
+    assert_eq!(calls.swap(0, Ordering::Relaxed), 2);
+    let absent = query_rows(&ctx, &bound, &[42_i32.into()]).await?;
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
     let query = format!(
-        "SELECT o.id, ({}) FROM demands o WHERE o.k = 10",
+        "SELECT o.id, CASE WHEN o.id IN (2, 3, 4) THEN 8::INT IN ({}) END
+         FROM demands o",
         inner.replace("$1", "o.k")
     );
-    assert_unsupported(
-        &query_rows(&ctx, &query, &[]).await.unwrap_err(),
-        "volatile scalar",
+    assert_row_bag(
+        query_rows(&ctx, &query, &[]).await?,
+        &[
+            vec![1_i32.into(), ScalarValue::Boolean(None)],
+            vec![2_i32.into(), matched[0][0].clone()],
+            vec![3_i32.into(), absent[0][0].clone()],
+            vec![4_i32.into(), matched[0][0].clone()],
+            vec![5_i32.into(), ScalarValue::Boolean(None)],
+            vec![6_i32.into(), ScalarValue::Boolean(None)],
+        ],
     );
-    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
     Ok(())
 }
