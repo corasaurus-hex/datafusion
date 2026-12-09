@@ -10,9 +10,9 @@ This experiment rewrites supported correlated subqueries into ordinary DataFusio
 plans. The option defaults to `false`. Enable it for queries planned in the current
 session with `SET datafusion.optimizer.enable_top_down_decorrelation = true`.
 The experiment runs during analysis, after type coercion and before the logical
-optimizer. An unsupported shape reached by the pass fails planning with a
-`top-down decorrelation` diagnostic, even when
-`datafusion.optimizer.skip_failed_rules` is enabled.
+optimizer. If the rewrite encounters a shape it cannot safely handle, it can
+return a `top-down decorrelation` planning error. Setting
+`datafusion.optimizer.skip_failed_rules` does not suppress an analyzer error.
 
 ## Try a nested EXISTS
 
@@ -78,13 +78,6 @@ WHERE EXISTS (
 );
 ```
 
-Restore the default for subsequent statements. `SHOW` should report `false`.
-
-```sql
-RESET datafusion.optimizer.enable_top_down_decorrelation;
-SHOW datafusion.optimizer.enable_top_down_decorrelation;
-```
-
 ## How the rewrite preserves correlation
 
 A **binding** identifies an outer column by its resolved scope and field position,
@@ -93,13 +86,17 @@ inside expressions, and records parent and ancestor bindings before rewriting.
 The innermost query above needs both the parent's `m.p` and the grandparent's
 `o.g`.
 
-A **domain** is the set of distinct tuples of the bindings that a dependent
-subquery reads. The inner domain comes from the rewritten left input of its own
-dependent join. It therefore contains combinations of local and ancestor values
-that occur together at that point in the plan. The rewrite carries the hidden
-binding columns through dependent operators, then joins the results back to the
-original outer bag. That last join preserves multiplicity even though the domain
-deduplicates the inputs.
+A **domain** contains the evaluation keys and captured values needed by a
+dependent subquery. Its rows come from the rewritten left input of the
+dependent join, where local and ancestor values occur together. The rewrite
+carries hidden keys through dependent operators, then uses them to attach
+results to the original outer rows.
+
+When captured values are safe to share, one evaluation key represents each
+distinct binding tuple. Reattachment still returns a result for each original
+row, including duplicates. If the captured value or the number of evaluations
+can affect the result, a hidden occurrence key can give each outer row its own
+evaluation.
 
 Binding identity treats two NULL values as equal so a result can reconnect to
 the row that supplied its NULL binding. Predicates in the query keep their SQL
@@ -118,31 +115,171 @@ The two-phase approach follows Thomas Neumann's _Improving Unnesting of Complex
 Queries_ and DuckDB's 2025 planner rewrite.
 [Neumann, BTW 2025](https://15799.courses.cs.cmu.edu/spring2025/papers/11-unnesting/neumann-btw2025.pdf), [DuckDB #17294](https://github.com/duckdb/duckdb/pull/17294)
 
+## Evaluate a subquery only where it is needed
+
+Keep the option enabled from [the nested EXISTS example](#try-a-nested-exists).
+For a supported `CASE`, the rewrite selects the outer rows that reach each arm
+before collecting their bindings.
+
+```sql
+SELECT o.id,
+       CASE WHEN o.needed THEN (
+           SELECT i.label
+           FROM (VALUES (1, 'first'), (2, 'second'), (2, 'another')) i(k, label)
+           WHERE i.k = o.k
+       ) END AS label
+FROM (VALUES (1, 1, true), (2, 2, false), (3, 3, true)) o(id, k, needed)
+ORDER BY o.id;
+```
+
+The result is `(1, 'first')`, `(2, NULL)`, and `(3, NULL)`. Row 2 skips the
+subquery. Row 3 evaluates it over an empty result. Add `OR o.id = 2` to the
+`WHEN` condition and the demanded subquery for row 2 raises
+`Scalar subquery returned more than one row`.
+
+The binding match can also protect a fallible inner expression. Here the
+`CASE` selects row 1, then the inner equality limits the rows that reach the
+cast.
+
+```sql
+SELECT o.id,
+       CASE WHEN o.validate THEN EXISTS (
+           SELECT 1
+           FROM (VALUES (1, '12'), (2, 'invalid')) i(k, raw_value)
+           WHERE i.k = o.id AND CAST(i.raw_value AS INT) > 0
+       ) ELSE false END AS valid
+FROM (VALUES (1, true), (2, false)) o(id, validate)
+ORDER BY o.id;
+```
+
+The result is `(1, true)` and `(2, false)`. Set row 2's guard to `true` and
+the query raises `Cannot cast string 'invalid' to value of Int32 type`.
+This rewrite looks for the binding match among the leading conjuncts that
+can run without error. The written order in this example puts the match
+before the fallible cast, so the rewrite can evaluate the cast on matched
+rows only.
+
+The guarded path also supports multiple `CASE` arms and simple `CASE`.
+Only `TRUE` selects a searched arm. In supported Boolean expressions,
+`AND` skips its right subquery after `FALSE` and `OR` skips it after `TRUE`.
+A NULL left operand can still require the right operand.
+
+## Compare float keys and capture float values
+
+A direct join can use the native analyzed comparison for supported identical
+types. With `DOUBLE` keys, SQL equality matches negative zero and positive
+zero. A dependent expression that reads a captured zero can observe its sign.
+
+```sql
+WITH probes(id, f) AS (VALUES (1, CAST('-0.0' AS DOUBLE)), (2, 0.0))
+SELECT o.id,
+       EXISTS (
+           SELECT 1 FROM (VALUES (0.0)) i(f) WHERE i.f = o.f
+       ) AS matches_zero,
+       (
+           SELECT MIN(CASE WHEN 1.0 / o.f > 0 THEN i.x ELSE -i.x END)
+           FROM (VALUES (1), (2)) i(x)
+       ) AS signed_value
+FROM probes o
+ORDER BY o.id;
+```
+
+The result is `(1, true, -2)` and `(2, true, 1)`. The equality comparison
+matches both zeros. The scalar evaluation keeps each original float and
+uses an occurrence key to keep the two results separate.
+
+## Evaluate a volatile projection on matched rows
+
+A selected scalar or quantified subquery can evaluate a volatile final
+projection after the planner establishes its matching rows. The rewrite
+materializes those rows and keeps separate outer occurrences from sharing
+the volatile result.
+
+```sql
+WITH items(k) AS (VALUES (1), (2), (2))
+SELECT o.id,
+       CASE WHEN o.needed THEN (
+           SELECT random() >= 0.0 FROM items i WHERE i.k = o.k
+       ) ELSE false END AS observed
+FROM (VALUES (1, 1, true), (2, 1, true), (3, 2, false), (4, 2, NULL), (5, 3, true))
+    o(id, k, needed)
+ORDER BY o.id;
+```
+
+Rows 1 and 2 return `true` and each evaluate `random()`. Rows 3 and 4 return
+`false` and skip the projection. Row 5 returns NULL because it matches no
+inner row. When a demanded scalar fails because it returned multiple rows,
+the number of calls before the error can depend on the plan and batch layout.
+
+## Keep duplicates in correlated EXCEPT ALL
+
+```sql
+WITH items(k, v) AS (VALUES (1, 7), (1, 7), (1, 7), (2, 7))
+SELECT o.k, x.v
+FROM (VALUES (1), (2)) o(k)
+CROSS JOIN LATERAL (
+    SELECT i.v FROM items i WHERE i.k = o.k
+    EXCEPT ALL
+    SELECT 7
+) x
+ORDER BY o.k, x.v;
+```
+
+The result is two copies of `(1, 7)`. The right input removes one copy from
+each binding. Replace `EXCEPT ALL` with `INTERSECT ALL` and each binding
+retains one copy, giving `(1, 7)` and `(2, 7)`.
+
+Restore the default after the examples. On a normal build, `SHOW` reports
+`false`.
+
+```sql
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+SHOW datafusion.optimizer.enable_top_down_decorrelation;
+```
+
 ## Supported shapes and boundaries
 
 - **Expression subqueries.** Filters and projections can use nested
-  `EXISTS` and `NOT EXISTS`, single-column scalars, and single-value
-  `IN`, `NOT IN`, `ANY`, and `ALL` comparisons. A scalar returns NULL
-  for an empty result and raises `Scalar subquery returned more than one row`
-  if evaluated with multiple rows. Row-valued quantified comparisons and
-  conditionally evaluated correlated scalars are unsupported. Under `CASE`
-  or a short-circuiting Boolean expression, correlated `EXISTS` and
-  quantified comparisons require a body the planner can prove safe to
-  evaluate eagerly. A quantified comparison also requires an eagerly
-  evaluable probe and the same supported type for both coerced operands.
-  Division in the body or probe can trigger a
-  `top-down decorrelation of a conditionally evaluated` diagnostic even
-  when the surrounding expression would skip the subquery.
-- **Bindings and joins.** Supported binding and quantified probe types are
-  Boolean, signed and unsigned integers, Date32 (SQL `DATE`), and Arrow
-  `Utf8`, `LargeUtf8`, and `Utf8View`. Correlated `LATERAL` is supported
-  on the right of `CROSS`, `INNER`, and `LEFT` joins. Ordinary inner, left,
-  and right joins can carry bindings through a dependent body. A full outer
-  join under an active binding and a correlated expression subquery in
-  `JOIN ... ON` are unsupported. Inside an explicit join following a comma
-  in `FROM`, its right-hand `LATERAL` may reference the immediate left input
-  or an ancestor query. A reference to a preceding comma-separated item
-  fails planning.
+  `EXISTS`, `NOT EXISTS`, single-column scalars, and single-value
+  `IN`, `NOT IN`, `ANY`, and `ALL` comparisons. Supported tuple
+  `IN` and `NOT IN` compare corresponding coerced fields. A definite
+  mismatch in any field makes the pair false. Without a match, a pair
+  that remains unknown can make the result NULL.
+
+  For conditional evaluation, the planner must be able to select the
+  demanded rows and keep fallible work within its binding. Unsupported
+  combinations can report
+  `top-down decorrelation of a conditionally evaluated` followed by the
+  subquery kind. A volatile expression can also cause a planning error
+  in a filter, sort key, aggregate input, quantified probe, or `EXISTS`
+  body.
+
+- **Binding and comparison types.** Shared domains support Boolean,
+  signed and unsigned integers, Date32 (SQL `DATE`), identical timestamp
+  types, fixed-scale Decimal128 and Decimal256, and Arrow `Utf8`,
+  `LargeUtf8`, and `Utf8View`. The occurrence-key path also supports
+  `Float64`, eligible string dictionaries, lists, and structs. Nested
+  elements must have supported types.
+
+  Native comparisons and binding keys have separate type checks.
+  For example, a direct existence join can use an eligible `Float64`
+  comparison. A quantified probe still needs a supported comparison
+  type. Some run-end-encoded scalar probes are decoded before comparison
+  so the mark can observe encoded NULLs.
+
+- **Joins and LATERAL.** Correlated `LATERAL` is supported on the right of
+  `CROSS`, `INNER`, and `LEFT` joins. A nested right-hand `LATERAL` can
+  read a preceding comma-separated input when the join can supply its
+  complete lexical binding. Ordinary inner, left, and right joins can
+  carry bindings through a dependent body.
+
+  An inner `JOIN ... ON` can supply columns from both inputs to a
+  subquery. In `LEFT`, `RIGHT`, and `FULL` predicates, a supported
+  subquery must depend on one input. The predicate and comparison must
+  be safe to evaluate on that input. The boolean stays in the join
+  condition so unmatched rows receive the usual NULL extension. A full
+  join under an active binding is still unsupported.
+
 - **ASOF joins.** Filters inside either input stay within that input. When
   the right input depends on an outer binding, ASOF chooses the nearest
   candidate within that binding's rows. A left row with no candidate still
@@ -150,35 +287,60 @@ Queries_ and DuckDB's 2025 planner rewrite.
   SQL comparison semantics. Direct outer references in `MATCH_CONDITION` or
   `ON` fail planning.
 - **Aggregates and grouping sets.** Grouped and global aggregates, `HAVING`,
-  and supported grouping sets operate per binding. The pass rejects grouping
-  shapes when it cannot preserve the original grouping ID encoding. A global
-  aggregate with no input rows returns zero for `COUNT(*)` and NULL for `MIN`.
-  If `HAVING` removes that row, a `LEFT JOIN LATERAL` can supply a NULL-padded
-  row with a NULL count.
+  and supported grouping sets operate per binding. Supported subqueries
+  in group keys, aggregate arguments, and `FILTER` predicates run below
+  the aggregate. The filter still controls whether a lifted argument
+  subquery is evaluated.
+
+  The pass rejects grouping shapes when it cannot preserve the original
+  grouping ID encoding. For a supported grouping-set expression, a
+  projected alias can name the grouping key. A separately written correlated
+  expression in `GROUPING()` can fail to resolve that key.
+
+  A global aggregate with no input rows returns zero for `COUNT(*)` and
+  NULL for `MIN`. If `HAVING` removes that row, a `LEFT JOIN LATERAL` can
+  supply a NULL-padded row with a NULL count. A SQL aggregate whose inputs
+  reference only outer columns can fail during planning because it belongs
+  to an outer query level.
+
 - **Windows and slices.** User windows add binding columns to their SQL
   partition keys and keep their frame. Literal `LIMIT` and `OFFSET` slice
   each binding in its input ordering, including zero fetch and bindings with
   fewer rows than the offset. With no ordering, row choice is unspecified.
   A DataFrame sort with a fetch bound also slices per binding.
 
-  When the pass detects an input sort for a slice, it can reach that sort through column-only
-  projections. An intervening filter or computed projection can produce the
-  diagnostic `top-down decorrelation of LIMIT or OFFSET consuming ordering through`
+  Supported correlated `ORDER BY` keys are evaluated on the rows entering
+  the sort. Their temporary columns stay internal to the plan. When a
+  per-binding slice needs an input sort, the pass can reach that sort through
+  column-only projections. An intervening filter or computed projection can
+  produce the diagnostic
+  `top-down decorrelation of LIMIT or OFFSET consuming ordering through`
   followed by the operator.
 
 - **Distinct and set operations.** Full-row `DISTINCT`, `UNION ALL`,
   and `UNION DISTINCT` apply within each binding. `DISTINCT ON` under an
-  active binding is unsupported. `INTERSECT` and `EXCEPT`
-  require full-row `DISTINCT` on the analyzed left input and identical,
-  supported row key types without join casts. An `ALL` variant without that
-  left-side proof fails with a diagnostic such as
-  `EXCEPT ALL without a DISTINCT left input requires occurrence matching`.
-  Standalone uncorrelated set queries still use the ordinary planner, which has
-  a known multiplicity issue for duplicate rows in these `ALL` variants.
+  active binding is unsupported. `INTERSECT` and `EXCEPT` use full-row
+  comparison keys, including supported identity-preserving coercions.
+  The `ALL` variants can number duplicates within each binding and
+  compare those occurrence numbers along with the row values. The left
+  comparison coercion must preserve the identity of each output value.
+
+  SQL, enabled DataFrames, and the default enabled Substrait SetRel
+  reader carry the set quantifier into analysis. Raw
+  `LogicalPlanBuilder::intersect` and `except` still build membership
+  joins. A raw full-row membership join in a dependent plan requires
+  proof that its duplicate behavior is equivalent.
+
+  The enabled standalone path can also use occurrence matching.
+  Standalone inputs outside its type or coercion checks use the
+  existing planner, which can return incorrect duplicate counts for
+  `ALL` variants.
   [DataFusion #12956](https://github.com/apache/datafusion/issues/12956)
+
 - **CTEs.** Repeated reads of `AS MATERIALIZED` CTEs share rows per producer
-  binding tuple. Use `SET datafusion.sql_parser.dialect = 'PostgreSQL'` for
-  that syntax.
+  evaluation key. Use `SET datafusion.sql_parser.dialect = 'PostgreSQL'` for
+  that syntax. A scan that uses an occurrence domain must use the same
+  domain as its producer.
 
   Dependent `WITH RECURSIVE` supports a single native work-table reference through
   projections, filters, aliases, and inner joins. The work table carries the
@@ -189,19 +351,44 @@ Queries_ and DuckDB's 2025 planner rewrite.
   own work table. A same-name reference in the nested CTE's seed is rejected
   if it would resolve to the enclosing work table.
 
+## Data modification and plan roundtrips
+
+`DELETE` and `UPDATE` pass predicates and assignments to the table provider,
+whose subquery support determines what can run there. For `MERGE`, the
+provider receives the `USING` relation and the `ON` and `WHEN` expressions
+separately. The source relation is still planned as a query, and the target
+alias remains visible to the provider's expressions.
+
+A correlated set operation in a provider-owned DML expression fails
+planning with `correlated set operation in a table provider's DML expression`.
+
+Raw SQL plans can be unparsed with lexical captures and `LATERAL` intact.
+Substrait can identify an outer field by lexical depth and position even
+when another scope has the same name. SQL unparsing can reject an imported
+reference if emitting its name would bind a different field.
+
+DataFusion exports materialized CTEs with DataFusion-specific Substrait
+extension relations. A consumer needs those extensions to import that plan.
+The DataFusion physical Protobuf codec preserves materialized CTE producers,
+their scans, and scalar cardinality checks. Decoding validates the producer
+identities and scan schemas before execution.
+
 ## Reproduce correctness checks and a benchmark
 
-From the repository root, run the enabled SQL fixture alongside the existing
-default-off subquery and lateral fixtures. The Rust integration test compares
+From the repository root, run the SQL fixtures together. The dedicated
+top-down fixtures enable the option in their sessions. The other files can
+select mode-specific checks from the runner's starting configuration.
+The Rust integration test compares
 result bags with independently parameterized queries and checks plan structure.
 
 ```shell
 cargo test --profile ci -p datafusion-sqllogictest --test sqllogictests -- \
-  top_down_decorrelation subquery_decorrelation lateral_join asof_join
+  top_down_decorrelation top_down_decorrelation_issue_replay \
+  subquery_decorrelation lateral_join asof_join
 cargo test --profile ci -p datafusion --test top_down_decorrelation
 ```
 
-The SQL cases live in `datafusion/sqllogictest/test_files/top_down_decorrelation.slt`.
+The dedicated SQL fixtures live in `datafusion/sqllogictest/test_files`.
 For a benchmark that runs from the checkout, use projected correlated
 `EXISTS` (query 6) in `benchmarks/sql_benchmarks/projection_subquery`.
 The runner validates against a checked-in CSV. Run it from `benchmarks`
@@ -219,14 +406,19 @@ cargo build --profile ci -p datafusion-benchmarks --bin benchmark_runner
 )
 ```
 
-## Local release measurements
+## Historical release measurements
 
-A separate local comparison used release builds on an Apple M4 Max, with four
-target partitions, a 512 MiB DataFusion memory pool, 32,768 outer rows, and
-16,384 inner rows. Each process measured SQL through physical planning and
-execution separately. Each reported the median of 21 samples after five
-warmups. The table takes the median across three serial paired runs. The workloads
-shown used dense inputs and 32,768 distinct outer keys. Half the outer rows
+This comparison measured three earlier revisions in release builds. Pinned
+main was `fe32da92be052`, the earlier experiment was `24a6e2aca660`, and
+the measured experiment was `7606a4dcb389`.
+
+Each process used four target partitions, a 512 MiB DataFusion memory pool,
+32,768 outer rows, and 16,384 inner rows. It timed SQL through physical
+planning separately from execution and reported the median of 21 samples
+after five warmups.
+
+The table takes the median across three serial paired runs. The workloads
+used dense inputs and 32,768 distinct outer keys. Half the outer rows
 matched an inner key.
 
 | Query                       | Pinned main (ms) | Earlier experiment (ms) | Experiment (ms) |
@@ -238,8 +430,7 @@ matched an inner key.
 | Uncorrelated filter control | 0.063 / 0.045    | 0.065 / 0.045           | 0.064 / 0.045   |
 
 Cells give planning / execution. Rejected queries failed during planning.
-Pinned main was `fe32da92be052`, the earlier
-experiment was `24a6e2aca660`, and the measured experiment was `7606a4dcb389`.
+
 The projected EXISTS can use a mark join without materializing a binding
 domain. In the nested case the inner mark permits the optimizer to join
 parent rows on the group key before processing the leaf comparison. The outer query
