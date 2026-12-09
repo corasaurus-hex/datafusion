@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use arrow::datatypes::DataType;
 use datafusion_common::nested_struct::is_injective_cast;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{
@@ -386,9 +387,13 @@ fn pull_up_correlated_comparison(
         }
         _ => return None,
     };
-    if !supports_null_equal_identity(reference.field.data_type())
-        || schema.field_from_column(inner).ok()?.data_type()
-            != reference.field.data_type()
+    let data_type = reference.field.data_type();
+    // SQL equality and equijoins normalize signed zero in their keys, while
+    // sharing a domain would also identify values that the subquery can distinguish.
+    let supports_comparison = supports_null_equal_identity(data_type)
+        || (*data_type == DataType::Float64 && op == BinaryOperator::Eq);
+    if !supports_comparison
+        || schema.field_from_column(inner).ok()?.data_type() != data_type
     {
         return None;
     }

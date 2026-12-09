@@ -5,13 +5,14 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use datafusion::arrow::array::{Float64Array, Int32Array, RecordBatch};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::error::ArrowError;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
 use datafusion::prelude::{SessionConfig, SessionContext};
 
-use super::{Row, assert_row_bag, compare_row_bags, query_rows};
+use super::{Row, assert_row_bag, compare_row_bags, dataframe_rows, query_rows};
 
 #[derive(Debug, PartialEq, Eq)]
 enum FailureKind {
@@ -93,7 +94,7 @@ async fn float_equality_and_having_have_independent_oracles() -> Result<()> {
         ]);
     }
     assert_row_bag(
-        expected,
+        expected.clone(),
         &[(1_i32, true, false), (2, false, true), (3, true, true)]
             .map(|(id, direct, having)| vec![id.into(), direct.into(), having.into()]),
     );
@@ -120,9 +121,11 @@ async fn float_equality_and_having_have_independent_oracles() -> Result<()> {
     ) AS having_match FROM probes o"
     );
     let float_only = format!("SELECT o.id FROM probes o WHERE {direct}");
-    for sql in [&float_only, &mixed] {
-        assert_unsupported(&query_rows(&ctx, sql, &[]).await.unwrap_err(), "Float64");
-    }
+    assert_row_bag(
+        query_rows(&ctx, &float_only, &[]).await?,
+        &[vec![1_i32.into()], vec![3_i32.into()]],
+    );
+    assert_row_bag(query_rows(&ctx, &mixed, &[]).await?, &expected);
 
     query_rows(
         &ctx,
@@ -135,6 +138,108 @@ async fn float_equality_and_having_have_independent_oracles() -> Result<()> {
         &[vec![1_i32.into()], vec![3_i32.into()]],
     );
     assert_row_bag(query_rows(&ctx, having, &[]).await?, &[vec![2_i32.into()]]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn direct_float_equality_matches_parameterized_predicate() -> Result<()> {
+    let ctx = context(&[]).await?;
+    let matching_nan = f64::from_bits(0x7ff8_0000_0000_0001);
+    let distinct_nan = f64::from_bits(0x7ff8_0000_0000_0002);
+    ctx.register_batch(
+        "float_probes",
+        RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int32Array::from(vec![1, 1, 2, 3, 4, 5, 6])) as _,
+            ),
+            (
+                "f",
+                Arc::new(Float64Array::from(vec![
+                    Some(1.25),
+                    Some(1.25),
+                    Some(-0.0),
+                    Some(0.0),
+                    Some(matching_nan),
+                    Some(distinct_nan),
+                    None,
+                ])) as _,
+            ),
+        ])?,
+    )?;
+    ctx.register_batch(
+        "float_keys",
+        RecordBatch::try_from_iter([(
+            "f",
+            Arc::new(Float64Array::from(vec![
+                Some(1.25),
+                Some(1.25),
+                Some(-0.0),
+                Some(matching_nan),
+                None,
+            ])) as _,
+        )])?,
+    )?;
+
+    let mut expected = Vec::new();
+    for row in query_rows(&ctx, "SELECT id, f FROM float_probes", &[]).await? {
+        let matches =
+            query_rows(&ctx, "SELECT 1 FROM float_keys WHERE f = $1", &row[1..]).await?;
+        expected.push(vec![row[0].clone(), (!matches.is_empty()).into()]);
+    }
+    assert_row_bag(
+        expected.clone(),
+        &[
+            (1_i32, true),
+            (1, true),
+            (2, true),
+            (3, true),
+            (4, true),
+            (5, false),
+            (6, false),
+        ]
+        .map(|(id, matched)| vec![id.into(), matched.into()]),
+    );
+
+    let sql =
+        "SELECT o.id, EXISTS (SELECT 1 FROM float_keys i WHERE i.f = o.f) AS matched
+               FROM float_probes o";
+    let query = ctx.sql(sql).await?;
+    let plan = query.clone().into_optimized_plan()?;
+    let fields = plan.schema().fields();
+    assert_eq!(
+        fields
+            .iter()
+            .map(|field| (
+                field.name().as_str(),
+                field.data_type(),
+                field.is_nullable()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("id", &DataType::Int32, false),
+            ("matched", &DataType::Boolean, false)
+        ]
+    );
+    assert_row_bag(dataframe_rows(query).await?, &expected);
+    let plan = query_rows(&ctx, &format!("EXPLAIN VERBOSE {sql}"), &[]).await?;
+    let analyzed = plan
+        .iter()
+        .find(|row| {
+            row[0] == ScalarValue::from("logical_plan after decorrelate_subqueries")
+        })
+        .expect("the analyzer decorrelates float equality")[1]
+        .to_string();
+    assert!(
+        analyzed.contains("LeftMark Join:") && !analyzed.contains("MaterializedCte"),
+        "{analyzed}"
+    );
+    assert!(
+        plan.iter()
+            .any(|row| row[0] == ScalarValue::from("physical_plan")
+                && row[1].to_string().contains("HashJoinExec")),
+        "{plan:?}"
+    );
     Ok(())
 }
 

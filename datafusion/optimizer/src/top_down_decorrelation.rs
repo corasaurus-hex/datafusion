@@ -1472,14 +1472,8 @@ impl Rewriter {
         let left = self.rewrite(*outer, domain)?;
         let left_keys = subquery
             .free_bindings
-            .iter()
-            .map(|(id, field)| {
-                if !supports_null_equal_identity(field.data_type()) {
-                    return not_impl_err!(
-                        "top-down decorrelation with binding type {}",
-                        field.data_type()
-                    );
-                }
+            .keys()
+            .map(|id| {
                 if id.scope == scope {
                     Ok(local_columns[id.slot].clone())
                 } else {
@@ -1499,6 +1493,15 @@ impl Rewriter {
             &left, &subquery, &left_keys, &consumer, &schema, domain,
         )? {
             return Ok(plan);
+        }
+
+        for field in subquery.free_bindings.values() {
+            if !supports_null_equal_identity(field.data_type()) {
+                return not_impl_err!(
+                    "top-down decorrelation with binding type {}",
+                    field.data_type()
+                );
+            }
         }
 
         let (left, probe_column) =

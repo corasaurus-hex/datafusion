@@ -22,6 +22,36 @@ SHOW datafusion.optimizer.enable_top_down_decorrelation;
 ----
 datafusion.optimizer.enable_top_down_decorrelation true
 
+query R
+SELECT o.f
+FROM (VALUES (1.25), (2.5)) o(f)
+WHERE EXISTS (
+    SELECT 1 FROM (VALUES (1.25)) i(f) WHERE i.f = o.f
+);
+----
+1.25
+
+statement ok
+CREATE TABLE float_scope(f DOUBLE, v INT) AS VALUES
+    (CAST('-0.0' AS DOUBLE), 10), (1.25, NULL), (NULL, NULL);
+
+statement ok
+CREATE TABLE float_probes(id INT, f DOUBLE, v INT) AS VALUES
+    (1, 0.0, 10), (2, 0.0, 20), (3, 1.25, 20),
+    (4, NULL, 20), (5, 2.5, NULL), (6, 0.0, NULL);
+
+# A NULL value affects NOT IN only within the matching float scope.
+query IB rowsort
+SELECT o.id, o.v NOT IN (SELECT i.v FROM float_scope i WHERE i.f = o.f)
+FROM float_probes o;
+----
+1 false
+2 true
+3 NULL
+4 true
+5 true
+6 NULL
+
 # Only the innermost query refers to the outer row.
 query I rowsort
 SELECT o.g FROM outer_rows o
