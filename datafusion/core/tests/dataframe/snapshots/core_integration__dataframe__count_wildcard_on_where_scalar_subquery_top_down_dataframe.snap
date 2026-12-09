@@ -1,0 +1,42 @@
+---
+source: datafusion/core/tests/dataframe/mod.rs
+expression: pretty_format_batches(&df_results).unwrap()
+---
++---------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                                                                                       |
++---------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | MaterializedCte: name=__df_exists_outer_0                                                                                                                                                  |
+|               |   TableScan: t1 projection=[a, b]                                                                                                                                                          |
+|               |   LeftSemi Join: t1.a = __df_exists_binding_1                                                                                                                                              |
+|               |     MaterializedCteScan: name=__df_exists_outer_0                                                                                                                                          |
+|               |     Projection: __df_exists_binding_1                                                                                                                                                      |
+|               |       Filter: count(*) > Int64(0)                                                                                                                                                          |
+|               |         Aggregate: groupBy=[[__df_exists_binding_1]], aggr=[[count(Int64(1)) FILTER (WHERE __df_exists_aggregate_input_2 IS NOT NULL) AS count(*)]]                                        |
+|               |           Projection: __df_exists_binding_1, __df_exists_aggregate_input_2                                                                                                                 |
+|               |             Left Join: __df_exists_binding_1 = t2.a                                                                                                                                        |
+|               |               Aggregate: groupBy=[[__df_exists_binding_1]], aggr=[[]]                                                                                                                      |
+|               |                 Projection: t1.a AS __df_exists_binding_1                                                                                                                                  |
+|               |                   MaterializedCteScan: name=__df_exists_outer_0 projection=[a]                                                                                                             |
+|               |               Projection: t2.a, Boolean(true) AS __df_exists_aggregate_input_2                                                                                                             |
+|               |                 TableScan: t2 projection=[a]                                                                                                                                               |
+| physical_plan | MaterializedCteExec: name=__df_exists_outer_0                                                                                                                                              |
+|               |   DataSourceExec: partitions=1, partition_sizes=[1]                                                                                                                                        |
+|               |   HashJoinExec: mode=CollectLeft, join_type=RightSemi, on=[(__df_exists_binding_1@0, a@0)], NullsEqual: true                                                                               |
+|               |     CoalescePartitionsExec                                                                                                                                                                 |
+|               |       FilterExec: count(*)@1 > 0, projection=[__df_exists_binding_1@0]                                                                                                                     |
+|               |         AggregateExec: mode=FinalPartitioned, gby=[__df_exists_binding_1@0 as __df_exists_binding_1], aggr=[count(1) FILTER (WHERE __df_exists_aggregate_input_2 IS NOT NULL) as count(*)] |
+|               |           RepartitionExec: partitioning=Hash([__df_exists_binding_1@0], 4), input_partitions=4                                                                                             |
+|               |             AggregateExec: mode=Partial, gby=[__df_exists_binding_1@0 as __df_exists_binding_1], aggr=[count(1) FILTER (WHERE __df_exists_aggregate_input_2 IS NOT NULL) as count(*)]      |
+|               |               RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1                                                                                                         |
+|               |                 HashJoinExec: mode=CollectLeft, join_type=Left, on=[(__df_exists_binding_1@0, a@0)], projection=[__df_exists_binding_1@0, __df_exists_aggregate_input_2@2]                 |
+|               |                   CoalescePartitionsExec                                                                                                                                                   |
+|               |                     AggregateExec: mode=FinalPartitioned, gby=[__df_exists_binding_1@0 as __df_exists_binding_1], aggr=[]                                                                  |
+|               |                       RepartitionExec: partitioning=Hash([__df_exists_binding_1@0], 4), input_partitions=4                                                                                 |
+|               |                         AggregateExec: mode=Partial, gby=[__df_exists_binding_1@0 as __df_exists_binding_1], aggr=[]                                                                       |
+|               |                           ProjectionExec: expr=[a@0 as __df_exists_binding_1]                                                                                                              |
+|               |                             MaterializedCteScanExec: name=__df_exists_outer_0, projection=[a]                                                                                              |
+|               |                   ProjectionExec: expr=[a@0 as a, true as __df_exists_aggregate_input_2]                                                                                                   |
+|               |                     DataSourceExec: partitions=1, partition_sizes=[1]                                                                                                                      |
+|               |     MaterializedCteScanExec: name=__df_exists_outer_0                                                                                                                                      |
+|               |                                                                                                                                                                                            |
++---------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+

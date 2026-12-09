@@ -4474,9 +4474,15 @@ fn exists_subquery() {
             WHERE last_name = p.last_name \
             AND state = p.state)";
     let plan = logical_plan(sql).unwrap();
-    assert_snapshot!(
-        plan,
-        @r"
+    if datafusion_common::config::ConfigOptions::new()
+        .optimizer
+        .enable_top_down_decorrelation
+    {
+        assert_snapshot!("exists_subquery_top_down", plan);
+    } else {
+        assert_snapshot!(
+            plan,
+            @r"
     Projection: p.id
       Filter: EXISTS (<subquery>)
         Subquery:
@@ -4486,7 +4492,8 @@ fn exists_subquery() {
         SubqueryAlias: p
           TableScan: person
     "
-    );
+        );
+    }
 }
 
 #[test]
@@ -4499,9 +4506,15 @@ fn exists_subquery_schema_outer_schema_overlap() {
             AND person.last_name = p.last_name \
             AND person.state = p.state)";
     let plan = logical_plan(sql).unwrap();
-    assert_snapshot!(
-        plan,
-        @r"
+    if datafusion_common::config::ConfigOptions::new()
+        .optimizer
+        .enable_top_down_decorrelation
+    {
+        assert_snapshot!("exists_subquery_schema_outer_schema_overlap_top_down", plan);
+    } else {
+        assert_snapshot!(
+            plan,
+            @r"
     Projection: person.id
       Filter: person.id = p.id AND EXISTS (<subquery>)
         Subquery:
@@ -4516,7 +4529,8 @@ fn exists_subquery_schema_outer_schema_overlap() {
           SubqueryAlias: p
             TableScan: person
     "
-    );
+        );
+    }
 }
 
 #[test]
@@ -4576,9 +4590,15 @@ fn not_in_subquery_correlated() {
     let sql = "SELECT id FROM person p WHERE id NOT IN \
             (SELECT id FROM person WHERE last_name = p.last_name AND state = 'CO')";
     let plan = logical_plan(sql).unwrap();
-    assert_snapshot!(
-        plan,
-        @r#"
+    if datafusion_common::config::ConfigOptions::new()
+        .optimizer
+        .enable_top_down_decorrelation
+    {
+        assert_snapshot!("not_in_subquery_correlated_top_down", plan);
+    } else {
+        assert_snapshot!(
+            plan,
+            @r#"
     Projection: p.id
       Filter: p.id NOT IN (<subquery>)
         Subquery:
@@ -4588,16 +4608,23 @@ fn not_in_subquery_correlated() {
         SubqueryAlias: p
           TableScan: person
     "#
-    );
+        );
+    }
 }
 
 #[test]
 fn scalar_subquery() {
     let sql = "SELECT p.id, (SELECT MAX(id) FROM person WHERE last_name = p.last_name) FROM person p";
     let plan = logical_plan(sql).unwrap();
-    assert_snapshot!(
-        plan,
-        @r"
+    if datafusion_common::config::ConfigOptions::new()
+        .optimizer
+        .enable_top_down_decorrelation
+    {
+        assert_snapshot!("scalar_subquery_top_down", plan);
+    } else {
+        assert_snapshot!(
+            plan,
+            @r"
     Projection: p.id, (<subquery>)
       Subquery:
         Projection: max(person.id)
@@ -4607,7 +4634,8 @@ fn scalar_subquery() {
       SubqueryAlias: p
         TableScan: person
     "
-    );
+        );
+    }
 }
 
 #[test]
@@ -4620,9 +4648,15 @@ fn scalar_subquery_reference_outer_field() {
             WHERE j2_id = j1_id \
             AND j1_id = j3_id)";
     let plan = logical_plan(sql).unwrap();
-    assert_snapshot!(
-        plan,
-        @"
+    if datafusion_common::config::ConfigOptions::new()
+        .optimizer
+        .enable_top_down_decorrelation
+    {
+        assert_snapshot!("scalar_subquery_reference_outer_field_top_down", plan);
+    } else {
+        assert_snapshot!(
+            plan,
+            @"
     Projection: j1.j1_string, j2.j2_string
       Filter: j1.j1_id = j2.j2_id - Int64(1) AND j2.j2_id < (<subquery>)
         Subquery:
@@ -4636,7 +4670,8 @@ fn scalar_subquery_reference_outer_field() {
           TableScan: j1
           TableScan: j2
     "
-    );
+        );
+    }
 }
 
 #[test]
@@ -5966,9 +6001,18 @@ fn test_2_nested_lateral_join_with_the_deepest_join_referencing_the_outer_most_r
 ) as j2";
 
     let plan = logical_plan(sql).unwrap();
-    assert_snapshot!(
-         plan,
-         @r#"
+    if datafusion_common::config::ConfigOptions::new()
+        .optimizer
+        .enable_top_down_decorrelation
+    {
+        assert_snapshot!(
+            "2_nested_lateral_join_with_the_deepest_join_referencing_the_outer_most_relation_top_down",
+            plan
+        );
+    } else {
+        assert_snapshot!(
+             plan,
+             @r#"
 Projection: j1_outer.j1_id, j1_outer.j1_string, j2.j1_id, j2.j1_string, j2.j2_id, j2.j2_string
   Cross Join:
     SubqueryAlias: j1_outer
@@ -5985,7 +6029,8 @@ Projection: j1_outer.j1_id, j1_outer.j1_string, j2.j1_id, j2.j1_string, j2.j2_id
                   Filter: outer_ref(j1_inner.j1_id) = j2.j2_id AND outer_ref(j1_outer.j1_id) = j2.j2_id
                     TableScan: j2
 "#
-    );
+        );
+    }
 }
 
 #[test]
@@ -6002,9 +6047,18 @@ fn test_correlated_recursive_scalar_subquery_with_level_3_scalar_subquery_refere
         ) order by c_custkey";
 
     let plan = logical_plan(sql).unwrap();
-    assert_snapshot!(
-         plan,
-         @r#"
+    if datafusion_common::config::ConfigOptions::new()
+        .optimizer
+        .enable_top_down_decorrelation
+    {
+        assert_snapshot!(
+            "correlated_recursive_scalar_subquery_with_level_3_scalar_subquery_referencing_level1_relation_top_down",
+            plan
+        );
+    } else {
+        assert_snapshot!(
+             plan,
+             @r#"
 Sort: customer.c_custkey ASC NULLS LAST
   Projection: customer.c_custkey
     Filter: customer.c_acctbal < (<subquery>)
@@ -6020,7 +6074,8 @@ Sort: customer.c_custkey ASC NULLS LAST
               TableScan: orders
       TableScan: customer
 "#
-    );
+        );
+    }
 }
 
 #[test]

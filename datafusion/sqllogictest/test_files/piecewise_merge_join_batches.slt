@@ -20,6 +20,7 @@ CREATE TABLE pb_l(id INT, v INT) AS
   SELECT CAST(value AS INT) AS id, CAST(value AS INT) AS v FROM range(1, 11);
 
 # Existence (LeftSemi): range streamed side (batch_size=2) -> LeftSemi PWMJ.
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT count(*) FROM pb_l l WHERE EXISTS (SELECT 1 FROM range(3, 8) r WHERE l.v > r.value);
 ----
@@ -45,6 +46,13 @@ physical_plan
 09)----------------DataSourceExec: partitions=4, partition_sizes=[2, 1, 1, 1]
 10)------------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
 11)--------------LazyMemoryExec: partitions=1, batch_generators=[range: start=3, end=8, batch_size=2]
+
+onlyif top_down_decorrelation
+query TT
+EXPLAIN SELECT count(*) FROM pb_l l WHERE EXISTS (SELECT 1 FROM range(3, 8) r WHERE l.v > r.value);
+----
+<slt:ignore>physical_plan
+<slt:ignore>PiecewiseMergeJoin: operator=Gt, join_type=LeftMark, on=(CAST(v AS Int64) > __df_exists_filter_key_2)<slt:ignore>
 
 # Same result the matrix asserts (v > min(3) -> {4..10} = 7).
 query I

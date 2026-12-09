@@ -374,6 +374,7 @@ physical_plan
 
 # LEFT MARK JOIN: the OR prevents decorrelation to LeftSemi, so the optimizer
 # uses LeftMark. Self-generated dynamic filter pushes to the probe side.
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT r.id, r.info
 FROM right_parquet r
@@ -395,6 +396,16 @@ physical_plan
 03)----HashJoinExec: mode=CollectLeft, join_type=LeftMark, on=[(id@0, id@0)]
 04)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/dynamic_filter_pushdown_config/join_right.parquet]]}, projection=[id, info], file_type=parquet
 05)------DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/dynamic_filter_pushdown_config/join_left.parquet]]}, projection=[id], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
+onlyif top_down_decorrelation
+query TT
+EXPLAIN SELECT r.id, r.info
+FROM right_parquet r
+WHERE EXISTS (SELECT 1 FROM left_parquet l WHERE r.id = l.id)
+   OR r.id = 999;
+----
+<slt:ignore>physical_plan
+<slt:ignore>HashJoinExec: mode=CollectLeft, join_type=LeftMark,<slt:ignore>join_left.parquet<slt:ignore>predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible<slt:ignore>
 
 # LEFT MARK correctness: all right rows match EXISTS, so all 3 appear
 query IT rowsort

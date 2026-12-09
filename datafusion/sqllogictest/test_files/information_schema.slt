@@ -193,6 +193,18 @@ statement ok
 SET datafusion.execution.parquet.created_by=datafusion
 
 # show all variables
+skipif top_down_decorrelation
+query TT
+SHOW datafusion.optimizer.enable_top_down_decorrelation;
+----
+datafusion.optimizer.enable_top_down_decorrelation false
+
+onlyif top_down_decorrelation
+query TT
+SHOW datafusion.optimizer.enable_top_down_decorrelation;
+----
+datafusion.optimizer.enable_top_down_decorrelation true
+
 query TT rowsort
 SHOW ALL
 ----
@@ -316,7 +328,7 @@ datafusion.optimizer.enable_piecewise_merge_join false
 datafusion.optimizer.enable_round_robin_repartition true
 datafusion.optimizer.enable_row_number_to_aggregate false
 datafusion.optimizer.enable_sort_pushdown true
-datafusion.optimizer.enable_top_down_decorrelation false
+datafusion.optimizer.enable_top_down_decorrelation <slt:ignore>
 datafusion.optimizer.enable_topk_aggregation true
 datafusion.optimizer.enable_topk_dynamic_filter_pushdown true
 datafusion.optimizer.enable_topk_repartition true
@@ -489,7 +501,7 @@ datafusion.optimizer.enable_piecewise_merge_join false When set to true, piecewi
 datafusion.optimizer.enable_round_robin_repartition true When set to true, the physical plan optimizer will try to add round robin repartitioning to increase parallelism to leverage more CPU cores
 datafusion.optimizer.enable_row_number_to_aggregate false When set to true, the optimizer will rewrite a "top-1 per group" pattern of the form `Filter(row_number() = 1)` over a `PARTITION BY` window into an `Aggregate(first_value(... ORDER BY ...) GROUP BY partition)`. This avoids buffering / fully sorting the input, which is especially beneficial on wide payloads. Disabled by default because on nested/wide value types the aggregate only becomes memory efficient once the columnar nested-type `GroupsAccumulator` fast path is available; enabling it without that support can route wide payloads onto the slow per-group accumulator path.
 datafusion.optimizer.enable_sort_pushdown true Enable sort pushdown optimization. When enabled, attempts to push sort requirements down to data sources that can natively handle them (e.g., by reversing file/row group read order). Returns **inexact ordering**: Sort operator is kept for correctness, but optimized input enables early termination for TopK queries (ORDER BY ... LIMIT N), providing significant speedup. Memory: No additional overhead (only changes read order). Future: Will add option to detect perfectly sorted data and eliminate Sort completely. Default: true
-datafusion.optimizer.enable_top_down_decorrelation false Uses experimental top-down decorrelation for supported correlated subqueries and LATERAL joins. Unsupported correlated queries return an error.
+datafusion.optimizer.enable_top_down_decorrelation <slt:ignore> Uses experimental top-down decorrelation for supported correlated subqueries and LATERAL joins. Unsupported correlated queries return an error.
 datafusion.optimizer.enable_topk_aggregation true When set to true, the optimizer will attempt to perform limit operations during aggregations, if possible
 datafusion.optimizer.enable_topk_dynamic_filter_pushdown true When set to true, the optimizer will attempt to push down TopK dynamic filters into the file scan phase.
 datafusion.optimizer.enable_topk_repartition true When set to true, the optimizer will push TopK (Sort with fetch) below hash repartition when the partition key is a prefix of the sort key, reducing data volume before the shuffle.

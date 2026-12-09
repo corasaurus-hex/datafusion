@@ -141,6 +141,7 @@ SELECT COUNT(*) FROM (SELECT t1.a, t2.x FROM t1 FULL OUTER JOIN t2 ON t1.a = t2.
 4
 
 # EXISTS becomes left semi join - fetch pushdown is supported
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT t2.x FROM t2 WHERE EXISTS (SELECT 1 FROM t1 WHERE t1.a = t2.x) LIMIT 2;
 ----
@@ -155,6 +156,13 @@ physical_plan
 02)--DataSourceExec: partitions=1, partition_sizes=[1]
 03)--DataSourceExec: partitions=1, partition_sizes=[1]
 
+onlyif top_down_decorrelation
+query TT
+EXPLAIN SELECT t2.x FROM t2 WHERE EXISTS (SELECT 1 FROM t1 WHERE t1.a = t2.x) LIMIT 2;
+----
+<slt:ignore>physical_plan
+<slt:ignore>FilterExec: mark@1 IS NOT DISTINCT FROM true, projection=[x@0], fetch=2<slt:ignore>
+
 query I
 SELECT t2.x FROM t2 WHERE EXISTS (SELECT 1 FROM t1 WHERE t1.a = t2.x) LIMIT 2;
 ----
@@ -162,6 +170,7 @@ SELECT t2.x FROM t2 WHERE EXISTS (SELECT 1 FROM t1 WHERE t1.a = t2.x) LIMIT 2;
 2
 
 # NOT EXISTS becomes LeftAnti - fetch pushdown is supported
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT t2.x FROM t2 WHERE NOT EXISTS (SELECT 1 FROM t1 WHERE t1.a = t2.x) LIMIT 1;
 ----
@@ -175,6 +184,13 @@ physical_plan
 01)HashJoinExec: mode=CollectLeft, join_type=LeftAnti, on=[(x@0, a@0)], fetch=1
 02)--DataSourceExec: partitions=1, partition_sizes=[1]
 03)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+onlyif top_down_decorrelation
+query TT
+EXPLAIN SELECT t2.x FROM t2 WHERE NOT EXISTS (SELECT 1 FROM t1 WHERE t1.a = t2.x) LIMIT 1;
+----
+<slt:ignore>physical_plan
+<slt:ignore>FilterExec: NOT mark@1 IS NOT DISTINCT FROM true, projection=[x@0], fetch=1<slt:ignore>
 
 query I
 SELECT t2.x FROM t2 WHERE NOT EXISTS (SELECT 1 FROM t1 WHERE t1.a = t2.x) LIMIT 1;

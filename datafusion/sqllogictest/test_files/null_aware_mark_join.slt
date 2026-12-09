@@ -196,6 +196,7 @@ WHERE (id NOT IN (
 # as a mark join. Unlike the null-aware NOT IN marks above, an EXISTS mark is
 # two-valued: NULLs on either side of the comparison produce FALSE, not NULL.
 
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT value
 FROM outer_table
@@ -220,6 +221,19 @@ physical_plan
 04)------DataSourceExec: partitions=1, partition_sizes=[1]
 05)------DataSourceExec: partitions=1, partition_sizes=[1]
 
+onlyif top_down_decorrelation
+query TT
+EXPLAIN SELECT value
+FROM outer_table
+WHERE EXISTS (
+    SELECT *
+    FROM inner_table_with_null
+    WHERE inner_table_with_null.id = outer_table.id
+) OR value = 'e';
+----
+<slt:ignore>physical_plan
+<slt:ignore>HashJoinExec: mode=CollectLeft, join_type=RightMark, on=[(key_0@0, id@0)], projection=[value@1, mark@2]<slt:ignore>
+
 query T rowsort
 SELECT value
 FROM outer_table
@@ -235,6 +249,7 @@ e
 # If the EXISTS mark were wrongly null-aware, every unmatched outer row would
 # get a NULL mark (the build side contains a NULL), NOT mark would stay NULL,
 # and all rows except 'b' would disappear.
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT value
 FROM outer_table
@@ -258,6 +273,19 @@ physical_plan
 03)----HashJoinExec: mode=CollectLeft, join_type=RightMark, on=[(id@0, id@0)], projection=[value@1, mark@2]
 04)------DataSourceExec: partitions=1, partition_sizes=[1]
 05)------DataSourceExec: partitions=1, partition_sizes=[1]
+
+onlyif top_down_decorrelation
+query TT
+EXPLAIN SELECT value
+FROM outer_table
+WHERE NOT EXISTS (
+    SELECT *
+    FROM inner_table_with_null
+    WHERE inner_table_with_null.id = outer_table.id
+) OR value = 'b';
+----
+<slt:ignore>physical_plan
+<slt:ignore>HashJoinExec: mode=CollectLeft, join_type=RightMark, on=[(key_0@0, id@0)], projection=[value@1, mark@2]<slt:ignore>
 
 query T rowsort
 SELECT value
@@ -435,6 +463,7 @@ set datafusion.execution.target_partitions = 1;
 statement ok
 set datafusion.optimizer.prefer_hash_join = true;
 
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT value
 FROM outer_table
@@ -457,6 +486,19 @@ physical_plan
 02)--NestedLoopJoinExec: join_type=RightMark, filter=id@0 < id@1, projection=[value@1, mark@2]
 03)----DataSourceExec: partitions=1, partition_sizes=[1]
 04)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+onlyif top_down_decorrelation
+query TT
+EXPLAIN SELECT value
+FROM outer_table
+WHERE (EXISTS (
+    SELECT 1
+    FROM inner_table_no_null
+    WHERE outer_table.id < inner_table_no_null.id
+)) IS TRUE;
+----
+<slt:ignore>physical_plan
+<slt:ignore>NestedLoopJoinExec: join_type=RightMark, filter=id@0 < key_0@1, projection=[value@1, mark@2]<slt:ignore>
 
 query T rowsort
 SELECT value
@@ -501,6 +543,7 @@ CREATE EXTERNAL TABLE inner_pushdown_table (id BIGINT, grp BIGINT)
 STORED AS PARQUET
 LOCATION 'test_files/scratch/null_aware_mark_join/inner.parquet';
 
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT value
 FROM outer_pushdown_table
@@ -523,6 +566,19 @@ physical_plan
 02)--HashJoinExec: mode=CollectLeft, join_type=LeftMark, on=[(id@0, id@0), (grp@1, grp@1)], projection=[value@2, mark@3], null_aware
 03)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/null_aware_mark_join/outer.parquet]]}, projection=[id, grp, value], file_type=parquet
 04)----DataSourceExec: file_groups={1 group: [[WORKSPACE_ROOT/datafusion/sqllogictest/test_files/scratch/null_aware_mark_join/inner.parquet]]}, projection=[id, grp], file_type=parquet, predicate=DynamicFilter [ empty ], dynamic_rg_pruning=eligible
+
+onlyif top_down_decorrelation
+query TT
+EXPLAIN SELECT value
+FROM outer_pushdown_table
+WHERE id NOT IN (
+  SELECT id
+  FROM inner_pushdown_table
+  WHERE inner_pushdown_table.grp = outer_pushdown_table.grp
+) OR value = 'zzz';
+----
+<slt:ignore>physical_plan
+<slt:ignore>HashJoinExec: mode=CollectLeft, join_type=LeftMark, on=[(id@0, key_0@0), (grp@1, key_1@1)], projection=[value@2, mark@3], null_aware<slt:ignore>
 
 # `a` (grp 1 = {2, NULL}) is UNKNOWN and `b` matches, so only `c` (no match in
 # grp 2) and `d` (empty grp 3) pass. A dropped NULL probe row would wrongly
@@ -744,6 +800,7 @@ NULL 30 NULL
 # A non-negated `IN` under `OR` does not need the null-aware join. A `Filter`
 # drops the row whether the mark is NULL or FALSE, and the null-aware join costs
 # more, because it pins the outer table as the build side and cannot be swapped.
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT id FROM nam_res_outer o
 WHERE o.z > 35 OR o.id IN (SELECT i.id FROM nam_res_inner i WHERE i.z < o.z);
@@ -764,8 +821,17 @@ physical_plan
 04)------DataSourceExec: partitions=1, partition_sizes=[1]
 05)------DataSourceExec: partitions=1, partition_sizes=[1]
 
+onlyif top_down_decorrelation
+query TT
+EXPLAIN SELECT id FROM nam_res_outer o
+WHERE o.z > 35 OR o.id IN (SELECT i.id FROM nam_res_inner i WHERE i.z < o.z);
+----
+<slt:ignore>physical_plan
+<slt:ignore>HashJoinExec: mode=CollectLeft, join_type=Left, on=[(z@1, __df_exists_comparison_key_4@0), (__df_exists_probe_1@3, __df_exists_comparison_key_5@1)], projection=[id@0, __df_condition_0@2, __df_exists_comparison_state_6@6], NullsEqual: true<slt:ignore>
+
 # The negated form of the same query stays null-aware, because `NOT mark` tells
 # NULL from FALSE.
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT id FROM nam_res_outer o
 WHERE o.z > 35 OR o.id NOT IN (SELECT i.id FROM nam_res_inner i WHERE i.z < o.z);
@@ -785,6 +851,14 @@ physical_plan
 03)----HashJoinExec: mode=CollectLeft, join_type=LeftMark, on=[(id@0, id@0)], filter=z@1 < z@0, null_aware
 04)------DataSourceExec: partitions=1, partition_sizes=[1]
 05)------DataSourceExec: partitions=1, partition_sizes=[1]
+
+onlyif top_down_decorrelation
+query TT
+EXPLAIN SELECT id FROM nam_res_outer o
+WHERE o.z > 35 OR o.id NOT IN (SELECT i.id FROM nam_res_inner i WHERE i.z < o.z);
+----
+<slt:ignore>physical_plan
+<slt:ignore>HashJoinExec: mode=CollectLeft, join_type=Left, on=[(z@1, __df_exists_comparison_key_4@0), (__df_exists_probe_1@3, __df_exists_comparison_key_5@1)], projection=[id@0, __df_condition_0@2, __df_exists_comparison_state_6@6], NullsEqual: true<slt:ignore>
 
 # Output batches of one row split the candidate pairs checked against the
 # residual filter into many chunks.
@@ -938,6 +1012,7 @@ physical_plan
 # two-valued, so its mark is never NULL and it cannot make the `IN` mark
 # observable. Treating it as negative cost this query the plain join and the
 # `RightMark` swap.
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT id FROM nam_guard_outer
 WHERE id IN (SELECT i.id FROM nam_guard_inner i)
@@ -964,6 +1039,15 @@ physical_plan
 05)------HashJoinExec: mode=CollectLeft, join_type=RightMark, on=[(id@0, id@0)]
 06)--------DataSourceExec: partitions=1, partition_sizes=[1]
 07)--------DataSourceExec: partitions=1, partition_sizes=[1]
+
+onlyif top_down_decorrelation
+query TT
+EXPLAIN SELECT id FROM nam_guard_outer
+WHERE id IN (SELECT i.id FROM nam_guard_inner i)
+   OR NOT EXISTS (SELECT i.id FROM nam_guard_inner i WHERE i.z > nam_guard_outer.z);
+----
+<slt:ignore>physical_plan
+<slt:ignore>HashJoinExec: mode=CollectLeft, join_type=RightMark, on=[(id@0, id@0)]<slt:ignore>
 
 # A constant value expression is projected as an outer column only when the
 # join ends up null-aware. This mark join does not, so the constant stays a

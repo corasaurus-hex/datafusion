@@ -119,6 +119,25 @@ fn sqlite_value_validator(
     normalized_actual == normalized_expected
 }
 
+// Fixture conditions follow the initial mode even when a test changes it with SET.
+fn label_initial_decorrelation_mode<D, M>(
+    runner: &mut sqllogictest::Runner<D, M>,
+    test_ctx: &TestContext,
+) where
+    D: AsyncDB,
+    M: MakeConnection<Conn = D>,
+{
+    if test_ctx
+        .session_ctx()
+        .copied_config()
+        .options()
+        .optimizer
+        .enable_top_down_decorrelation
+    {
+        runner.add_label("top_down_decorrelation");
+    }
+}
+
 async fn run_tests() -> Result<()> {
     // Enable logging (e.g. set RUST_LOG=debug to see debug logs)
     env_logger::init();
@@ -695,6 +714,7 @@ impl MatrixRunner<'_> {
             )
             .with_config_change_errors(Arc::clone(&config_change_errors)))
         });
+        label_initial_decorrelation_mode(&mut runner, test_ctx);
         let result = self.drive_runner(&mut runner, &pb).await;
 
         runner.shutdown_async().await;
@@ -724,6 +744,7 @@ impl MatrixRunner<'_> {
                 self.currently_executing_sql_tracker.clone(),
             ))
         });
+        label_initial_decorrelation_mode(&mut runner, test_ctx);
         self.drive_runner(&mut runner, &pb).await
     }
 
@@ -746,6 +767,7 @@ impl MatrixRunner<'_> {
                 self.currently_executing_sql_tracker.clone(),
             ))
         });
+        label_initial_decorrelation_mode(&mut runner, test_ctx);
         self.drive_runner(&mut runner, &pb).await
     }
 
@@ -958,6 +980,7 @@ async fn run_complete_file(
         .with_config_change_errors(Arc::clone(&config_change_errors)))
     });
 
+    label_initial_decorrelation_mode(&mut runner, &test_ctx);
     let col_separator = " ";
     let res = runner
         .update_test_file(

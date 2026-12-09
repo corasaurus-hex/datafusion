@@ -1,0 +1,21 @@
+---
+source: datafusion/optimizer/tests/optimizer_integration.rs
+expression: "format!(\"{plan}\")"
+---
+MaterializedCte: name=__df_exists_outer_0
+  TableScan: test projection=[col_int32]
+  Projection: test.col_int32
+    Filter: __df_exists_right_2.mark IS TRUE
+      LeftMark Join: test.col_int32 = __df_exists_right_2.__df_exists_binding_1
+        MaterializedCteScan: name=__df_exists_outer_0
+        SubqueryAlias: __df_exists_right_2
+          Projection: __df_exists_binding_1
+            Aggregate: groupBy=[[t2.col_int32, __df_exists_binding_1]], aggr=[[]]
+              Inner Join: t2.col_int32 = __df_exists_binding_1
+                SubqueryAlias: t2
+                  Filter: test.col_int32 IS NOT NULL
+                    TableScan: test projection=[col_int32]
+                Aggregate: groupBy=[[__df_exists_binding_1]], aggr=[[]]
+                  Projection: test.col_int32 AS __df_exists_binding_1
+                    Filter: test.col_int32 IS NOT NULL
+                      MaterializedCteScan: name=__df_exists_outer_0

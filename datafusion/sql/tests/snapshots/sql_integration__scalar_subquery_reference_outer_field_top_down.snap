@@ -1,0 +1,17 @@
+---
+source: datafusion/sql/tests/sql_integration.rs
+expression: plan
+---
+Projection: j1.j1_string, j2.j2_string
+  Filter: j1.j1_id = j2.j2_id - Int64(1) AND j2.j2_id < (<subquery>)
+    Subquery:
+      CorrelationScope
+        Projection: count(Int64(1)) AS count(*)
+          Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
+            Filter: outer_ref(j2.j2_id) = j1.j1_id AND j1.j1_id = j3.j3_id
+              Cross Join:
+                TableScan: j1
+                TableScan: j3
+    Cross Join:
+      TableScan: j1
+      TableScan: j2

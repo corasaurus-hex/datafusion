@@ -424,7 +424,7 @@ impl Rewriter {
             }
             LogicalPlan::Projection(projection) => {
                 if !projection.expr.iter().all(|expr| {
-                    total_operand(expr, projection.input.schema(), total_value)
+                    total_operand(expr, projection.input.schema(), &total_value)
                 }) {
                     return Ok(None);
                 }
@@ -576,11 +576,11 @@ fn ordinary_input_is_total(plan: &LogicalPlan) -> Result<bool> {
                 .values
                 .iter()
                 .flatten()
-                .all(|expr| total_operand(expr, &values.schema, total_value)),
+                .all(|expr| total_operand(expr, &values.schema, &total_value)),
             LogicalPlan::Projection(projection) => !projection
                 .expr
                 .iter()
-                .all(|expr| total_operand(expr, projection.input.schema(), total_value)),
+                .all(|expr| total_operand(expr, projection.input.schema(), &total_value)),
             LogicalPlan::Filter(filter) => !split_conjunction(&filter.predicate)
                 .into_iter()
                 .all(|part| total_filter(part, filter.input.schema())),
@@ -666,7 +666,9 @@ pub(super) fn subquery_expr_is_total(expr: &Expr, schema: &DFSchema) -> bool {
             BinaryOperator::IsDistinctFrom | BinaryOperator::IsNotDistinctFrom => {
                 total_comparison(left, right, schema, subquery_value)
             }
-            BinaryOperator::Modulo => subquery_operand_is_total(expr, schema),
+            BinaryOperator::Plus | BinaryOperator::Modulo => {
+                subquery_operand_is_total(expr, schema)
+            }
             _ => {
                 is_comparison(*op)
                     && total_comparison(left, right, schema, subquery_value)
@@ -696,7 +698,7 @@ pub(super) fn subquery_expr_is_total(expr: &Expr, schema: &DFSchema) -> bool {
 }
 
 pub(super) fn subquery_operand_is_total(expr: &Expr, schema: &DFSchema) -> bool {
-    total_operand(expr, schema, subquery_value)
+    total_operand(expr, schema, &subquery_value)
 }
 
 fn subquery_value(expr: &Expr) -> bool {
@@ -735,10 +737,11 @@ fn total_sort(sort: &Sort) -> bool {
         })
 }
 
+#[cfg_attr(feature = "recursive_protection", recursive::recursive)]
 fn total_operand(
     expr: &Expr,
     schema: &DFSchema,
-    total_value: impl Fn(&Expr) -> bool,
+    total_value: &impl Fn(&Expr) -> bool,
 ) -> bool {
     if constant_value(expr).is_some() {
         return true;
@@ -757,8 +760,8 @@ fn total_operand(
         }) => {
             // Ordinary integer SQL addition wraps on overflow. Moving a comparison
             // containing it must still evaluate that same addition on each pair.
-            total_value(left)
-                && total_value(right)
+            total_operand(left, schema, total_value)
+                && total_operand(right, schema, total_value)
                 && left.get_type(schema).is_ok_and(|data_type| {
                     data_type.is_integer()
                         && right.get_type(schema).is_ok_and(|right| right == data_type)
@@ -791,6 +794,51 @@ fn constant_value(expr: &Expr) -> Option<ScalarValue> {
         Expr::Cast(cast) => constant_value(&cast.expr)?
             .cast_to(cast.field.data_type())
             .ok(),
+        Expr::ScalarFunction(access) => {
+            let [Expr::ScalarFunction(constructor), keys @ ..] = access.args.as_slice()
+            else {
+                return None;
+            };
+            use datafusion_expr::Volatility;
+            if constructor.func.signature().volatility != Volatility::Immutable
+                || access.func.signature().volatility != Volatility::Immutable
+            {
+                return None;
+            }
+            let constructor_args = constructor
+                .args
+                .iter()
+                .map(constant_value)
+                .map(|value| value.map(Some))
+                .collect::<Option<Vec<_>>>()?;
+            let keys = keys
+                .iter()
+                .map(constant_value)
+                .collect::<Option<Vec<_>>>()?;
+            let mapping = constructor.func.struct_field_mapping(&constructor_args)?;
+            if mapping.field_accessor != access.func
+                || !mapping.fields.iter().any(|(path, _)| path == &keys)
+            {
+                return None;
+            }
+            // The accessor's own rewrite can prove a literal for this typed
+            // constructor. Do not execute either function during this check.
+            let simplified = access
+                .func
+                .simplify(
+                    access.args.clone(),
+                    &datafusion_expr::simplify::SimplifyContext::default(),
+                )
+                .ok()?;
+            if let datafusion_expr::simplify::ExprSimplifyResult::Simplified(
+                Expr::Literal(value, _),
+            ) = simplified
+            {
+                Some(value)
+            } else {
+                None
+            }
+        }
         Expr::BinaryExpr(BinaryExpr { left, op, right }) => match op {
             BinaryOperator::Plus => constant_value(left)?
                 .add_checked(constant_value(right)?)
@@ -811,7 +859,7 @@ fn total_comparison(
     total_value: impl Fn(&Expr) -> bool,
 ) -> bool {
     total_operand(left, schema, &total_value)
-        && total_operand(right, schema, total_value)
+        && total_operand(right, schema, &total_value)
         && left.get_type(schema).is_ok_and(|data_type| {
             supports_native_comparison(&data_type)
                 && right

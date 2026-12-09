@@ -175,6 +175,7 @@ where t1_int = (select max(i) from (values (1)) as s(i));
 11
 
 # aggregated_correlated_scalar_subquery
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id, (SELECT sum(t2_int) FROM t2 WHERE t2.t2_id = t1.t1_id) as t2_sum from t1
 ----
@@ -208,6 +209,7 @@ SELECT t1_id, (SELECT sum(t2_int) FROM t2 WHERE t2.t2_id = t1.t1_id) as t2_sum f
 44 3
 
 # aggregated_correlated_scalar_subquery_with_cast
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id, (SELECT sum(t2_int * 1.0) + 1 FROM t2 WHERE t2.t2_id = t1.t1_id) as t2_sum from t1
 ----
@@ -241,6 +243,7 @@ SELECT t1_id, (SELECT sum(t2_int * 1.0) + 1 FROM t2 WHERE t2.t2_id = t1.t1_id) a
 44 4
 
 # aggregated_correlated_scalar_subquery_with_extra_group_by_constant
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id, (SELECT sum(t2_int) FROM t2 WHERE t2.t2_id = t1.t1_id group by t2_id, 'a') as t2_sum from t1
 ----
@@ -274,6 +277,7 @@ SELECT t1_id, (SELECT sum(t2_int) FROM t2 WHERE t2.t2_id = t1.t1_id group by t2_
 44 3
 
 # aggregated_correlated_scalar_subquery_with_having
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id, (SELECT sum(t2_int) FROM t2 WHERE t2.t2_id = t1.t1_id having sum(t2_int) < 3) as t2_sum from t1
 ----
@@ -312,6 +316,7 @@ statement ok
 set datafusion.explain.logical_plan_only = true;
 
 # correlated_recursive_scalar_subquery
+skipif top_down_decorrelation
 query TT
 explain select c_custkey from customer
 where c_acctbal < (
@@ -339,6 +344,7 @@ logical_plan
 14)----------------------TableScan: lineitem projection=[l_orderkey, l_extendedprice]
 
 # correlated_where_in
+skipif top_down_decorrelation
 query TT
 explain select o_orderkey from orders
 where o_orderstatus in (
@@ -397,6 +403,7 @@ logical_plan
 06)--------TableScan: t1 projection=[t1_id, t1_int]
 
 #in_subquery_nested_exist_subquery
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id, t1_name, t1_int FROM t1 WHERE t1_id IN(SELECT t2_id FROM t2 WHERE EXISTS(select * from t1 WHERE t1.t1_int > t2.t2_int))
 ----
@@ -445,12 +452,18 @@ RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 
 #non_aggregated_correlated_scalar_subquery
+skipif top_down_decorrelation
 statement error
 SELECT t1_id, (SELECT t2_int FROM t2 WHERE t2.t2_int = t1.t1_int) as t2_int from t1
 ----
 DataFusion error: Invalid (non-executable) plan after Analyzer
 caused by
 Error during planning: Correlated scalar subquery must be aggregated to return at most one row
+
+
+onlyif top_down_decorrelation
+query error DataFusion error: Execution error: Scalar subquery returned more than one row
+SELECT t1_id, (SELECT t2_int FROM t2 WHERE t2.t2_int = t1.t1_int) as t2_int from t1
 
 
 
@@ -465,6 +478,7 @@ SELECT t1_id, (SELECT t3_int FROM t3 WHERE t3.t3_id = t1.t1_id) as t3_int from t
 
 
 #non_aggregated_correlated_scalar_subquery
+skipif top_down_decorrelation
 statement error
 SELECT t1_id, (SELECT t2_int FROM t2 WHERE t2.t2_int = t1_int group by t2_int) as t2_int from t1
 ----
@@ -473,8 +487,19 @@ caused by
 Error during planning: Correlated scalar subquery must be aggregated to return at most one row
 
 
+onlyif top_down_decorrelation
+query II rowsort
+SELECT t1_id, (SELECT t2_int FROM t2 WHERE t2.t2_int = t1_int group by t2_int) as t2_int from t1
+----
+11 1
+22 NULL
+33 3
+44 NULL
+
+
 
 #non_aggregated_correlated_scalar_subquery_with_limit
+skipif top_down_decorrelation
 statement error
 SELECT t1_id, (SELECT t2_int FROM t2 WHERE t2.t2_int = t1.t1_int limit 2) as t2_int from t1
 ----
@@ -483,8 +508,14 @@ caused by
 Error during planning: Correlated scalar subquery must be aggregated to return at most one row
 
 
+onlyif top_down_decorrelation
+query error DataFusion error: Execution error: Scalar subquery returned more than one row
+SELECT t1_id, (SELECT t2_int FROM t2 WHERE t2.t2_int = t1.t1_int limit 2) as t2_int from t1
+
+
 
 #non_aggregated_correlated_scalar_subquery_with_single_row
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id, (SELECT t2_int FROM t2 WHERE t2.t2_int = t1.t1_int limit 1) as t2_int from t1
 ----
@@ -497,6 +528,7 @@ logical_plan
 06)----------TableScan: t2
 07)--TableScan: t1 projection=[t1_id, t1_int]
 
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id from t1 where t1_int = (SELECT t2_int FROM t2 WHERE t2.t2_int = t1.t1_int limit 1)
 ----
@@ -510,6 +542,7 @@ logical_plan
 07)------------TableScan: t2
 08)----TableScan: t1 projection=[t1_id, t1_int]
 
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id, (SELECT a FROM (select 1 as a) WHERE a = t1.t1_int) as t2_int from t1
 ----
@@ -531,6 +564,7 @@ SELECT t1_id, (SELECT a FROM (select 1 as a) WHERE a = t1.t1_int) as t2_int from
 
 #non_equal_correlated_scalar_subquery
 # Currently not supported and should not be decorrelated
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id, (SELECT sum(t2_int) FROM t2 WHERE t2.t2_id < t1.t1_id) as t2_sum from t1
 ----
@@ -544,6 +578,7 @@ logical_plan
 07)--TableScan: t1 projection=[t1_id]
 
 #aggregated_correlated_scalar_subquery_with_extra_group_by_columns
+skipif top_down_decorrelation
 statement error
 SELECT t1_id, (SELECT sum(t2_int) FROM t2 WHERE t2.t2_id = t1.t1_id group by t2_name) as t2_sum from t1
 ----
@@ -552,8 +587,19 @@ caused by
 Error during planning: A GROUP BY clause in a scalar correlated subquery cannot contain non-correlated columns
 
 
+onlyif top_down_decorrelation
+query II rowsort
+SELECT t1_id, (SELECT sum(t2_int) FROM t2 WHERE t2.t2_id = t1.t1_id group by t2_name) as t2_sum from t1
+----
+11 3
+22 1
+33 NULL
+44 3
+
+
 
 #support_agg_correlated_columns
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id, t1_name FROM t1 WHERE EXISTS (SELECT sum(t1.t1_int + t2.t2_id) FROM t2 WHERE t1.t1_name = t2.t2_name)
 ----
@@ -568,6 +614,7 @@ logical_plan
 08)----TableScan: t1 projection=[t1_id, t1_name, t1_int]
 
 #support_agg_correlated_columns2
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id, t1_name FROM t1 WHERE EXISTS (SELECT count(*) FROM t2 WHERE t1.t1_name = t2.t2_name having sum(t1_int + t2_id) >0)
 ----
@@ -583,6 +630,7 @@ logical_plan
 09)----TableScan: t1 projection=[t1_id, t1_name, t1_int]
 
 #support_join_correlated_columns
+skipif top_down_decorrelation
 query TT
 explain SELECT t0_id, t0_name FROM t0 WHERE EXISTS (SELECT 1 FROM t1 INNER JOIN t2 ON(t1.t1_id = t2.t2_id and t1.t1_name = t0.t0_name))
 ----
@@ -596,6 +644,7 @@ logical_plan
 07)--------TableScan: t2 projection=[t2_id]
 
 #subquery_contains_join_contains_correlated_columns
+skipif top_down_decorrelation
 query TT
 explain SELECT t0_id, t0_name FROM t0 WHERE EXISTS (SELECT 1 FROM t1 INNER JOIN (select * from t2 where t2.t2_name = t0.t0_name) as t2 ON(t1.t1_id = t2.t2_id ))
 ----
@@ -610,6 +659,7 @@ logical_plan
 08)----------TableScan: t2 projection=[t2_id, t2_name]
 
 #subquery_contains_join_contains_sub_query_alias_correlated_columns
+skipif top_down_decorrelation
 query TT
 explain SELECT t0_id, t0_name FROM t0 WHERE EXISTS (select 1 from (SELECT * FROM t1 where t1.t1_id = t0.t0_id) as x INNER JOIN (select * from t2 where t2.t2_name = t0.t0_name) as y ON(x.t1_id = y.t2_id))
 ----
@@ -625,6 +675,7 @@ logical_plan
 09)----------TableScan: t2 projection=[t2_id, t2_name]
 
 #support_order_by_correlated_columns
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id, t1_name FROM t1 WHERE EXISTS (SELECT * FROM t2 WHERE t2_id >= t1_id order by t1_id)
 ----
@@ -649,6 +700,7 @@ logical_plan
 
 #exists_subquery_with_limit
 #de-correlated, limit is removed
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id, t1_name FROM t1 WHERE EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id limit 1)
 ----
@@ -667,6 +719,7 @@ SELECT t1_id, t1_name FROM t1 WHERE EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id
 
 #exists_subquery_with_limit0
 #de-correlated, limit is removed and replaced with EmptyRelation
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id, t1_name FROM t1 WHERE EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id limit 0)
 ----
@@ -679,6 +732,7 @@ SELECT t1_id, t1_name FROM t1 WHERE EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id
 
 #not_exists_subquery_with_limit0
 #de-correlated, limit is removed and replaced with EmptyRelation
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id, t1_name FROM t1 WHERE NOT EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id limit 0)
 ----
@@ -694,6 +748,7 @@ SELECT t1_id, t1_name FROM t1 WHERE NOT EXISTS (SELECT * FROM t2 WHERE t2_id = t
 
 #exists_subquery_with_offset0
 #de-correlated, limit is removed
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id, t1_name FROM t1 WHERE EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id limit 1 offset 0)
 ----
@@ -712,6 +767,7 @@ SELECT t1_id, t1_name FROM t1 WHERE EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id
 
 #exists_subquery_with_offset
 #not de-correlated, the offset could make the subquery empty
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id, t1_name FROM t1 WHERE EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id offset 1)
 ----
@@ -725,11 +781,18 @@ logical_plan
 07)--TableScan: t1 projection=[t1_id, t1_name]
 
 # errors rather than returning wrong rows
+skipif top_down_decorrelation
 query error Physical plan does not support logical expression Exists
 SELECT t1_id, t1_name FROM t1 WHERE EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id offset 1)
 
+onlyif top_down_decorrelation
+query IT rowsort
+SELECT t1_id, t1_name FROM t1 WHERE EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id offset 1)
+----
+
 #not_exists_subquery_with_offset
 #not de-correlated, the offset could make the subquery empty
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id, t1_name FROM t1 WHERE NOT EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id offset 1)
 ----
@@ -743,16 +806,32 @@ logical_plan
 07)--TableScan: t1 projection=[t1_id, t1_name]
 
 # errors rather than returning wrong rows
+skipif top_down_decorrelation
 query error Physical plan does not support logical expression Exists
 SELECT t1_id, t1_name FROM t1 WHERE NOT EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id offset 1)
 
+onlyif top_down_decorrelation
+query IT rowsort
+SELECT t1_id, t1_name FROM t1 WHERE NOT EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id offset 1)
+----
+11 a
+22 b
+33 c
+44 d
+
 #exists_subquery_with_offset_in_disjunction
 #not de-correlated, errors rather than returning wrong rows
+skipif top_down_decorrelation
 query error Physical plan does not support logical expression Exists
+SELECT t1_id, t1_name FROM t1 WHERE t1_id > 40 OR EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id offset 1)
+
+onlyif top_down_decorrelation
+query error This feature is not implemented: top\-down decorrelation of a conditionally evaluated EXISTS
 SELECT t1_id, t1_name FROM t1 WHERE t1_id > 40 OR EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id offset 1)
 
 #exists_subquery_with_limit0_and_offset
 #de-correlated, limit 0 is empty whatever the offset
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id, t1_name FROM t1 WHERE EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id limit 0 offset 1)
 ----
@@ -764,6 +843,7 @@ SELECT t1_id, t1_name FROM t1 WHERE EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id
 
 #exists_subquery_with_non_literal_limit
 #not de-correlated, the fetch could evaluate to 0 and make the subquery empty
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id, t1_name FROM t1 WHERE EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id limit (SELECT count(*) FROM t2))
 ----
@@ -780,8 +860,13 @@ logical_plan
 10)----------TableScan: t2
 11)--TableScan: t1 projection=[t1_id, t1_name]
 
+onlyif top_down_decorrelation
+query error top-down decorrelation of a nonliteral LIMIT or OFFSET
+SELECT t1_id, t1_name FROM t1 WHERE EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id limit (SELECT count(*) FROM t2))
+
 #exists_subquery_with_non_literal_offset
 #not de-correlated, the offset could be positive and make the subquery empty
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id, t1_name FROM t1 WHERE EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id offset (SELECT 1))
 ----
@@ -797,8 +882,13 @@ logical_plan
 09)----------TableScan: t2
 10)--TableScan: t1 projection=[t1_id, t1_name]
 
+onlyif top_down_decorrelation
+query error top-down decorrelation of a nonliteral LIMIT or OFFSET
+SELECT t1_id, t1_name FROM t1 WHERE EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id offset (SELECT 1))
+
 #exists_subquery_with_limit_on_uncorrelated_branch
 #de-correlated, the limit is on an uncorrelated branch so it stays
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id FROM t1 WHERE EXISTS (SELECT 1 FROM (SELECT * FROM t2 WHERE t2_id = t1_id) a JOIN (SELECT * FROM t3 ORDER BY t3_id LIMIT 1) b ON a.t2_int = b.t3_int)
 ----
@@ -833,6 +923,7 @@ SELECT t1_id FROM t1 WHERE EXISTS (SELECT 1 FROM (SELECT * FROM t2 WHERE t2_id =
 #the one row LIMIT 1 keeps can never exceed 1, so the subquery is always empty.
 #Dropping the limit counted the whole scan and this returned 33.
 #https://github.com/apache/datafusion/issues/26629
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id FROM t1 WHERE EXISTS (SELECT 1 FROM (SELECT t2_id FROM t2 WHERE t2_int = t1_int LIMIT 1) s HAVING count(*) > 1)
 ----
@@ -851,21 +942,46 @@ logical_plan
 12)----TableScan: t1 projection=[t1_id, t1_int]
 
 # errors rather than returning wrong rows
+skipif top_down_decorrelation
 query error Physical plan does not support logical expression Exists
 SELECT t1_id FROM t1 WHERE EXISTS (SELECT 1 FROM (SELECT t2_id FROM t2 WHERE t2_int = t1_int LIMIT 1) s HAVING count(*) > 1)
 
+onlyif top_down_decorrelation
+query I rowsort
+SELECT t1_id FROM t1 WHERE EXISTS (SELECT 1 FROM (SELECT t2_id FROM t2 WHERE t2_int = t1_int LIMIT 1) s HAVING count(*) > 1)
+----
+
 # same for NOT EXISTS, which returned 11, 22, 44 instead of every row
+skipif top_down_decorrelation
 query error Physical plan does not support logical expression Exists
 SELECT t1_id FROM t1 WHERE NOT EXISTS (SELECT 1 FROM (SELECT t2_id FROM t2 WHERE t2_int = t1_int LIMIT 1) s HAVING count(*) > 1)
 
+onlyif top_down_decorrelation
+query I rowsort
+SELECT t1_id FROM t1 WHERE NOT EXISTS (SELECT 1 FROM (SELECT t2_id FROM t2 WHERE t2_int = t1_int LIMIT 1) s HAVING count(*) > 1)
+----
+11
+22
+33
+44
+
 #exists_subquery_with_limit_below_filter
 #not de-correlated, the rows the limit keeps decide the filter above it
+skipif top_down_decorrelation
 query error Physical plan does not support logical expression Exists
 SELECT t1_id FROM t1 WHERE EXISTS (SELECT 1 FROM (SELECT t2_id, t2_int FROM t2 WHERE t2_id = t1_id LIMIT 1) s WHERE s.t2_int > 2)
+
+onlyif top_down_decorrelation
+query I rowsort
+SELECT t1_id FROM t1 WHERE EXISTS (SELECT 1 FROM (SELECT t2_id, t2_int FROM t2 WHERE t2_id = t1_id LIMIT 1) s WHERE s.t2_int > 2)
+----
+11
+44
 
 #exists_subquery_with_limit_below_aggregate
 #de-correlated, an aggregate without a grouping always returns its one row, so
 #the rows the limit held back cannot change whether the subquery is empty
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id FROM t1 WHERE EXISTS (SELECT count(*) FROM (SELECT t2_id FROM t2 WHERE t2_id = t1_id LIMIT 1) s)
 ----
@@ -899,6 +1015,7 @@ SELECT t1_id FROM t1 WHERE EXISTS (SELECT s.t2_id FROM (SELECT t2_id FROM t2 WHE
 
 #in_correlated_subquery_with_limit
 #not de-correlated
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id, t1_name FROM t1 WHERE t1_id in (SELECT t2_id FROM t2 where t1_name = t2_name limit 10)
 ----
@@ -943,6 +1060,7 @@ SELECT t1_id, (SELECT t2_id FROM t2 limit 0) FROM t1
 44 NULL
 
 #support_union_subquery
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id, t1_name FROM t1 WHERE EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id UNION ALL SELECT * FROM t2 WHERE upper(t2_name) = upper(t1.t1_name))
 ----
@@ -960,6 +1078,7 @@ logical_plan
 
 #exists_subquery_with_limit_over_union
 #not de-correlated, the union below the removed limit still holds outer references
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id, t1_name FROM t1 WHERE EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id UNION ALL SELECT * FROM t2 WHERE upper(t2_name) = upper(t1.t1_name) LIMIT 1)
 ----
@@ -1091,6 +1210,7 @@ select (select count(*) from t1) as b, (select count(1) from t2)
 4 4
 
 #correlated_scalar_subquery_count_agg
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id, (SELECT count(*) FROM t2 WHERE t2.t2_int = t1.t1_int) from t1
 ----
@@ -1129,6 +1249,7 @@ FROM t1
 44 1 2
 
 #correlated_scalar_subquery_count_agg2
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id, (SELECT count(*) FROM t2 WHERE t2.t2_int = t1.t1_int) as cnt from t1
 ----
@@ -1212,6 +1333,7 @@ WHERE
 44
 
 #correlated_scalar_subquery_count_agg_with_alias
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id, (SELECT count(*) as _cnt FROM t2 WHERE t2.t2_int = t1.t1_int) as cnt from t1
 ----
@@ -1233,6 +1355,7 @@ SELECT t1_id, (SELECT count(*) as _cnt FROM t2 WHERE t2.t2_int = t1.t1_int) as c
 44 0
 
 #correlated_scalar_subquery_count_agg_complex_expr
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id, (SELECT count(*) + 2 as _cnt FROM t2 WHERE t2.t2_int = t1.t1_int) from t1
 ----
@@ -1254,6 +1377,7 @@ SELECT t1_id, (SELECT count(*) + 2 as _cnt FROM t2 WHERE t2.t2_int = t1.t1_int) 
 44 2
 
 #correlated_scalar_subquery_count_agg_where_clause
+skipif top_down_decorrelation
 query TT
 explain select t1.t1_int from t1 where (select count(*) from t2 where t1.t1_id = t2.t2_id) < t1.t1_int
 ----
@@ -1277,6 +1401,7 @@ select t1.t1_int from t1 where (select count(*) from t2 where t1.t1_id = t2.t2_i
 
 #correlated_scalar_subquery_count_agg_with_having
 #the having condition is kept as the normal filter condition, no need to pull up
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id, (SELECT count(*) + 2 as cnt_plus_2 FROM t2 WHERE t2.t2_int = t1.t1_int having count(*) >1) from t1
 ----
@@ -1300,6 +1425,7 @@ SELECT t1_id, (SELECT count(*) + 2 as cnt_plus_2 FROM t2 WHERE t2.t2_int = t1.t1
 
 #correlated_scalar_subquery_count_agg_with_pull_up_having
 #the having condition need to pull up and evaluated after the left out join
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id, (SELECT count(*) + 2 as cnt_plus_2 FROM t2 WHERE t2.t2_int = t1.t1_int having count(*) = 0) from t1
 ----
@@ -1321,6 +1447,7 @@ SELECT t1_id, (SELECT count(*) + 2 as cnt_plus_2 FROM t2 WHERE t2.t2_int = t1.t1
 44 2
 
 #correlated_scalar_subquery_count_agg_in_having
+skipif top_down_decorrelation
 query TT
 explain select t1.t1_int from t1 group by t1.t1_int having (select count(*) from t2 where t1.t1_int = t2.t2_int) = 0
 ----
@@ -1343,6 +1470,7 @@ select t1.t1_int from t1 group by t1.t1_int having (select count(*) from t2 wher
 4
 
 #correlated_scalar_subquery_count_agg_in_nested_projection
+skipif top_down_decorrelation
 query TT
 explain select t1.t1_int from t1 where (select cnt from (select count(*) as cnt, sum(t2_int) from t2 where t1.t1_int = t2.t2_int)) = 0
 ----
@@ -1366,6 +1494,7 @@ select t1.t1_int from t1 where (select cnt from (select count(*) as cnt, sum(t2_
 
 #correlated_scalar_subquery_count_agg_in_nested_subquery
 #pull up the deeply nested having condition
+skipif top_down_decorrelation
 query TT
 explain
 select t1.t1_int from t1 where (
@@ -1415,22 +1544,56 @@ SELECT t1_id, (
 # A HAVING that is true on empty input over an aggregate that is NULL on empty
 # input. https://github.com/apache/datafusion/issues/26505
 # Errors rather than returning wrong rows. Expected `(1, NULL), (2, NULL)`.
+skipif top_down_decorrelation
 query error Physical plan does not support logical expression ScalarSubquery
 SELECT x.a, (SELECT sum(y.b) FROM (VALUES (1, 10)) AS y(a, b) WHERE y.a = x.a HAVING sum(y.b) IS NULL) AS v FROM (VALUES (1), (2)) AS x(a) ORDER BY x.a;
 
+onlyif top_down_decorrelation
+query II rowsort
+SELECT x.a, (SELECT sum(y.b) FROM (VALUES (1, 10)) AS y(a, b) WHERE y.a = x.a HAVING sum(y.b) IS NULL) AS v FROM (VALUES (1), (2)) AS x(a) ORDER BY x.a;
+----
+1 NULL
+2 NULL
+
 # Errors rather than returning wrong rows. Expected `(1, NULL), (2, NULL)`.
+skipif top_down_decorrelation
 query error Physical plan does not support logical expression ScalarSubquery
 SELECT x.a, (SELECT max(y.b) FROM (VALUES (1, 10)) AS y(a, b) WHERE y.a = x.a HAVING max(y.b) IS NULL) AS v FROM (VALUES (1), (2)) AS x(a) ORDER BY x.a;
 
+onlyif top_down_decorrelation
+query II rowsort
+SELECT x.a, (SELECT max(y.b) FROM (VALUES (1, 10)) AS y(a, b) WHERE y.a = x.a HAVING max(y.b) IS NULL) AS v FROM (VALUES (1), (2)) AS x(a) ORDER BY x.a;
+----
+1 NULL
+2 NULL
+
 # Errors rather than returning wrong rows. Expected `(1, NULL), (2, NULL)`.
+skipif top_down_decorrelation
 query error Physical plan does not support logical expression ScalarSubquery
 SELECT x.a, (SELECT sum(y.b) FROM (VALUES (1, 10)) AS y(a, b) WHERE y.a = x.a HAVING count(*) = 0) AS v FROM (VALUES (1), (2)) AS x(a) ORDER BY x.a;
+
+onlyif top_down_decorrelation
+query II rowsort
+SELECT x.a, (SELECT sum(y.b) FROM (VALUES (1, 10)) AS y(a, b) WHERE y.a = x.a HAVING count(*) = 0) AS v FROM (VALUES (1), (2)) AS x(a) ORDER BY x.a;
+----
+1 NULL
+2 NULL
 
 # The HAVING reads a different aggregate than the output and also filters out a
 # non-empty group (`a = 1`, where `count(*)` is 2). Errors rather than returning
 # wrong rows. Expected `(1, NULL), (2, NULL), (3, NULL), (4, 7)`.
+skipif top_down_decorrelation
 query error Physical plan does not support logical expression ScalarSubquery
 SELECT x.a, (SELECT sum(y.b) FROM (VALUES (1, 10), (1, 5), (3, NULL), (4, 7)) AS y(a, b) WHERE y.a = x.a HAVING count(*) < 2) AS v FROM (VALUES (1), (2), (3), (4)) AS x(a) ORDER BY x.a;
+
+onlyif top_down_decorrelation
+query II rowsort
+SELECT x.a, (SELECT sum(y.b) FROM (VALUES (1, 10), (1, 5), (3, NULL), (4, 7)) AS y(a, b) WHERE y.a = x.a HAVING count(*) < 2) AS v FROM (VALUES (1), (2), (3), (4)) AS x(a) ORDER BY x.a;
+----
+1 NULL
+2 NULL
+3 NULL
+4 7
 
 # Still decorrelated: the HAVING is applied to `count(*)`.
 query II
@@ -1463,6 +1626,7 @@ SELECT x.a, (SELECT sum(y.b) FROM (VALUES (1, 10)) AS y(a, b) WHERE y.a = x.a HA
 2 NULL
 
 #correlated_scalar_subquery_count_agg_in_case_when
+skipif top_down_decorrelation
 query TT
 explain
 select t1.t1_int from t1 where
@@ -1511,6 +1675,7 @@ SELECT t1_id, (SELECT max(t2.t2_id) is null FROM t2 WHERE t2.t2_int = t1.t1_int)
 33 false
 44 true
 
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id, (SELECT max(t2.t2_id) is null FROM t2 WHERE t2.t2_int = t1.t1_int) x from t1
 ----
@@ -1536,6 +1701,7 @@ FROM outer_rows
 3 true
 NULL true
 
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id, (SELECT max(t2.t2_id) FROM t2 WHERE t2.t2_int = t1.t1_int) x from t1
 ----
@@ -1549,6 +1715,7 @@ logical_plan
 07)----------TableScan: t2 projection=[t2_id, t2_int]
 
 # in_subquery_to_join_with_correlated_outer_filter_disjunction
+skipif top_down_decorrelation
 query TT
 explain select t1.t1_id,
        t1.t1_name,
@@ -1576,6 +1743,7 @@ where t1.t1_id > 40 or t1.t1_id in (select t2.t2_id from t2 where t1.t1_int > 0)
 44 d 4
 
 # not_in_subquery_to_join_with_correlated_outer_filter_disjunction
+skipif top_down_decorrelation
 query TT
 explain select t1.t1_id,
        t1.t1_name,
@@ -1603,6 +1771,7 @@ where t1.t1_id = 11 or t1.t1_id + 12 not in (select t2.t2_id + 1 from t2 where t
 22 b 2
 
 # exists_subquery_to_join_with_correlated_outer_filter_disjunction
+skipif top_down_decorrelation
 query TT
 explain select t1.t1_id,
        t1.t1_name,
@@ -1633,6 +1802,7 @@ statement ok
 set datafusion.explain.logical_plan_only = false;
 
 # not_exists_subquery_to_join_with_correlated_outer_filter_disjunction
+skipif top_down_decorrelation
 query TT
 explain select t1.t1_id,
        t1.t1_name,
@@ -1654,6 +1824,7 @@ physical_plan
 04)----RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
 05)------DataSourceExec: partitions=1, partition_sizes=[2]
 
+skipif top_down_decorrelation
 query TT
 explain select t1_id from t1
 where t1_id > 40 or exists (select 1 from t2 where t2.t2_int = t1.t1_int)
@@ -1681,6 +1852,7 @@ where t1_id > 40 or exists (select 1 from t2 where t2.t2_int = t1.t1_int)
 33
 44
 
+skipif top_down_decorrelation
 query TT
 explain select t1_id from t1
 where t1_id > 40 or not exists (select 1 from t2 where t2.t2_int > t1.t1_int)
@@ -1718,6 +1890,7 @@ where t1_id > 40 or not exists (select 1 from t2 where t2.t2_int > t1.t1_int)
 # negated mark, and nested-loop mark.
 ##########
 
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT t1_name, t1_id FROM t1
 WHERE t1_id > 40 OR t1_id IN (SELECT t2_id FROM t2 WHERE t1_int > 0)
@@ -1745,6 +1918,7 @@ a 11
 b 22
 d 44
 
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT t1_int, t1_name FROM t1
 WHERE t1_id < 20 OR NOT EXISTS (SELECT 1 FROM t2 WHERE t1.t1_id = t2.t2_id)
@@ -1770,6 +1944,7 @@ WHERE t1_id < 20 OR NOT EXISTS (SELECT 1 FROM t2 WHERE t1.t1_id = t2.t2_id)
 1 a
 3 c
 
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT t1_name FROM t1
 WHERE t1_id > 40 OR EXISTS (SELECT 1 FROM t2 WHERE t1.t1_int > t2.t2_int)
@@ -1811,6 +1986,7 @@ where t1.t1_id > 40 or not exists (select * from t2 where t1.t1_id = t2.t2_id)
 44 d 4
 
 # in_subquery_to_join_with_correlated_outer_filter_and_or
+skipif top_down_decorrelation
 query TT
 explain select t1.t1_id,
        t1.t1_name,
@@ -2037,6 +2213,7 @@ SELECT t1_id, t1_int FROM t1 WHERE EXISTS (SELECT count(*) FROM t2 WHERE t1.t1_i
 44 4
 
 # correlated_exists_groupless_count_agg_count_bug_having
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id, t1_int FROM t1 WHERE EXISTS (SELECT count(*) FROM t2 WHERE t1.t1_id = t2.t2_id HAVING count(*) = 0)
 ----
@@ -2195,6 +2372,7 @@ CREATE TABLE dedup_inner(k TEXT, v INT) AS VALUES ('1', 10), ('1', 20), ('01', 3
 
 # TODO(#26014): should match DuckDB (1, 2), not main's answer.
 # correlated_exists_groupless_count_agg_duplicate_match_dedup
+skipif top_down_decorrelation
 query I rowsort
 SELECT o.k FROM dedup_outer o WHERE EXISTS (
   SELECT count(*) FROM dedup_inner i WHERE CAST(i.k AS INT) = o.k
@@ -2202,8 +2380,18 @@ SELECT o.k FROM dedup_outer o WHERE EXISTS (
 ----
 1
 
+onlyif top_down_decorrelation
+query I rowsort
+SELECT o.k FROM dedup_outer o WHERE EXISTS (
+  SELECT count(*) FROM dedup_inner i WHERE CAST(i.k AS INT) = o.k
+)
+----
+1
+2
+
 # TODO(#26014): should match DuckDB, not main's answer.
 # correlated_not_exists_groupless_count_agg_duplicate_match_dedup
+skipif top_down_decorrelation
 query I rowsort
 SELECT o.k FROM dedup_outer o WHERE NOT EXISTS (
   SELECT count(*) FROM dedup_inner i WHERE CAST(i.k AS INT) = o.k HAVING count(*) = 0
@@ -2211,6 +2399,14 @@ SELECT o.k FROM dedup_outer o WHERE NOT EXISTS (
 ----
 1
 2
+
+onlyif top_down_decorrelation
+query I rowsort
+SELECT o.k FROM dedup_outer o WHERE NOT EXISTS (
+  SELECT count(*) FROM dedup_inner i WHERE CAST(i.k AS INT) = o.k HAVING count(*) = 0
+)
+----
+1
 
 statement ok
 DROP TABLE dedup_outer;
@@ -2226,6 +2422,7 @@ CREATE TABLE cte_dedup_inner(k TEXT, v INT) AS VALUES ('1', 10), ('01', 20), ('2
 
 # TODO(#26014): should match DuckDB, not main's answer.
 # correlated_exists_groupless_count_agg_duplicate_match_dedup_via_cte
+skipif top_down_decorrelation
 query I
 SELECT o.k FROM cte_dedup_outer o WHERE EXISTS (
   WITH agg AS (SELECT count(*) AS c FROM cte_dedup_inner i WHERE CAST(i.k AS INT) = o.k)
@@ -2233,8 +2430,18 @@ SELECT o.k FROM cte_dedup_outer o WHERE EXISTS (
 )
 ----
 
+onlyif top_down_decorrelation
+query I rowsort
+SELECT o.k FROM cte_dedup_outer o WHERE EXISTS (
+  WITH agg AS (SELECT count(*) AS c FROM cte_dedup_inner i WHERE CAST(i.k AS INT) = o.k)
+  SELECT c FROM agg WHERE c = 2
+)
+----
+1
+
 # TODO(#26014): should match DuckDB, not main's answer.
 # correlated_not_exists_groupless_count_agg_duplicate_match_dedup_via_cte
+skipif top_down_decorrelation
 query I rowsort
 SELECT o.k FROM cte_dedup_outer o WHERE NOT EXISTS (
   WITH agg AS (SELECT count(*) AS c FROM cte_dedup_inner i WHERE CAST(i.k AS INT) = o.k)
@@ -2242,6 +2449,16 @@ SELECT o.k FROM cte_dedup_outer o WHERE NOT EXISTS (
 )
 ----
 1
+2
+3
+
+onlyif top_down_decorrelation
+query I rowsort
+SELECT o.k FROM cte_dedup_outer o WHERE NOT EXISTS (
+  WITH agg AS (SELECT count(*) AS c FROM cte_dedup_inner i WHERE CAST(i.k AS INT) = o.k)
+  SELECT c FROM agg WHERE c = 2
+)
+----
 2
 3
 
@@ -2290,48 +2507,115 @@ ORDER BY t1_id
 
 # correlated_in_groupless_count_agg_stays_correlated
 # Errors rather than returning wrong rows. Expected `33`.
+skipif top_down_decorrelation
 query error Physical plan does not support logical expression InSubquery
 SELECT t1_id FROM t1
 WHERE 0 IN (SELECT count(*) FROM t2 WHERE t2.t2_id = t1.t1_id)
 
+onlyif top_down_decorrelation
+query I rowsort
+SELECT t1_id FROM t1
+WHERE 0 IN (SELECT count(*) FROM t2 WHERE t2.t2_id = t1.t1_id)
+----
+33
+
 # correlated_not_in_groupless_count_agg_stays_correlated
 # Errors rather than returning wrong rows. Expected `11, 22, 44`.
+skipif top_down_decorrelation
 query error Physical plan does not support logical expression InSubquery
 SELECT t1_id FROM t1
 WHERE 0 NOT IN (SELECT count(*) FROM t2 WHERE t2.t2_id = t1.t1_id)
 
+onlyif top_down_decorrelation
+query I rowsort
+SELECT t1_id FROM t1
+WHERE 0 NOT IN (SELECT count(*) FROM t2 WHERE t2.t2_id = t1.t1_id)
+----
+11
+22
+44
+
 # correlated_in_groupless_count_agg_in_projection_stays_correlated
 # Errors rather than returning wrong rows.
 # Expected `(11, false), (22, false), (33, true), (44, false)`.
+skipif top_down_decorrelation
 query error Physical plan does not support logical expression InSubquery
 SELECT t1_id, 0 IN (SELECT count(*) FROM t2 WHERE t2.t2_id = t1.t1_id) FROM t1
 
+onlyif top_down_decorrelation
+query IB rowsort
+SELECT t1_id, 0 IN (SELECT count(*) FROM t2 WHERE t2.t2_id = t1.t1_id) FROM t1
+----
+11 false
+22 false
+33 true
+44 false
+
 # correlated_not_in_groupless_max_agg_stays_correlated
 # Errors rather than returning wrong rows. Expected `22, 44`.
+skipif top_down_decorrelation
 query error Physical plan does not support logical expression InSubquery
 SELECT t1_id FROM t1
 WHERE t1_int + 2 NOT IN (SELECT max(t2_int) FROM t2 WHERE t2.t2_id = t1.t1_id)
 
+onlyif top_down_decorrelation
+query I rowsort
+SELECT t1_id FROM t1
+WHERE t1_int + 2 NOT IN (SELECT max(t2_int) FROM t2 WHERE t2.t2_id = t1.t1_id)
+----
+22
+44
+
 # correlated_in_groupless_max_agg_in_projection_stays_correlated
 # Errors rather than returning wrong rows.
 # Expected `(11, true), (22, false), (33, NULL), (44, false)`.
+skipif top_down_decorrelation
 query error Physical plan does not support logical expression InSubquery
 SELECT t1_id, t1_int + 2 IN (SELECT max(t2_int) FROM t2 WHERE t2.t2_id = t1.t1_id) FROM t1
+
+onlyif top_down_decorrelation
+query IB rowsort
+SELECT t1_id, t1_int + 2 IN (SELECT max(t2_int) FROM t2 WHERE t2.t2_id = t1.t1_id) FROM t1
+----
+11 true
+22 false
+33 NULL
+44 false
 
 # https://github.com/apache/datafusion/issues/26503
 # A correlated scalar subquery whose HAVING reads an outer column is rejected:
 # left in the join ON it returns the empty-input 0 where NULL is correct.
+skipif top_down_decorrelation
 statement error .*Unsupported correlated scalar subquery: a HAVING or filter above a count-like aggregate reads outer columns
 SELECT x.a, x.d,
        (SELECT count(*) FROM (VALUES (1)) AS y(c) WHERE y.c = x.d HAVING count(*) >= x.a) AS v
 FROM (VALUES (1, 1), (2, 1), (1, 9)) AS x(a, d)
 ORDER BY x.d, x.a
 
+onlyif top_down_decorrelation
+query III rowsort
+SELECT x.a, x.d,
+       (SELECT count(*) FROM (VALUES (1)) AS y(c) WHERE y.c = x.d HAVING count(*) >= x.a) AS v
+FROM (VALUES (1, 1), (2, 1), (1, 9)) AS x(a, d)
+ORDER BY x.d, x.a
+----
+1 1 1
+1 9 NULL
+2 1 NULL
+
 # Same shape with the predicate in a filter above the aggregate rather than in
 # HAVING: the filter references only an outer column, so it is rejected too.
+skipif top_down_decorrelation
 statement error .*Unsupported correlated scalar subquery: a HAVING or filter above a count-like aggregate reads outer columns
 SELECT (SELECT n FROM (SELECT count(*) AS n FROM (VALUES (1)) AS y(c) WHERE y.c = x.d) WHERE x.a > 1) AS v
 FROM (VALUES (1, 1)) AS x(a, d)
+
+onlyif top_down_decorrelation
+query I rowsort
+SELECT (SELECT n FROM (SELECT count(*) AS n FROM (VALUES (1)) AS y(c) WHERE y.c = x.d) WHERE x.a > 1) AS v
+FROM (VALUES (1, 1)) AS x(a, d)
+----
+NULL
 
 # A local HAVING that holds on the empty-input default still yields the
 # default (0), not NULL, when no inner row matches the correlation. Only
@@ -2351,6 +2635,7 @@ NULL
 
 # A stacked filter above the aggregate that reads an outer column is rejected
 # for the same reason, whether or not a HAVING keyword is written.
+skipif top_down_decorrelation
 statement error .*Unsupported correlated scalar subquery: a HAVING or filter above a count-like aggregate reads outer columns
 SELECT x.n, x.d,
        (SELECT s.n FROM (SELECT count(*) AS n FROM (VALUES (1)) AS y(c) WHERE y.c = x.d) AS s
@@ -2358,30 +2643,78 @@ SELECT x.n, x.d,
 FROM (VALUES (5, 9), (0, 9), (5, 1)) AS x(n, d)
 ORDER BY x.d, x.n
 
+onlyif top_down_decorrelation
+query III rowsort
+SELECT x.n, x.d,
+       (SELECT s.n FROM (SELECT count(*) AS n FROM (VALUES (1)) AS y(c) WHERE y.c = x.d) AS s
+        WHERE s.n < x.n) AS v
+FROM (VALUES (5, 9), (0, 9), (5, 1)) AS x(n, d)
+ORDER BY x.d, x.n
+----
+0 9 NULL
+5 1 1
+5 9 0
+
 # A group the HAVING rejects would fall back to the empty-input default when
 # the condition stays in the ON, so this shape is rejected as well.
+skipif top_down_decorrelation
 statement error .*Unsupported correlated scalar subquery: a HAVING or filter above a count-like aggregate reads outer columns
 SELECT x.a, x.d,
        (SELECT count(*) FROM (VALUES (1)) AS y(c) WHERE y.c = x.d HAVING count(*) < x.a) AS v
 FROM (VALUES (1, 1), (2, 1), (1, 9)) AS x(a, d)
 ORDER BY x.d, x.a
 
+onlyif top_down_decorrelation
+query III rowsort
+SELECT x.a, x.d,
+       (SELECT count(*) FROM (VALUES (1)) AS y(c) WHERE y.c = x.d HAVING count(*) < x.a) AS v
+FROM (VALUES (1, 1), (2, 1), (1, 9)) AS x(a, d)
+ORDER BY x.d, x.a
+----
+1 1 NULL
+1 9 0
+2 1 1
+
 # max appears only in the HAVING, but the subquery outputs count(*), so the
 # output still needs compensation and the query is rejected.
+skipif top_down_decorrelation
 statement error .*Unsupported correlated scalar subquery: a HAVING or filter above a count-like aggregate reads outer columns
 SELECT x.a, x.d,
        (SELECT count(*) FROM (VALUES (1)) AS y(c) WHERE y.c = x.d HAVING max(y.c) < x.a) AS v
 FROM (VALUES (1, 1), (2, 1), (1, 9)) AS x(a, d)
 ORDER BY x.d, x.a
 
+onlyif top_down_decorrelation
+query III rowsort
+SELECT x.a, x.d,
+       (SELECT count(*) FROM (VALUES (1)) AS y(c) WHERE y.c = x.d HAVING max(y.c) < x.a) AS v
+FROM (VALUES (1, 1), (2, 1), (1, 9)) AS x(a, d)
+ORDER BY x.d, x.a
+----
+1 1 NULL
+1 9 NULL
+2 1 1
+
 # The same shape, but here the HAVING does hold on the empty input
 # (max(y.c) IS NULL). The join cannot tell which side decides the unmatched
 # row, so this one is rejected too.
+skipif top_down_decorrelation
 statement error .*Unsupported correlated scalar subquery: a HAVING or filter above a count-like aggregate reads outer columns
 SELECT x.a, x.d,
        (SELECT count(*) FROM (VALUES (1)) AS y(c) WHERE y.c = x.d HAVING max(y.c) IS NULL OR count(*) < x.a) AS v
 FROM (VALUES (1, 1), (2, 1), (1, 9)) AS x(a, d)
 ORDER BY x.d, x.a
+
+onlyif top_down_decorrelation
+query III rowsort
+SELECT x.a, x.d,
+       (SELECT count(*) FROM (VALUES (1)) AS y(c) WHERE y.c = x.d HAVING max(y.c) IS NULL OR count(*) < x.a) AS v
+FROM (VALUES (1, 1), (2, 1), (1, 9)) AS x(a, d)
+ORDER BY x.d, x.a
+----
+1 1 NULL
+1 9 0
+2 1 1
 
 statement ok
 DROP TABLE limit_zero_outer;
@@ -2430,6 +2763,7 @@ drop table t2;
 statement count 0
 create table person(id int, last_name int, state int);
 
+skipif top_down_decorrelation
 query TT
 explain SELECT id FROM person p WHERE EXISTS
     (SELECT * FROM person WHERE last_name = p.last_name AND state = p.state)
@@ -2477,6 +2811,7 @@ drop table set_cmp_s;
 statement count 0
 drop table set_cmp_empty;
 
+skipif top_down_decorrelation
 query TT
 explain select v from (values (1), (6), (10)) set_cmp_t(v) where v > any(select v from (values (5), (null)) set_cmp_s(v));
 ----
@@ -2518,6 +2853,7 @@ statement count 0
 drop table set_cmp_self;
 
 # correlated_recursive_scalar_subquery_with_level_3_exists_subquery_referencing_level1_relation
+skipif top_down_decorrelation
 query TT
 explain select c_custkey from customer
 where c_acctbal < (
@@ -2544,6 +2880,7 @@ logical_plan
 12)------------------TableScan: lineitem projection=[l_orderkey, l_extendedprice]
 
 # correlated_recursive_scalar_subquery_with_level_3_in_subquery_referencing_level1_relation
+skipif top_down_decorrelation
 query TT
 explain select c_custkey from customer
 where c_acctbal < (
@@ -2587,6 +2924,7 @@ CREATE TABLE project_assignments (
 );
 
 # Provided recursive scalar subquery explain case
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT e1.employee_name, e1.salary
 FROM employees e1
@@ -2621,6 +2959,7 @@ logical_plan
 
 # Check shadowing: `dept_id` should resolve to the nearest outer relation (`e2`)
 # in the innermost subquery rather than the outermost
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT e1.employee_id
 FROM employees e1
@@ -3702,16 +4041,49 @@ statement ok
 CREATE TABLE gs_inner(k INT, j INT) AS VALUES (1, 10), (NULL, 20), (5, 30), (2, 40);
 
 # ROLLUP holds the empty set, so the subquery stays correlated.
+skipif top_down_decorrelation
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT gs_outer.k, EXISTS (SELECT 1 FROM gs_inner WHERE gs_inner.k = gs_outer.k GROUP BY ROLLUP(gs_inner.k)) FROM gs_outer;
 
+onlyif top_down_decorrelation
+query IB rowsort
+SELECT gs_outer.k, EXISTS (SELECT 1 FROM gs_inner WHERE gs_inner.k = gs_outer.k GROUP BY ROLLUP(gs_inner.k)) FROM gs_outer;
+----
+1 true
+2 true
+4 true
+5 true
+NULL true
+
 # So does CUBE.
+skipif top_down_decorrelation
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT gs_outer.k, EXISTS (SELECT 1 FROM gs_inner WHERE gs_inner.k = gs_outer.k GROUP BY CUBE(gs_inner.k)) FROM gs_outer;
 
+onlyif top_down_decorrelation
+query IB rowsort
+SELECT gs_outer.k, EXISTS (SELECT 1 FROM gs_inner WHERE gs_inner.k = gs_outer.k GROUP BY CUBE(gs_inner.k)) FROM gs_outer;
+----
+1 true
+2 true
+4 true
+5 true
+NULL true
+
 # And an explicit grouping set that lists the empty set.
+skipif top_down_decorrelation
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT gs_outer.k, EXISTS (SELECT 1 FROM gs_inner WHERE gs_inner.k = gs_outer.k GROUP BY GROUPING SETS ((gs_inner.k), ())) FROM gs_outer;
+
+onlyif top_down_decorrelation
+query IB rowsort
+SELECT gs_outer.k, EXISTS (SELECT 1 FROM gs_inner WHERE gs_inner.k = gs_outer.k GROUP BY GROUPING SETS ((gs_inner.k), ())) FROM gs_outer;
+----
+1 true
+2 true
+4 true
+5 true
+NULL true
 
 # A set that leaves out the correlated column fills it with NULL. The pull up
 # would turn `(j)` into `(j, k)`, and `k` would then carry a value in the rows
@@ -3731,34 +4103,89 @@ NULL false
 # stacked on top of it, reads the NULL filled column. `walk` must not stop at
 # the first `Aggregate` it finds (the outer `count(*)`) without recursing into
 # its input, or it never sees that read and wrongly decorrelates.
+skipif top_down_decorrelation
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression ScalarSubquery
 SELECT gs_outer.k, (SELECT count(*) FROM (SELECT gs_inner.k AS kk FROM gs_inner WHERE gs_inner.k = gs_outer.k GROUP BY GROUPING SETS ((gs_inner.k), (gs_inner.j))) t WHERE t.kk IS NULL) FROM gs_outer ORDER BY gs_outer.k;
+
+onlyif top_down_decorrelation
+query II rowsort
+SELECT gs_outer.k, (SELECT count(*) FROM (SELECT gs_inner.k AS kk FROM gs_inner WHERE gs_inner.k = gs_outer.k GROUP BY GROUPING SETS ((gs_inner.k), (gs_inner.j))) t WHERE t.kk IS NULL) FROM gs_outer ORDER BY gs_outer.k;
+----
+1 1
+2 1
+4 0
+5 1
+NULL 0
 
 # The same read, but in a later join input rather than directly above the
 # grouping set `Aggregate`. `walk` must visit every input, not stop once one
 # of them turns up a grouping set `Aggregate` below it.
+skipif top_down_decorrelation
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT gs_outer.k, EXISTS (SELECT 1 FROM (SELECT count(*) AS c FROM gs_inner) a JOIN (SELECT gs_inner.k FROM gs_inner WHERE gs_inner.k = gs_outer.k GROUP BY GROUPING SETS ((gs_inner.k), (gs_inner.j))) b ON a.c > 0 WHERE b.k IS NULL) FROM gs_outer ORDER BY gs_outer.k;
+
+onlyif top_down_decorrelation
+query IB rowsort
+SELECT gs_outer.k, EXISTS (SELECT 1 FROM (SELECT count(*) AS c FROM gs_inner) a JOIN (SELECT gs_inner.k FROM gs_inner WHERE gs_inner.k = gs_outer.k GROUP BY GROUPING SETS ((gs_inner.k), (gs_inner.j))) b ON a.c > 0 WHERE b.k IS NULL) FROM gs_outer ORDER BY gs_outer.k;
+----
+1 true
+2 true
+4 false
+5 true
+NULL false
 
 # The same read, above a second, nested grouping set `Aggregate` stacked on
 # top of the first. `walk` must keep walking through a grouping set
 # `Aggregate` too, not only a plain one.
+skipif top_down_decorrelation
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT gs_outer.k, EXISTS (SELECT 1 FROM (SELECT gs_inner.k AS kk, gs_inner.j AS jj FROM gs_inner WHERE gs_inner.k = gs_outer.k GROUP BY GROUPING SETS ((gs_inner.k), (gs_inner.j))) t GROUP BY GROUPING SETS ((t.kk), (t.kk, t.jj)) HAVING t.kk IS NULL) FROM gs_outer ORDER BY gs_outer.k;
+
+onlyif top_down_decorrelation
+query IB rowsort
+SELECT gs_outer.k, EXISTS (SELECT 1 FROM (SELECT gs_inner.k AS kk, gs_inner.j AS jj FROM gs_inner WHERE gs_inner.k = gs_outer.k GROUP BY GROUPING SETS ((gs_inner.k), (gs_inner.j))) t GROUP BY GROUPING SETS ((t.kk), (t.kk, t.jj)) HAVING t.kk IS NULL) FROM gs_outer ORDER BY gs_outer.k;
+----
+1 true
+2 true
+4 false
+5 true
+NULL false
 
 # The same sets with a HAVING that reads the NULL filled column. For k = 1 the
 # `(j)` set yields the row `(NULL, 10)`, which passes the HAVING, so EXISTS is
 # true; with `(j, k)` that row holds k = 1 and is filtered out. On main this
 # query answers false for every row.
+skipif top_down_decorrelation
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT gs_outer.k, EXISTS (SELECT 1 FROM gs_inner WHERE gs_inner.k = gs_outer.k GROUP BY GROUPING SETS ((gs_inner.k), (gs_inner.j)) HAVING gs_inner.k IS NULL) FROM gs_outer;
+
+onlyif top_down_decorrelation
+query IB rowsort
+SELECT gs_outer.k, EXISTS (SELECT 1 FROM gs_inner WHERE gs_inner.k = gs_outer.k GROUP BY GROUPING SETS ((gs_inner.k), (gs_inner.j)) HAVING gs_inner.k IS NULL) FROM gs_outer;
+----
+1 true
+2 true
+4 false
+5 true
+NULL false
 
 # The same sets with a `GROUPING(k)` read out of the aggregate itself: for the
 # `(j)` set it is 1 (k is not one of its columns) before the pull up, and 0
 # (k is now one of its columns in every set) after, so the subquery stays
 # correlated even though nothing above the aggregate reads `k` directly.
+skipif top_down_decorrelation
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression ScalarSubquery
 SELECT gs_outer.k, (SELECT GROUPING(gs_inner.k) FROM gs_inner WHERE gs_inner.k = gs_outer.k GROUP BY GROUPING SETS ((gs_inner.k), (gs_inner.j)) LIMIT 1) FROM gs_outer;
+
+onlyif top_down_decorrelation
+query II rowsort
+SELECT gs_outer.k, (SELECT GROUPING(gs_inner.k) FROM gs_inner WHERE gs_inner.k = gs_outer.k GROUP BY GROUPING SETS ((gs_inner.k), (gs_inner.j)) ORDER BY 1 DESC LIMIT 1) FROM gs_outer;
+----
+1 1
+2 1
+4 NULL
+5 1
+NULL NULL
 
 # `GROUPING`/`GROUPING_ID` are rewritten by `ResolveGroupingFunction` into bit
 # tests on `__grouping_id` in a node above the aggregate before this rule
@@ -3770,18 +4197,51 @@ SELECT gs_outer.k, (SELECT GROUPING(gs_inner.k) FROM gs_inner WHERE gs_inner.k =
 statement ok
 CREATE TABLE gs_inner3(k INT, j INT, x INT) AS VALUES (1, 10, 100), (NULL, 20, 200), (5, 30, 300), (2, 40, 400);
 
+skipif top_down_decorrelation
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT gs_outer.k, EXISTS (SELECT 1 FROM gs_inner3 WHERE gs_inner3.k = gs_outer.k GROUP BY GROUPING SETS ((gs_inner3.j), (gs_inner3.x)) HAVING GROUPING(gs_inner3.j) = 1) FROM gs_outer ORDER BY gs_outer.k;
 
+onlyif top_down_decorrelation
+query IB rowsort
+SELECT gs_outer.k, EXISTS (SELECT 1 FROM gs_inner3 WHERE gs_inner3.k = gs_outer.k GROUP BY GROUPING SETS ((gs_inner3.j), (gs_inner3.x)) HAVING GROUPING(gs_inner3.j) = 1) FROM gs_outer ORDER BY gs_outer.k;
+----
+1 true
+2 true
+4 false
+5 true
+NULL false
+
+skipif top_down_decorrelation
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression ScalarSubquery
 SELECT gs_outer.k, (SELECT count(*) FROM (SELECT GROUPING(gs_inner3.j) AS g FROM gs_inner3 WHERE gs_inner3.k = gs_outer.k GROUP BY GROUPING SETS ((gs_inner3.j), (gs_inner3.x))) t WHERE t.g = 1) FROM gs_outer ORDER BY gs_outer.k;
+
+onlyif top_down_decorrelation
+query II rowsort
+SELECT gs_outer.k, (SELECT count(*) FROM (SELECT GROUPING(gs_inner3.j) AS g FROM gs_inner3 WHERE gs_inner3.k = gs_outer.k GROUP BY GROUPING SETS ((gs_inner3.j), (gs_inner3.x))) t WHERE t.g = 1) FROM gs_outer ORDER BY gs_outer.k;
+----
+1 1
+2 1
+4 0
+5 1
+NULL 0
 
 statement ok
 DROP TABLE gs_inner3;
 
 # The correlated column does not have to appear in the grouping set at all.
+skipif top_down_decorrelation
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT gs_outer.k, EXISTS (SELECT 1 FROM gs_inner WHERE gs_inner.k = gs_outer.k GROUP BY ROLLUP(gs_inner.j)) FROM gs_outer;
+
+onlyif top_down_decorrelation
+query IB rowsort
+SELECT gs_outer.k, EXISTS (SELECT 1 FROM gs_inner WHERE gs_inner.k = gs_outer.k GROUP BY ROLLUP(gs_inner.j)) FROM gs_outer;
+----
+1 true
+2 true
+4 true
+5 true
+NULL true
 
 # The `IN` form of the same subquery decorrelates: the correlation repeats the
 # `IN` predicate, so the pull up drops it and adds no column to the grouping
@@ -3797,12 +4257,34 @@ SELECT gs_outer.k, gs_outer.k IN (SELECT gs_inner.k FROM gs_inner WHERE gs_inner
 NULL NULL
 
 # `NOT EXISTS` too.
+skipif top_down_decorrelation
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT gs_outer.k, NOT EXISTS (SELECT 1 FROM gs_inner WHERE gs_inner.k = gs_outer.k GROUP BY ROLLUP(gs_inner.k)) FROM gs_outer;
 
+onlyif top_down_decorrelation
+query IB rowsort
+SELECT gs_outer.k, NOT EXISTS (SELECT 1 FROM gs_inner WHERE gs_inner.k = gs_outer.k GROUP BY ROLLUP(gs_inner.k)) FROM gs_outer;
+----
+1 false
+2 false
+4 false
+5 false
+NULL false
+
 # And a correlated scalar subquery.
+skipif top_down_decorrelation
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression ScalarSubquery
 SELECT gs_outer.k, (SELECT count(*) FROM gs_inner WHERE gs_inner.k = gs_outer.k GROUP BY ROLLUP(gs_inner.k) LIMIT 1) FROM gs_outer;
+
+onlyif top_down_decorrelation
+query II rowsort
+SELECT gs_outer.k, (SELECT count(*) FROM gs_inner WHERE gs_inner.k = gs_outer.k GROUP BY ROLLUP(gs_inner.k) LIMIT 1) FROM gs_outer;
+----
+1 1
+2 1
+4 0
+5 1
+NULL 0
 
 # When every set already groups by the correlated column the pull up adds
 # nothing, so the subquery still decorrelates and keeps its results.
@@ -4064,6 +4546,7 @@ set datafusion.explain.logical_plan_only = true;
 
 # The correlated filter is on the right side of a LEFT JOIN, so the subquery
 # stays correlated.
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT oj_outer.k, EXISTS (SELECT 1 FROM oj_a LEFT JOIN (SELECT * FROM oj_b WHERE oj_b.y = oj_outer.k) AS b ON oj_a.id = b.id WHERE b.y IS NULL) AS e FROM oj_outer;
 ----
@@ -4082,40 +4565,105 @@ logical_plan
 
 # It errors rather than returning wrong results. The right answer is
 # `(1, true), (5, true)`.
+skipif top_down_decorrelation
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT oj_outer.k, EXISTS (SELECT 1 FROM oj_a LEFT JOIN (SELECT * FROM oj_b WHERE oj_b.y = oj_outer.k) AS b ON oj_a.id = b.id WHERE b.y IS NULL) AS e FROM oj_outer;
 
+onlyif top_down_decorrelation
+query IB rowsort
+SELECT oj_outer.k, EXISTS (SELECT 1 FROM oj_a LEFT JOIN (SELECT * FROM oj_b WHERE oj_b.y = oj_outer.k) AS b ON oj_a.id = b.id WHERE b.y IS NULL) AS e FROM oj_outer;
+----
+1 true
+5 true
+
 # The same for IN. The right answer is `(1, true), (5, NULL)`.
+skipif top_down_decorrelation
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression InSubquery
 SELECT oj_outer.k, oj_outer.k IN (SELECT b.y FROM oj_a LEFT JOIN (SELECT * FROM oj_b WHERE oj_b.y = oj_outer.k) AS b ON oj_a.id = b.id) AS m FROM oj_outer;
 
+onlyif top_down_decorrelation
+query IB rowsort
+SELECT oj_outer.k, oj_outer.k IN (SELECT b.y FROM oj_a LEFT JOIN (SELECT * FROM oj_b WHERE oj_b.y = oj_outer.k) AS b ON oj_a.id = b.id) AS m FROM oj_outer;
+----
+1 true
+5 NULL
+
 # And for EXISTS and NOT EXISTS in WHERE. `oj_a` is never empty, so the right
 # answers are every row and no row.
+skipif top_down_decorrelation
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT oj_outer.k FROM oj_outer WHERE EXISTS (SELECT 1 FROM oj_a LEFT JOIN (SELECT * FROM oj_b WHERE oj_b.y = oj_outer.k) AS b ON oj_a.id = b.id);
 
+onlyif top_down_decorrelation
+query I rowsort
+SELECT oj_outer.k FROM oj_outer WHERE EXISTS (SELECT 1 FROM oj_a LEFT JOIN (SELECT * FROM oj_b WHERE oj_b.y = oj_outer.k) AS b ON oj_a.id = b.id);
+----
+1
+5
+
+skipif top_down_decorrelation
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT oj_outer.k FROM oj_outer WHERE NOT EXISTS (SELECT 1 FROM oj_a LEFT JOIN (SELECT * FROM oj_b WHERE oj_b.y = oj_outer.k) AS b ON oj_a.id = b.id);
 
+onlyif top_down_decorrelation
+query I rowsort
+SELECT oj_outer.k FROM oj_outer WHERE NOT EXISTS (SELECT 1 FROM oj_a LEFT JOIN (SELECT * FROM oj_b WHERE oj_b.y = oj_outer.k) AS b ON oj_a.id = b.id);
+----
+
 # And for a scalar subquery. The right answer is `(1, 1), (5, 2)`.
+skipif top_down_decorrelation
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression ScalarSubquery
 SELECT oj_outer.k, (SELECT count(*) FROM oj_a LEFT JOIN (SELECT * FROM oj_b WHERE oj_b.y = oj_outer.k) AS b ON oj_a.id = b.id WHERE b.y IS NULL) AS c FROM oj_outer;
 
+onlyif top_down_decorrelation
+query II rowsort
+SELECT oj_outer.k, (SELECT count(*) FROM oj_a LEFT JOIN (SELECT * FROM oj_b WHERE oj_b.y = oj_outer.k) AS b ON oj_a.id = b.id WHERE b.y IS NULL) AS c FROM oj_outer;
+----
+1 1
+5 2
+
 # The left side of a RIGHT JOIN, and either side of a FULL JOIN.
+skipif top_down_decorrelation
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT oj_outer.k, EXISTS (SELECT 1 FROM (SELECT * FROM oj_b WHERE oj_b.y = oj_outer.k) AS b RIGHT JOIN oj_a ON oj_a.id = b.id WHERE b.y IS NULL) AS e FROM oj_outer;
 
+onlyif top_down_decorrelation
+query IB rowsort
+SELECT oj_outer.k, EXISTS (SELECT 1 FROM (SELECT * FROM oj_b WHERE oj_b.y = oj_outer.k) AS b RIGHT JOIN oj_a ON oj_a.id = b.id WHERE b.y IS NULL) AS e FROM oj_outer;
+----
+1 true
+5 true
+
+skipif top_down_decorrelation
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT oj_outer.k, EXISTS (SELECT 1 FROM (SELECT * FROM oj_b WHERE oj_b.y = oj_outer.k) AS b FULL JOIN oj_a ON oj_a.id = b.id WHERE b.y IS NULL) AS e FROM oj_outer;
 
+onlyif top_down_decorrelation
+query error This feature is not implemented: top\-down decorrelation through Full Join
+SELECT oj_outer.k, EXISTS (SELECT 1 FROM (SELECT * FROM oj_b WHERE oj_b.y = oj_outer.k) AS b FULL JOIN oj_a ON oj_a.id = b.id WHERE b.y IS NULL) AS e FROM oj_outer;
+
+skipif top_down_decorrelation
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT oj_outer.k, EXISTS (SELECT 1 FROM oj_a FULL JOIN (SELECT * FROM oj_b WHERE oj_b.y = oj_outer.k) AS b ON oj_a.id = b.id WHERE b.y IS NULL) AS e FROM oj_outer;
 
+onlyif top_down_decorrelation
+query error This feature is not implemented: top\-down decorrelation through Full Join
+SELECT oj_outer.k, EXISTS (SELECT 1 FROM oj_a FULL JOIN (SELECT * FROM oj_b WHERE oj_b.y = oj_outer.k) AS b ON oj_a.id = b.id WHERE b.y IS NULL) AS e FROM oj_outer;
+
 # The filter can sit deeper below the nullable side, here under an inner join.
+skipif top_down_decorrelation
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT oj_outer.k, EXISTS (SELECT 1 FROM oj_a LEFT JOIN (SELECT oj_b.id, oj_b.y FROM oj_b JOIN oj_a AS a2 ON oj_b.id = a2.id WHERE oj_b.y = oj_outer.k) AS b ON oj_a.id = b.id WHERE b.y IS NULL) AS e FROM oj_outer;
 
+onlyif top_down_decorrelation
+query IB rowsort
+SELECT oj_outer.k, EXISTS (SELECT 1 FROM oj_a LEFT JOIN (SELECT oj_b.id, oj_b.y FROM oj_b JOIN oj_a AS a2 ON oj_b.id = a2.id WHERE oj_b.y = oj_outer.k) AS b ON oj_a.id = b.id WHERE b.y IS NULL) AS e FROM oj_outer;
+----
+1 true
+5 true
+
 # A correlated filter on the preserved side of a LEFT JOIN is still pulled up.
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT oj_outer.k, EXISTS (SELECT 1 FROM (SELECT * FROM oj_a WHERE oj_a.id = oj_outer.k) AS a LEFT JOIN oj_b ON a.id = oj_b.id WHERE oj_b.y IS NULL) AS e FROM oj_outer;
 ----
@@ -4146,6 +4694,7 @@ SELECT oj_outer.k, EXISTS (SELECT 1 FROM oj_b RIGHT JOIN (SELECT * FROM oj_a WHE
 5 false
 
 # And one on either side of an inner join.
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT oj_outer.k, EXISTS (SELECT 1 FROM oj_a JOIN (SELECT * FROM oj_b WHERE oj_b.y = oj_outer.k) AS b ON oj_a.id = b.id) AS e FROM oj_outer;
 ----
@@ -4168,6 +4717,7 @@ SELECT oj_outer.k, EXISTS (SELECT 1 FROM oj_a JOIN (SELECT * FROM oj_b WHERE oj_
 
 # A correlated filter above the outer join is pulled up as before, even when it
 # reads a column of the nullable side.
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT oj_outer.k FROM oj_outer WHERE EXISTS (SELECT 1 FROM oj_a LEFT JOIN oj_b ON oj_a.id = oj_b.id WHERE oj_b.y = oj_outer.k);
 ----
@@ -4187,6 +4737,7 @@ SELECT oj_outer.k FROM oj_outer WHERE EXISTS (SELECT 1 FROM oj_a LEFT JOIN oj_b 
 
 # A null-rejecting filter above the outer join makes it an inner join, so the
 # subquery is still decorrelated (in a later optimizer pass).
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT oj_outer.k, EXISTS (SELECT 1 FROM oj_a LEFT JOIN (SELECT * FROM oj_b WHERE oj_b.y = oj_outer.k) AS b ON oj_a.id = b.id WHERE b.y > 0) AS e FROM oj_outer;
 ----
@@ -4233,6 +4784,7 @@ statement ok
 set datafusion.explain.logical_plan_only = true;
 
 # The correlated filter is below the window, so the window is partitioned by b.y.
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT win_outer.k FROM win_outer WHERE EXISTS (SELECT 1 FROM (SELECT b.id, row_number() OVER (ORDER BY b.id) AS rn FROM (SELECT * FROM win_inner WHERE win_inner.y = win_outer.k) AS b) AS w WHERE w.rn = 1);
 ----
@@ -4278,6 +4830,7 @@ SELECT win_outer.k, (SELECT max(w.rn) FROM (SELECT row_number() OVER (ORDER BY w
 
 # A correlated filter above the window is still pulled up, because the window
 # input does not depend on the outer row.
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT win_outer.k FROM win_outer WHERE EXISTS (SELECT 1 FROM (SELECT win_inner.id, row_number() OVER (ORDER BY win_inner.id) AS rn FROM win_inner) AS w WHERE w.id = win_outer.k AND w.rn = 2);
 ----
@@ -4348,27 +4901,68 @@ SELECT win_outer.k, (SELECT max(w.rn) FROM (SELECT row_number() OVER (ORDER BY w
 
 # `-0.0 = 0.0` holds but a window partition keeps the two apart, so a float
 # `y` keeps the subquery correlated. The right answer is `(1, 2), (2, NULL), (5, NULL)`.
+skipif top_down_decorrelation
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression ScalarSubquery
 SELECT win_outer.k, (SELECT max(w.rn) FROM (SELECT row_number() OVER (ORDER BY v.id) AS rn FROM (VALUES (1, 0.0), (2, -0.0)) AS v(id, f) WHERE v.f = CAST(win_outer.k - 1 AS DOUBLE)) AS w) AS m FROM win_outer ORDER BY win_outer.k;
 
+onlyif top_down_decorrelation
+query II rowsort
+SELECT win_outer.k, (SELECT max(w.rn) FROM (SELECT row_number() OVER (ORDER BY v.id) AS rn FROM (VALUES (1, 0.0), (2, -0.0)) AS v(id, f) WHERE v.f = CAST(win_outer.k - 1 AS DOUBLE)) AS w) AS m FROM win_outer ORDER BY win_outer.k;
+----
+1 2
+2 NULL
+5 NULL
+
 # A volatile outer expression can match several `y` values for one outer row, so
 # the subquery stays correlated.
+skipif top_down_decorrelation
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression ScalarSubquery
+SELECT win_outer.k, (SELECT max(w.rn) FROM (SELECT row_number() OVER (ORDER BY win_inner.id) AS rn FROM win_inner WHERE win_inner.y = win_outer.k + CAST(random() * 0 AS INT)) AS w) AS m FROM win_outer ORDER BY win_outer.k;
+
+onlyif top_down_decorrelation
+query error This feature is not implemented: top\-down decorrelation of a volatile scalar subquery subquery
 SELECT win_outer.k, (SELECT max(w.rn) FROM (SELECT row_number() OVER (ORDER BY win_inner.id) AS rn FROM win_inner WHERE win_inner.y = win_outer.k + CAST(random() * 0 AS INT)) AS w) AS m FROM win_outer ORDER BY win_outer.k;
 
 # A lossy `CAST(f AS INT) = k` matches several `f` values for one outer row, so
 # the subquery stays correlated. The right answer is `(1, 2), (2, NULL), (5, NULL)`.
+skipif top_down_decorrelation
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression ScalarSubquery
 SELECT win_outer.k, (SELECT max(w.rn) FROM (SELECT row_number() OVER (ORDER BY v.id) AS rn FROM (VALUES (1, 1.2), (2, 1.4)) AS v(id, f) WHERE CAST(v.f AS INT) = win_outer.k) AS w) AS m FROM win_outer ORDER BY win_outer.k;
 
+onlyif top_down_decorrelation
+query II rowsort
+SELECT win_outer.k, (SELECT max(w.rn) FROM (SELECT row_number() OVER (ORDER BY v.id) AS rn FROM (VALUES (1, 1.2), (2, 1.4)) AS v(id, f) WHERE CAST(v.f AS INT) = win_outer.k) AS w) AS m FROM win_outer ORDER BY win_outer.k;
+----
+1 2
+2 NULL
+5 NULL
+
 # A window over an aggregate with count bug handling stays correlated.
+skipif top_down_decorrelation
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression ScalarSubquery
 SELECT win_outer.k, (SELECT count(*) OVER () FROM (SELECT count(*) AS c FROM win_inner WHERE win_inner.y = win_outer.k) AS a) AS m FROM win_outer ORDER BY win_outer.k;
 
+onlyif top_down_decorrelation
+query II rowsort
+SELECT win_outer.k, (SELECT count(*) OVER () FROM (SELECT count(*) AS c FROM win_inner WHERE win_inner.y = win_outer.k) AS a) AS m FROM win_outer ORDER BY win_outer.k;
+----
+1 1
+2 1
+5 1
+
 # A projection that drops the aggregate column keeps the count bug handling, so
 # the subquery stays correlated. The right answer is `(1, 1), (2, 1), (5, 1)`.
+skipif top_down_decorrelation
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression ScalarSubquery
 SELECT win_outer.k, (SELECT count(*) OVER () FROM (SELECT 1 AS x FROM (SELECT count(*) AS c FROM win_inner WHERE win_inner.y = win_outer.k) AS a) AS b) AS m FROM win_outer ORDER BY win_outer.k;
+
+onlyif top_down_decorrelation
+query II rowsort
+SELECT win_outer.k, (SELECT count(*) OVER () FROM (SELECT 1 AS x FROM (SELECT count(*) AS c FROM win_inner WHERE win_inner.y = win_outer.k) AS a) AS b) AS m FROM win_outer ORDER BY win_outer.k;
+----
+1 1
+2 1
+5 1
 
 # Without the window, the constant keeps its value for an outer row without a match.
 query II
@@ -4381,27 +4975,74 @@ SELECT win_outer.k, (SELECT b.x FROM (SELECT 1 AS x FROM (SELECT count(*) AS c F
 # An aggregate without `GROUP BY` returns a row for an outer row without a match.
 # A window above it keeps the subquery correlated, whatever node sits between
 # them. The right answer for each scalar case is `(1, 1), (2, 1), (5, 1)`.
+skipif top_down_decorrelation
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression ScalarSubquery
 SELECT win_outer.k, (SELECT count(*) OVER () FROM (SELECT DISTINCT a.c FROM (SELECT count(*) AS c FROM win_inner WHERE win_inner.y = win_outer.k) AS a) AS b) AS m FROM win_outer ORDER BY win_outer.k;
 
+onlyif top_down_decorrelation
+query II rowsort
+SELECT win_outer.k, (SELECT count(*) OVER () FROM (SELECT DISTINCT a.c FROM (SELECT count(*) AS c FROM win_inner WHERE win_inner.y = win_outer.k) AS a) AS b) AS m FROM win_outer ORDER BY win_outer.k;
+----
+1 1
+2 1
+5 1
+
 # A Filter that cannot be evaluated on an empty input.
+skipif top_down_decorrelation
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression ScalarSubquery
+SELECT win_outer.k, (SELECT count(*) OVER () FROM (SELECT a.c FROM (SELECT count(*) AS c FROM win_inner WHERE win_inner.y = win_outer.k) AS a WHERE random() >= 0) AS b) AS m FROM win_outer ORDER BY win_outer.k;
+
+onlyif top_down_decorrelation
+query error This feature is not implemented: top\-down decorrelation of a volatile scalar subquery subquery
 SELECT win_outer.k, (SELECT count(*) OVER () FROM (SELECT a.c FROM (SELECT count(*) AS c FROM win_inner WHERE win_inner.y = win_outer.k) AS a WHERE random() >= 0) AS b) AS m FROM win_outer ORDER BY win_outer.k;
 
 # The same for EXISTS, NOT EXISTS and IN, which do not track count bug handling.
 # The right answers are `1, 2, 5`, no rows, and `1, 2, 5`.
+skipif top_down_decorrelation
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT win_outer.k FROM win_outer WHERE EXISTS (SELECT count(*) OVER () FROM (SELECT count(*) AS c FROM win_inner WHERE win_inner.y = win_outer.k) AS a) ORDER BY win_outer.k;
 
+onlyif top_down_decorrelation
+query I rowsort
+SELECT win_outer.k FROM win_outer WHERE EXISTS (SELECT count(*) OVER () FROM (SELECT count(*) AS c FROM win_inner WHERE win_inner.y = win_outer.k) AS a) ORDER BY win_outer.k;
+----
+1
+2
+5
+
+skipif top_down_decorrelation
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT win_outer.k FROM win_outer WHERE NOT EXISTS (SELECT count(*) OVER () FROM (SELECT count(*) AS c FROM win_inner WHERE win_inner.y = win_outer.k) AS a) ORDER BY win_outer.k;
 
+onlyif top_down_decorrelation
+query I rowsort
+SELECT win_outer.k FROM win_outer WHERE NOT EXISTS (SELECT count(*) OVER () FROM (SELECT count(*) AS c FROM win_inner WHERE win_inner.y = win_outer.k) AS a) ORDER BY win_outer.k;
+----
+
+skipif top_down_decorrelation
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression InSubquery
 SELECT win_outer.k FROM win_outer WHERE 1 IN (SELECT count(*) OVER () FROM (SELECT count(*) AS c FROM win_inner WHERE win_inner.y = win_outer.k) AS a) ORDER BY win_outer.k;
 
+onlyif top_down_decorrelation
+query I rowsort
+SELECT win_outer.k FROM win_outer WHERE 1 IN (SELECT count(*) OVER () FROM (SELECT count(*) AS c FROM win_inner WHERE win_inner.y = win_outer.k) AS a) ORDER BY win_outer.k;
+----
+1
+2
+5
+
 # And for LATERAL.
+skipif top_down_decorrelation
 statement error DataFusion error: This feature is not implemented: Physical plan does not support undecorrelated Subquery
 SELECT win_outer.k, s.n FROM win_outer, LATERAL (SELECT count(*) OVER () AS n FROM (SELECT count(*) AS c FROM win_inner WHERE win_inner.y = win_outer.k) AS a) AS s ORDER BY win_outer.k;
+
+onlyif top_down_decorrelation
+query II rowsort
+SELECT win_outer.k, s.n FROM win_outer, LATERAL (SELECT count(*) OVER () AS n FROM (SELECT count(*) AS c FROM win_inner WHERE win_inner.y = win_outer.k) AS a) AS s ORDER BY win_outer.k;
+----
+1 1
+2 1
+5 1
 
 # An aggregate with `GROUP BY` returns no row for an outer row without a match,
 # so the window above it is partitioned.
@@ -4442,6 +5083,7 @@ CREATE TABLE unnest_inner(id INT, arr INT[]) AS VALUES (1, [3, 4]), (2, [5]);
 statement ok
 set datafusion.explain.logical_plan_only = true;
 
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT unnest_outer.k FROM unnest_outer WHERE EXISTS (SELECT 1 FROM (SELECT unnest(t.arr) AS u FROM (SELECT * FROM unnest_inner WHERE unnest_inner.id = unnest_outer.k) AS t) AS x WHERE x.u = 3);
 ----
@@ -4468,6 +5110,7 @@ SELECT unnest_outer.k FROM unnest_outer WHERE NOT EXISTS (SELECT 1 FROM (SELECT 
 2
 
 # The correlated column is selected next to the unnested one.
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT unnest_outer.k, s.u FROM unnest_outer, LATERAL (SELECT i.id, unnest(i.arr) AS u FROM unnest_inner AS i WHERE i.id = unnest_outer.k) AS s ORDER BY unnest_outer.k, s.u;
 ----
@@ -4515,49 +5158,128 @@ statement ok
 CREATE TABLE nested_agg_inner(id INT, v INT) AS VALUES (1, 10);
 
 # Errors rather than returning wrong rows. Expected `(1, 1), (2, 1)`.
+skipif top_down_decorrelation
 query error Physical plan does not support logical expression ScalarSubquery
 SELECT o.k, (SELECT count(*) FROM (SELECT max(i.v) FROM nested_agg_inner AS i WHERE i.id = o.k)) FROM nested_agg_outer AS o ORDER BY o.k;
 
+onlyif top_down_decorrelation
+query II rowsort
+SELECT o.k, (SELECT count(*) FROM (SELECT max(i.v) FROM nested_agg_inner AS i WHERE i.id = o.k)) FROM nested_agg_outer AS o ORDER BY o.k;
+----
+1 1
+2 1
+
 # Errors rather than returning wrong rows. Expected `(1, 1), (2, 0)`.
+skipif top_down_decorrelation
 query error Physical plan does not support logical expression ScalarSubquery
 SELECT o.k, (SELECT max(n) FROM (SELECT count(*) AS n FROM nested_agg_inner AS i WHERE i.id = o.k)) FROM nested_agg_outer AS o ORDER BY o.k;
 
+onlyif top_down_decorrelation
+query II rowsort
+SELECT o.k, (SELECT max(n) FROM (SELECT count(*) AS n FROM nested_agg_inner AS i WHERE i.id = o.k)) FROM nested_agg_outer AS o ORDER BY o.k;
+----
+1 1
+2 0
+
 # IN. Errors rather than returning wrong rows. Expected `2`.
+skipif top_down_decorrelation
 query error Physical plan does not support logical expression InSubquery
 SELECT o.k FROM nested_agg_outer AS o WHERE 0 IN (SELECT max(n) FROM (SELECT count(*) AS n FROM nested_agg_inner AS i WHERE i.id = o.k)) ORDER BY o.k;
 
+onlyif top_down_decorrelation
+query I rowsort
+SELECT o.k FROM nested_agg_outer AS o WHERE 0 IN (SELECT max(n) FROM (SELECT count(*) AS n FROM nested_agg_inner AS i WHERE i.id = o.k)) ORDER BY o.k;
+----
+2
+
 # LATERAL. Errors rather than returning wrong rows. Expected `(1, 1), (2, 0)`.
+skipif top_down_decorrelation
 query error Physical plan does not support logical expression OuterReferenceColumn
 SELECT o.k, s.m FROM nested_agg_outer AS o LEFT JOIN LATERAL (SELECT max(n) AS m FROM (SELECT count(*) AS n FROM nested_agg_inner AS i WHERE i.id = o.k)) AS s ON true ORDER BY o.k;
 
+onlyif top_down_decorrelation
+query II rowsort
+SELECT o.k, s.m FROM nested_agg_outer AS o LEFT JOIN LATERAL (SELECT max(n) AS m FROM (SELECT count(*) AS n FROM nested_agg_inner AS i WHERE i.id = o.k)) AS s ON true ORDER BY o.k;
+----
+1 1
+2 0
+
 # EXISTS. Errors rather than returning wrong rows. Expected `1, 2`.
+skipif top_down_decorrelation
 query error Physical plan does not support logical expression Exists
 SELECT o.k FROM nested_agg_outer AS o WHERE EXISTS (SELECT max(n) FROM (SELECT count(*) AS n FROM nested_agg_inner AS i WHERE i.id = o.k)) ORDER BY o.k;
 
+onlyif top_down_decorrelation
+query I rowsort
+SELECT o.k FROM nested_agg_outer AS o WHERE EXISTS (SELECT max(n) FROM (SELECT count(*) AS n FROM nested_agg_inner AS i WHERE i.id = o.k)) ORDER BY o.k;
+----
+1
+2
+
 # A projection between the aggregates. Errors rather than returning wrong rows. Expected `(1, 2), (2, 1)`.
+skipif top_down_decorrelation
 query error Physical plan does not support logical expression ScalarSubquery
 SELECT o.k, (SELECT max(n2) FROM (SELECT n + 1 AS n2 FROM (SELECT count(*) AS n FROM nested_agg_inner AS i WHERE i.id = o.k))) FROM nested_agg_outer AS o ORDER BY o.k;
 
+onlyif top_down_decorrelation
+query II rowsort
+SELECT o.k, (SELECT max(n2) FROM (SELECT n + 1 AS n2 FROM (SELECT count(*) AS n FROM nested_agg_inner AS i WHERE i.id = o.k))) FROM nested_agg_outer AS o ORDER BY o.k;
+----
+1 2
+2 1
+
 # A filter between the aggregates. Errors rather than returning wrong rows.
 # Expected `(1, 1), (2, 1)`.
+skipif top_down_decorrelation
 query error Physical plan does not support logical expression ScalarSubquery
 SELECT o.k, (SELECT count(*) FROM (SELECT count(*) AS n FROM nested_agg_inner AS i WHERE i.id = o.k) WHERE n >= 0) FROM nested_agg_outer AS o ORDER BY o.k;
 
+onlyif top_down_decorrelation
+query II rowsort
+SELECT o.k, (SELECT count(*) FROM (SELECT count(*) AS n FROM nested_agg_inner AS i WHERE i.id = o.k) WHERE n >= 0) FROM nested_agg_outer AS o ORDER BY o.k;
+----
+1 1
+2 1
+
 # A GROUP BY-only aggregate over the scalar aggregate.
 # Errors rather than returning wrong rows. Expected `(1, 1), (2, 1)`.
+skipif top_down_decorrelation
 query error Physical plan does not support logical expression ScalarSubquery
 SELECT o.k, (SELECT count(*) FROM (SELECT n FROM (SELECT count(*) AS n FROM nested_agg_inner AS i WHERE i.id = o.k) GROUP BY n)) FROM nested_agg_outer AS o ORDER BY o.k;
 
+onlyif top_down_decorrelation
+query II rowsort
+SELECT o.k, (SELECT count(*) FROM (SELECT n FROM (SELECT count(*) AS n FROM nested_agg_inner AS i WHERE i.id = o.k) GROUP BY n)) FROM nested_agg_outer AS o ORDER BY o.k;
+----
+1 1
+2 1
+
 # A grouped aggregate over the scalar aggregate.
 # Errors rather than returning wrong rows. Expected `(1, 1), (2, 1)`.
+skipif top_down_decorrelation
 query error Physical plan does not support logical expression ScalarSubquery
 SELECT o.k, (SELECT max(c) FROM (SELECT n, count(*) AS c FROM (SELECT count(*) AS n FROM nested_agg_inner AS i WHERE i.id = o.k) GROUP BY n)) FROM nested_agg_outer AS o ORDER BY o.k;
+
+onlyif top_down_decorrelation
+query II rowsort
+SELECT o.k, (SELECT max(c) FROM (SELECT n, count(*) AS c FROM (SELECT count(*) AS n FROM nested_agg_inner AS i WHERE i.id = o.k) GROUP BY n)) FROM nested_agg_outer AS o ORDER BY o.k;
+----
+1 1
+2 1
 
 # Returned the right rows before, but is blocked too, since telling it apart
 # needs the outer aggregate evaluated on the inner one's empty input row.
 # Expected `(1, 10), (2, NULL)`.
+skipif top_down_decorrelation
 query error Physical plan does not support logical expression ScalarSubquery
 SELECT o.k, (SELECT max(m) FROM (SELECT max(i.v) AS m FROM nested_agg_inner AS i WHERE i.id = o.k)) FROM nested_agg_outer AS o ORDER BY o.k;
+
+onlyif top_down_decorrelation
+query II rowsort
+SELECT o.k, (SELECT max(m) FROM (SELECT max(i.v) AS m FROM nested_agg_inner AS i WHERE i.id = o.k)) FROM nested_agg_outer AS o ORDER BY o.k;
+----
+1 10
+2 NULL
 
 # A projection over the scalar aggregate is still pulled up.
 query II
@@ -4648,6 +5370,7 @@ WHERE salary > ANY (SELECT salary FROM emp WHERE id <= 3);
 5
 6
 
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT id
 FROM emp
@@ -4710,6 +5433,7 @@ WHERE salary = ANY (SELECT salary FROM emp WHERE id <= 2);
 1
 2
 
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT id
 FROM emp
@@ -4991,40 +5715,96 @@ statement ok
 CREATE TABLE t26234(k INT) AS VALUES (1), (2);
 
 # Query 1: EXISTS
+skipif top_down_decorrelation
 statement error Unsupported correlated subquery: correlated column two.k has the same name as an earlier column of the subquery output
 SELECT t_outer.k FROM t26234 t_outer WHERE EXISTS (
     SELECT 1 FROM t26234 one, t26234 two WHERE one.k = t_outer.k AND two.k = t_outer.k + 1
 );
 
+onlyif top_down_decorrelation
+query I rowsort
+SELECT t_outer.k FROM t26234 t_outer WHERE EXISTS (
+    SELECT 1 FROM t26234 one, t26234 two WHERE one.k = t_outer.k AND two.k = t_outer.k + 1
+);
+----
+1
+
 # Query 2: NOT EXISTS
+skipif top_down_decorrelation
 statement error Unsupported correlated subquery: correlated column two.k has the same name as an earlier column of the subquery output
 SELECT t_outer.k FROM t26234 t_outer WHERE NOT EXISTS (
     SELECT 1 FROM t26234 one, t26234 two WHERE one.k = t_outer.k AND two.k = t_outer.k + 1
 );
 
+onlyif top_down_decorrelation
+query I rowsort
+SELECT t_outer.k FROM t26234 t_outer WHERE NOT EXISTS (
+    SELECT 1 FROM t26234 one, t26234 two WHERE one.k = t_outer.k AND two.k = t_outer.k + 1
+);
+----
+2
+
 # Query 3: IN
+skipif top_down_decorrelation
 statement error Unsupported correlated subquery: correlated column two.k has the same name as an earlier column of the subquery output
 SELECT t_outer.k FROM t26234 t_outer WHERE t_outer.k IN (
     SELECT one.k FROM t26234 one, t26234 two WHERE one.k = t_outer.k AND two.k = t_outer.k + 1
 );
 
+onlyif top_down_decorrelation
+query I rowsort
+SELECT t_outer.k FROM t26234 t_outer WHERE t_outer.k IN (
+    SELECT one.k FROM t26234 one, t26234 two WHERE one.k = t_outer.k AND two.k = t_outer.k + 1
+);
+----
+1
+
 # Query 4: Scalar subquery
+skipif top_down_decorrelation
 statement error Unsupported correlated subquery: correlated column two.k has the same name as an earlier column of the subquery output
 SELECT t_outer.k, (
     SELECT count(*) FROM t26234 one, t26234 two WHERE one.k = t_outer.k AND two.k = t_outer.k + 1
 ) FROM t26234 t_outer ORDER BY t_outer.k;
 
+onlyif top_down_decorrelation
+query II rowsort
+SELECT t_outer.k, (
+    SELECT count(*) FROM t26234 one, t26234 two WHERE one.k = t_outer.k AND two.k = t_outer.k + 1
+) FROM t26234 t_outer ORDER BY t_outer.k;
+----
+1 1
+2 0
+
 # Query 5: IN with projection from one relation and correlation from another
+skipif top_down_decorrelation
 statement error Unsupported correlated subquery: correlated column two.k has the same name as an earlier column of the subquery output
 SELECT t_outer.k FROM t26234 t_outer WHERE t_outer.k IN (
     SELECT one.k FROM t26234 one, t26234 two WHERE two.k = t_outer.k + 1
 );
 
+onlyif top_down_decorrelation
+query I rowsort
+SELECT t_outer.k FROM t26234 t_outer WHERE t_outer.k IN (
+    SELECT one.k FROM t26234 one, t26234 two WHERE two.k = t_outer.k + 1
+);
+----
+1
+
 # Query 6: LATERAL join
+skipif top_down_decorrelation
 statement error Unsupported correlated subquery: correlated column two.k has the same name as an earlier column of the subquery output
 SELECT t_outer.k, s.c FROM t26234 t_outer, LATERAL (
     SELECT count(*) AS c FROM t26234 one, t26234 two WHERE one.k = t_outer.k AND two.k = t_outer.k + 1
 ) s;
+
+onlyif top_down_decorrelation
+query II rowsort
+SELECT t_outer.k, s.c FROM t26234 t_outer, LATERAL (
+    SELECT count(*) AS c FROM t26234 one, t26234 two WHERE one.k = t_outer.k AND two.k = t_outer.k + 1
+) s;
+----
+1 1
+2 0
 
 # Same-named columns are fine when only the first one is correlated
 query I
@@ -5053,6 +5833,7 @@ SELECT t_outer.k FROM t26234 t_outer WHERE EXISTS (
 2
 
 # Same-named columns of a derived table inside the subquery
+skipif top_down_decorrelation
 statement error Unsupported correlated subquery: correlated column two.k has the same name as an earlier column of the subquery output
 SELECT t_outer.k FROM t26234 t_outer WHERE EXISTS (
     SELECT 1 FROM (
@@ -5060,12 +5841,33 @@ SELECT t_outer.k FROM t26234 t_outer WHERE EXISTS (
     ) d
 );
 
+onlyif top_down_decorrelation
+query I rowsort
+SELECT t_outer.k FROM t26234 t_outer WHERE EXISTS (
+    SELECT 1 FROM (
+        SELECT * FROM t26234 one, t26234 two WHERE one.k = t_outer.k AND two.k = t_outer.k + 1
+    ) d
+);
+----
+1
+
+skipif top_down_decorrelation
 statement error Unsupported correlated subquery: correlated column two.k has the same name as an earlier column of the subquery output
 SELECT t_outer.k FROM t26234 t_outer WHERE NOT EXISTS (
     SELECT 1 FROM (
         SELECT * FROM t26234 one, t26234 two WHERE one.k = t_outer.k AND two.k = t_outer.k + 1
     ) d
 );
+
+onlyif top_down_decorrelation
+query I rowsort
+SELECT t_outer.k FROM t26234 t_outer WHERE NOT EXISTS (
+    SELECT 1 FROM (
+        SELECT * FROM t26234 one, t26234 two WHERE one.k = t_outer.k AND two.k = t_outer.k + 1
+    ) d
+);
+----
+2
 
 # A derived table with one relation still works
 query I
@@ -5080,17 +5882,37 @@ SELECT t_outer.k FROM t26234 t_outer WHERE EXISTS (
 statement ok
 CREATE TABLE c26234("k:1" INT) AS VALUES (1), (2);
 
+skipif top_down_decorrelation
 statement error Unsupported correlated subquery: correlated column c.k:1 has the same name as an earlier column of the subquery output
 SELECT t_outer.k FROM t26234 t_outer WHERE EXISTS (
     SELECT * FROM t26234 one, t26234 two, c26234 c
     WHERE c."k:1" = t_outer.k AND two.k = 1
 );
 
+onlyif top_down_decorrelation
+query I rowsort
+SELECT t_outer.k FROM t26234 t_outer WHERE EXISTS (
+    SELECT * FROM t26234 one, t26234 two, c26234 c
+    WHERE c."k:1" = t_outer.k AND two.k = 1
+);
+----
+1
+2
+
+skipif top_down_decorrelation
 statement error Unsupported correlated subquery: correlated column c.k:1 has the same name as an earlier column of the subquery output
 SELECT t_outer.k FROM t26234 t_outer WHERE NOT EXISTS (
     SELECT * FROM t26234 one, t26234 two, c26234 c
     WHERE c."k:1" = t_outer.k AND two.k = 1
 );
+
+onlyif top_down_decorrelation
+query I rowsort
+SELECT t_outer.k FROM t26234 t_outer WHERE NOT EXISTS (
+    SELECT * FROM t26234 one, t26234 two, c26234 c
+    WHERE c."k:1" = t_outer.k AND two.k = 1
+);
+----
 
 statement ok
 DROP TABLE c26234;
@@ -5110,6 +5932,7 @@ CREATE TABLE t26692 (a INT, b INT) AS VALUES (1, 1), (2, 2), (3, NULL);
 statement ok
 CREATE TABLE t26692_2 (a INT, b INT) AS VALUES (1, 1), (3, 30), (2, NULL);
 
+skipif top_down_decorrelation
 query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT t.a FROM t26692 t, t26692_2 AS s
 WHERE EXISTS (
@@ -5117,6 +5940,25 @@ WHERE EXISTS (
   CROSS JOIN t26692_2 AS s
 );
 
+onlyif top_down_decorrelation
+query I rowsort
+SELECT t.a FROM t26692 t, t26692_2 AS s
+WHERE EXISTS (
+  SELECT 1 FROM (SELECT * FROM t26692_2 AS s WHERE s.a = t.a) x
+  CROSS JOIN t26692_2 AS s
+);
+----
+1
+1
+1
+2
+2
+2
+3
+3
+3
+
+skipif top_down_decorrelation
 query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT t.a FROM t26692 t, t26692_2 AS s
 WHERE NOT EXISTS (
@@ -5124,6 +5966,16 @@ WHERE NOT EXISTS (
   CROSS JOIN t26692_2 AS s
 );
 
+onlyif top_down_decorrelation
+query I rowsort
+SELECT t.a FROM t26692 t, t26692_2 AS s
+WHERE NOT EXISTS (
+  SELECT 1 FROM (SELECT * FROM t26692_2 AS s WHERE s.a = t.a) x
+  CROSS JOIN t26692_2 AS s
+);
+----
+
+skipif top_down_decorrelation
 query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression InSubquery
 SELECT t.a FROM t26692 t, t26692_2 AS s
 WHERE t.a IN (
@@ -5131,21 +5983,64 @@ WHERE t.a IN (
   CROSS JOIN t26692_2 AS s
 );
 
+onlyif top_down_decorrelation
+query I rowsort
+SELECT t.a FROM t26692 t, t26692_2 AS s
+WHERE t.a IN (
+  SELECT x.a FROM (SELECT * FROM t26692_2 AS s WHERE s.b = t.b) x
+  CROSS JOIN t26692_2 AS s
+);
+----
+1
+1
+1
+
+skipif top_down_decorrelation
 query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression ScalarSubquery
 SELECT t.a, (
   SELECT count(*) FROM (SELECT * FROM t26692_2 AS s WHERE s.a = t.a) x
   CROSS JOIN t26692_2 AS s
 ) FROM t26692 t, t26692_2 AS s;
 
+onlyif top_down_decorrelation
+query II rowsort
+SELECT t.a, (
+  SELECT count(*) FROM (SELECT * FROM t26692_2 AS s WHERE s.a = t.a) x
+  CROSS JOIN t26692_2 AS s
+) FROM t26692 t, t26692_2 AS s;
+----
+1 3
+1 3
+1 3
+2 3
+2 3
+2 3
+3 3
+3 3
+3 3
+
 # The plain `t26692_2 AS s` comes first here, and the correlated one below
 # it fills the entry they share.
+skipif top_down_decorrelation
 query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression ScalarSubquery
 SELECT t.a, (
   SELECT count(*) FROM t26692_2 AS s
   CROSS JOIN (SELECT * FROM t26692_2 AS s WHERE s.a = t.a) x
 ) FROM t26692 t;
 
+onlyif top_down_decorrelation
+query II rowsort
+SELECT t.a, (
+  SELECT count(*) FROM t26692_2 AS s
+  CROSS JOIN (SELECT * FROM t26692_2 AS s WHERE s.a = t.a) x
+) FROM t26692 t;
+----
+1 3
+2 3
+3 3
+
 # The `LIMIT` of an `EXISTS` subquery is removed before its input is visited.
+skipif top_down_decorrelation
 query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT t.a FROM t26692 t, t26692_2 AS s
 WHERE EXISTS (
@@ -5154,14 +6049,46 @@ WHERE EXISTS (
   LIMIT 1
 );
 
+onlyif top_down_decorrelation
+query I rowsort
+SELECT t.a FROM t26692 t, t26692_2 AS s
+WHERE EXISTS (
+  SELECT 1 FROM (SELECT * FROM t26692_2 AS s WHERE s.a = t.a) x
+  CROSS JOIN t26692_2 AS s
+  LIMIT 1
+);
+----
+1
+1
+1
+2
+2
+2
+3
+3
+3
+
 # After a first pass keeps the subquery, the filters move below each `s`, so
 # the two `s` differ and the equal scans below them collide instead.
+skipif top_down_decorrelation
 query error Unsupported correlated subquery: correlated column x\.a has the same name as an earlier column of the subquery output
 SELECT t.a FROM t26692 t
 WHERE EXISTS (
   SELECT 1 FROM (SELECT * FROM t26692_2 AS s WHERE s.a = t.a) x
   CROSS JOIN t26692_2 AS s WHERE s.b = 30
 );
+
+onlyif top_down_decorrelation
+query I rowsort
+SELECT t.a FROM t26692 t
+WHERE EXISTS (
+  SELECT 1 FROM (SELECT * FROM t26692_2 AS s WHERE s.a = t.a) x
+  CROSS JOIN t26692_2 AS s WHERE s.b = 30
+);
+----
+1
+2
+3
 
 # Two equal `t26692_2 AS s` without correlated columns of their own still
 # decorrelate.
@@ -5283,28 +6210,67 @@ SELECT o.a FROM t27691 o WHERE EXISTS (
 
 # An aggregate without GROUP BY below the join returns a row for every outer
 # row, so the subquery stays correlated. Expected: 1, 2, 4.
+skipif top_down_decorrelation
 query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT o.a FROM t27691 o WHERE EXISTS (
   SELECT 1 FROM (SELECT count(*) c FROM t27691_i WHERE a = o.a) e, t27691_u u
 ) ORDER BY o.a;
 
+onlyif top_down_decorrelation
+query I rowsort
+SELECT o.a FROM t27691 o WHERE EXISTS (
+  SELECT 1 FROM (SELECT count(*) c FROM t27691_i WHERE a = o.a) e, t27691_u u
+) ORDER BY o.a;
+----
+1
+2
+4
+
 # Expected: no rows.
+skipif top_down_decorrelation
 query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT o.a FROM t27691 o WHERE NOT EXISTS (
   SELECT 1 FROM (SELECT count(*) c FROM t27691_i WHERE a = o.a) e, t27691_u u
 ) ORDER BY o.a;
 
+onlyif top_down_decorrelation
+query I rowsort
+SELECT o.a FROM t27691 o WHERE NOT EXISTS (
+  SELECT 1 FROM (SELECT count(*) c FROM t27691_i WHERE a = o.a) e, t27691_u u
+) ORDER BY o.a;
+----
+
 # Expected: 4 (its count is 0).
+skipif top_down_decorrelation
 query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression InSubquery
 SELECT o.a FROM t27691 o WHERE o.a - 4 IN (
   SELECT e.c FROM (SELECT count(*) c FROM t27691_i WHERE a = o.a) e, t27691_u u
 ) ORDER BY o.a;
 
+onlyif top_down_decorrelation
+query I rowsort
+SELECT o.a FROM t27691 o WHERE o.a - 4 IN (
+  SELECT e.c FROM (SELECT count(*) c FROM t27691_i WHERE a = o.a) e, t27691_u u
+) ORDER BY o.a;
+----
+4
+
 # Expected: (1, true), (2, true), (4, true).
+skipif top_down_decorrelation
 query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT o.a, EXISTS (
   SELECT 1 FROM (SELECT sum(a) s FROM t27691_i WHERE a = o.a) e, t27691_u u
 ) FROM t27691 o ORDER BY o.a;
+
+onlyif top_down_decorrelation
+query IB rowsort
+SELECT o.a, EXISTS (
+  SELECT 1 FROM (SELECT sum(a) s FROM t27691_i WHERE a = o.a) e, t27691_u u
+) FROM t27691 o ORDER BY o.a;
+----
+1 true
+2 true
+4 true
 
 # Below an Unnest, the aggregate is still pulled up. These queries give no
 # row for an outer row without a match either way.
@@ -5339,14 +6305,27 @@ SELECT o.a FROM t27691 o WHERE EXISTS (
 
 # A correlated filter below the side an outer join fills with NULLs stays
 # below the join. Expected: (1, 2), (2, 4), (4, 2).
+skipif top_down_decorrelation
 query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression ScalarSubquery
 SELECT o.a, (
   SELECT count(*) FROM t27691_u u
   LEFT JOIN (SELECT a AS x FROM t27691_i WHERE a = o.a) e ON true
 ) FROM t27691 o ORDER BY o.a;
 
+onlyif top_down_decorrelation
+query II rowsort
+SELECT o.a, (
+  SELECT count(*) FROM t27691_u u
+  LEFT JOIN (SELECT a AS x FROM t27691_i WHERE a = o.a) e ON true
+) FROM t27691 o ORDER BY o.a;
+----
+1 2
+2 4
+4 2
+
 # The check for a correlated column whose name repeats also holds through the
 # join.
+skipif top_down_decorrelation
 query error
 SELECT o.a FROM t27691 o WHERE EXISTS (
   SELECT 1 FROM (SELECT a FROM t27691_i WHERE a = o.a) e, t27691_i
@@ -5357,11 +6336,32 @@ caused by
 Error during planning: Unsupported correlated subquery: correlated column t27691_i.a has the same name as an earlier column of the subquery output
 
 
+onlyif top_down_decorrelation
+query I rowsort
+SELECT o.a FROM t27691 o WHERE EXISTS (
+  SELECT 1 FROM (SELECT a FROM t27691_i WHERE a = o.a) e, t27691_i
+) ORDER BY o.a;
+----
+1
+2
+
+
 # A correlated non-equality filter is not decorrelated.
+skipif top_down_decorrelation
 query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression ScalarSubquery
 SELECT (
   SELECT count(*) FROM (SELECT a AS x FROM t27691_i) e, t27691_u u WHERE e.x < o.a
 ) FROM t27691 o;
+
+onlyif top_down_decorrelation
+query I rowsort
+SELECT (
+  SELECT count(*) FROM (SELECT a AS x FROM t27691_i) e, t27691_u u WHERE e.x < o.a
+) FROM t27691 o;
+----
+0
+2
+8
 
 statement ok
 DROP TABLE t27691;

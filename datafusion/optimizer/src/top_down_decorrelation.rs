@@ -424,7 +424,6 @@ impl Lowerer {
         if CorrelationScope::from_plan(plan).is_some() {
             return internal_err!("correlation scope is outside its subquery body");
         }
-
         if let LogicalPlan::TableScan(scan) = plan
             && scan.source.cte_work_table_name().is_some()
         {
@@ -660,7 +659,9 @@ impl Lowerer {
             {
                 *probe = decode_run_end_operand(probe.clone(), values.data_type());
                 encoded_nulls = true;
-            } else if !supports_null_equal_identity(&data_type) {
+            } else if !supports_null_equal_identity(&data_type)
+                && !matches!(data_type, DataType::Decimal128(_, _))
+            {
                 return not_impl_err!(
                     "top-down decorrelation of quantified comparison with probe type {data_type}"
                 );

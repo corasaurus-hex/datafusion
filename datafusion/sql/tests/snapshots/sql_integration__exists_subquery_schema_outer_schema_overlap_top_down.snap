@@ -1,0 +1,18 @@
+---
+source: datafusion/sql/tests/sql_integration.rs
+expression: plan
+---
+Projection: person.id
+  Filter: person.id = p.id AND EXISTS (<subquery>)
+    Subquery:
+      CorrelationScope
+        Projection: person.first_name
+          Filter: person.id = p2.id AND person.last_name = outer_ref(p.last_name) AND person.state = outer_ref(p.state)
+            Cross Join:
+              TableScan: person
+              SubqueryAlias: p2
+                TableScan: person
+    Cross Join:
+      TableScan: person
+      SubqueryAlias: p
+        TableScan: person

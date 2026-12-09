@@ -8,16 +8,22 @@ use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Result, not_impl_err};
 use datafusion_expr::logical_plan::{SetOperation, Sort};
 use datafusion_expr::{
-    CorrelationScope, Expr, Filter, Join, JoinType, LogicalPlan, Projection, WriteOp,
+    CorrelationScope, Expr, Filter, Join, JoinType, LogicalPlan, LogicalPlanBuilder,
+    Projection, WriteOp,
 };
 
-use super::{Lowerer, Rewriter, has_correlation};
+use super::{Lowerer, Rewriter, has_correlation, lateral_body};
 
 impl Lowerer {
     pub(super) fn expand_subquery_placement(
         &mut self,
         plan: &LogicalPlan,
     ) -> Result<Option<LogicalPlan>> {
+        if let LogicalPlan::Join(join) = plan
+            && let Some(join) = include_preceding_lateral_input(join)?
+        {
+            return Ok(Some(LogicalPlan::Join(join)));
+        }
         match plan {
             LogicalPlan::Join(join)
                 if join.join_type == JoinType::Inner
@@ -74,6 +80,60 @@ impl Lowerer {
             _ => Ok(None),
         }
     }
+}
+
+fn include_preceding_lateral_input(join: &Join) -> Result<Option<Join>> {
+    if join.join_type != JoinType::Inner
+        || join.null_aware
+        || !join.on.is_empty()
+        || join.filter.is_some()
+    {
+        return Ok(None);
+    }
+    let LogicalPlan::Join(nested) = join.right.as_ref() else {
+        return Ok(None);
+    };
+    if !matches!(nested.join_type, JoinType::Inner | JoinType::Left) || nested.null_aware
+    {
+        return Ok(None);
+    }
+    let Some((body, Some(scope))) = lateral_body(&nested.right) else {
+        return Ok(None);
+    };
+    let prefix = join.left.schema().fields().len();
+    if scope.original_schema.fields().len()
+        != prefix + nested.left.schema().fields().len()
+    {
+        return Ok(None);
+    }
+    let has_preceding_reference = body.apply_with_subqueries(|plan| {
+        plan.apply_expressions(|expr| {
+            Ok(if expr.exists(|expr| {
+                Ok(matches!(expr, Expr::BoundOuterReferenceColumn(reference)
+                    if reference.binding.frame == scope.id && reference.binding.slot < prefix))
+            })? {
+                TreeNodeRecursion::Stop
+            } else {
+                TreeNodeRecursion::Continue
+            })
+        })
+    })? == TreeNodeRecursion::Stop;
+    if !has_preceding_reference {
+        return Ok(None);
+    }
+    // The preserved input of the LATERAL join must supply the complete
+    // lexical frame, including preceding FROM items.
+    let left = LogicalPlanBuilder::from(Arc::clone(&join.left))
+        .cross_join(nested.left.as_ref().clone())?
+        .build()?;
+    if left.schema().as_ref() != scope.original_schema.as_ref() {
+        return Ok(None);
+    }
+    Ok(Some(Join {
+        left: Arc::new(left),
+        schema: Arc::clone(&join.schema),
+        ..nested.clone()
+    }))
 }
 
 fn has_correlated_subquery(expr: &Expr) -> Result<bool> {

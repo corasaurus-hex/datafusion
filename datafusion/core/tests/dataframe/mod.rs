@@ -3577,16 +3577,34 @@ async fn test_count_wildcard_on_aggregate() -> Result<()> {
 async fn test_count_wildcard_on_where_scalar_subquery() -> Result<()> {
     let ctx = create_join_context()?;
 
-    let sql_results = ctx
+    let sql = ctx
         .sql("select a,b from t1 where (select count(*) from t2 where t1.a = t2.a)>0;")
-        .await?
-        .explain(false, false)?
-        .collect()
         .await?;
+    let expected = [
+        "+-----+---+",
+        "| a   | b |",
+        "+-----+---+",
+        "| 10  | b |",
+        "| 100 | d |",
+        "+-----+---+",
+    ];
+    let sql_results = sql.clone().explain(false, false)?.collect().await?;
+    datafusion::assert_batches_sorted_eq!(&expected, &sql.collect().await?);
 
-    assert_snapshot!(
-        pretty_format_batches(&sql_results).unwrap(),
-        @r"
+    if ctx
+        .copied_config()
+        .options()
+        .optimizer
+        .enable_top_down_decorrelation
+    {
+        assert_snapshot!(
+            "count_wildcard_on_where_scalar_subquery_top_down_sql",
+            pretty_format_batches(&sql_results).unwrap()
+        );
+    } else {
+        assert_snapshot!(
+            pretty_format_batches(&sql_results).unwrap(),
+            @r"
     +---------------+--------------------------------------------------------------------------------------------------------------------------+
     | plan_type     | plan                                                                                                                     |
     +---------------+--------------------------------------------------------------------------------------------------------------------------+
@@ -3612,7 +3630,8 @@ async fn test_count_wildcard_on_where_scalar_subquery() -> Result<()> {
     |               |                                                                                                                          |
     +---------------+--------------------------------------------------------------------------------------------------------------------------+
     "
-    );
+        );
+    }
 
     // In the same SessionContext, AliasGenerator will increase subquery_alias id by 1
     // https://github.com/apache/datafusion/blame/cf45eb9020092943b96653d70fafb143cc362e19/datafusion/optimizer/src/alias.rs#L40-L43
@@ -3620,7 +3639,7 @@ async fn test_count_wildcard_on_where_scalar_subquery() -> Result<()> {
     let ctx = create_join_context()?;
     let agg_expr = count_all();
     let agg_expr_col = col(agg_expr.schema_name().to_string());
-    let df_results = ctx
+    let df = ctx
         .table("t1")
         .await?
         .filter(
@@ -3634,14 +3653,24 @@ async fn test_count_wildcard_on_where_scalar_subquery() -> Result<()> {
             ))
             .gt(lit(ScalarValue::UInt8(Some(0)))),
         )?
-        .select(vec![col("t1.a"), col("t1.b")])?
-        .explain(false, false)?
-        .collect()
-        .await?;
+        .select(vec![col("t1.a"), col("t1.b")])?;
+    let df_results = df.clone().explain(false, false)?.collect().await?;
+    datafusion::assert_batches_sorted_eq!(&expected, &df.collect().await?);
 
-    assert_snapshot!(
-        pretty_format_batches(&df_results).unwrap(),
-        @r"
+    if ctx
+        .copied_config()
+        .options()
+        .optimizer
+        .enable_top_down_decorrelation
+    {
+        assert_snapshot!(
+            "count_wildcard_on_where_scalar_subquery_top_down_dataframe",
+            pretty_format_batches(&df_results).unwrap()
+        );
+    } else {
+        assert_snapshot!(
+            pretty_format_batches(&df_results).unwrap(),
+            @r"
     +---------------+--------------------------------------------------------------------------------------------------------------------------+
     | plan_type     | plan                                                                                                                     |
     +---------------+--------------------------------------------------------------------------------------------------------------------------+
@@ -3667,7 +3696,8 @@ async fn test_count_wildcard_on_where_scalar_subquery() -> Result<()> {
     |               |                                                                                                                          |
     +---------------+--------------------------------------------------------------------------------------------------------------------------+
     "
-    );
+        );
+    }
 
     Ok(())
 }

@@ -1369,6 +1369,33 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         group_by_exprs: &[Expr],
         aggr_exprs: &[Expr],
     ) -> Result<AggregatePlanResult> {
+        if self
+            .context_provider
+            .options()
+            .optimizer
+            .enable_top_down_decorrelation
+        {
+            for expr in aggr_exprs {
+                let Expr::AggregateFunction(function) = expr else {
+                    continue;
+                };
+                let mut inputs = function
+                    .params
+                    .args
+                    .iter()
+                    .chain(function.params.filter.as_deref())
+                    .chain(function.params.order_by.iter().map(|sort| &sort.expr));
+                // SQL assigns an aggregate to the closest query level referenced by its inputs.
+                if inputs.clone().any(Expr::contains_outer)
+                    && !inputs.any(Expr::any_column_refs)
+                {
+                    return not_impl_err!(
+                        "an aggregate over only outer references belongs to an outer query level"
+                    );
+                }
+            }
+        }
+
         // create the aggregate plan
         let options =
             LogicalPlanBuilderOptions::new().with_add_implicit_group_by_exprs(true);

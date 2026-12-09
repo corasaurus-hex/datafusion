@@ -1,0 +1,14 @@
+---
+source: datafusion/optimizer/tests/optimizer_integration.rs
+expression: "format!(\"{plan}\")"
+---
+Projection: test.col_utf8
+  Filter: NOT __df_exists_right_2.mark IS TRUE
+    Projection: test.col_utf8, __df_exists_right_2.mark
+      LeftMark Join: test.col_int32 = __df_exists_right_2.key_0 Filter: test.col_uint32 != __df_exists_right_2.key_1
+        TableScan: test projection=[col_int32, col_uint32, col_utf8]
+        SubqueryAlias: __df_exists_right_2
+          Projection: t2.col_int32 AS key_0, t2.col_uint32 AS key_1
+            SubqueryAlias: t2
+              Filter: test.col_int32 IS NOT NULL
+                TableScan: test projection=[col_int32, col_uint32]

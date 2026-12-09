@@ -878,14 +878,35 @@ select count(*) from (select unnest(range(0, 100000)) id) t inner join (select u
 # Test implicit LATERAL support for UNNEST
 # Issue: https://github.com/apache/datafusion/issues/13659
 # TODO: https://github.com/apache/datafusion/issues/10048
+skipif top_down_decorrelation
 query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression OuterReferenceColumn\(Field \{ name: "column1", data_type: List\(Field \{ data_type: Int64, nullable: true \}\), nullable: true \}, Column \{ relation: Some\(Bare \{ table: "u" \}\), name: "column1" \}\)
 select * from unnest_table u, unnest(u.column1);
 
+onlyif top_down_decorrelation
+query ??I??I rowsort
+select * from unnest_table u, unnest(u.column1);
+----
+[1, 2, 3] [7] 1 [13, 14] {c0: 1, c1: 2} 1
+[1, 2, 3] [7] 1 [13, 14] {c0: 1, c1: 2} 2
+[1, 2, 3] [7] 1 [13, 14] {c0: 1, c1: 2} 3
+[12] [NULL, 42, NULL] NULL NULL {c0: 7, c1: 8} 12
+[4, 5] [8, 9, 10] 2 [15, 16] {c0: 3, c1: 4} 4
+[4, 5] [8, 9, 10] 2 [15, 16] {c0: 3, c1: 4} 5
+[6] [11, 12] 3 NULL NULL 6
+
 # Test implicit LATERAL support for UNNEST (INNER JOIN)
+skipif top_down_decorrelation
 query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression OuterReferenceColumn\(Field \{ name: "column1", data_type: List\(Field \{ data_type: Int64, nullable: true \}\), nullable: true \}, Column \{ relation: Some\(Bare \{ table: "u" \}\), name: "column1" \}\)
 select * from unnest_table u INNER JOIN unnest(u.column1) AS t(column1) ON u.column3 = t.column1;
 
+onlyif top_down_decorrelation
+query ??I??I rowsort
+select * from unnest_table u INNER JOIN unnest(u.column1) AS t(column1) ON u.column3 = t.column1;
+----
+[1, 2, 3] [7] 1 [13, 14] {c0: 1, c1: 2} 1
+
 # Test implicit LATERAL planning for UNNEST
+skipif top_down_decorrelation
 query TT
 explain select * from unnest_table u, unnest(u.column1);
 ----
@@ -900,7 +921,16 @@ logical_plan
 08)----------EmptyRelation: rows=1
 physical_plan_error This feature is not implemented: Physical plan does not support logical expression OuterReferenceColumn(Field { name: "column1", data_type: List(Field { data_type: Int64, nullable: true }), nullable: true }, Column { relation: Some(Bare { table: "u" }), name: "column1" })
 
+onlyif top_down_decorrelation
+query TT
+explain select * from unnest_table u, unnest(u.column1);
+----
+logical_plan
+<slt:ignore>physical_plan
+<slt:ignore>UnnestExec<slt:ignore>
+
 # Test implicit LATERAL planning for UNNEST (INNER JOIN)
+skipif top_down_decorrelation
 query TT
 explain select * from unnest_table u INNER JOIN unnest(u.column1) AS t(column1) ON u.column3 = t.column1;
 ----
@@ -915,6 +945,14 @@ logical_plan
 08)----------Projection: outer_ref(u.column1) AS __unnest_placeholder(outer_ref(u.column1))
 09)------------EmptyRelation: rows=1
 physical_plan_error This feature is not implemented: Physical plan does not support logical expression OuterReferenceColumn(Field { name: "column1", data_type: List(Field { data_type: Int64, nullable: true }), nullable: true }, Column { relation: Some(Bare { table: "u" }), name: "column1" })
+
+onlyif top_down_decorrelation
+query TT
+explain select * from unnest_table u INNER JOIN unnest(u.column1) AS t(column1) ON u.column3 = t.column1;
+----
+logical_plan
+<slt:ignore>physical_plan
+<slt:ignore>UnnestExec<slt:ignore>
 
 # uncorrelated EXISTS with unnest
 query I

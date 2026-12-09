@@ -218,10 +218,22 @@ SELECT k FROM t WHERE EXISTS (
 3
 
 # A filter above the LIMIT reads the row the LIMIT kept, so it stays correlated.
+skipif top_down_decorrelation
 query error Physical plan does not support logical expression Exists
 SELECT k FROM t WHERE EXISTS (
   WITH r AS MATERIALIZED (SELECT k AS rk, v AS rv FROM t)
   SELECT 1 FROM (SELECT * FROM r WHERE r.rk = t.k LIMIT 1) s WHERE s.rv > 0)
+
+onlyif top_down_decorrelation
+query I rowsort
+SELECT k FROM t WHERE EXISTS (
+  WITH r AS MATERIALIZED (SELECT k AS rk, v AS rv FROM t)
+  SELECT 1 FROM (SELECT * FROM r WHERE r.rk = t.k LIMIT 1) s WHERE s.rv > 0)
+----
+1
+2
+3
+4
 
 # A body that refers to the outer query would have to run once per outer row.
 # Such a CTE is inlined, as if MATERIALIZED was not given.
@@ -253,6 +265,7 @@ FROM t
 4 80
 
 # The correlated CTE is inlined, so the plan has no MaterializedCteExec.
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT k FROM t WHERE EXISTS (
   WITH r AS MATERIALIZED (SELECT k AS rk FROM t t2 WHERE t2.k = t.k + 1)
@@ -282,6 +295,7 @@ SELECT count(DISTINCT x) FROM (SELECT x FROM r UNION ALL SELECT x FROM r)
 
 # A recursive CTE is also materialized: RecursiveQueryExec runs once, and its
 # reference to itself is still a work table.
+skipif top_down_decorrelation
 query TT
 EXPLAIN WITH RECURSIVE r AS MATERIALIZED (
   SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 3
@@ -1414,6 +1428,7 @@ SELECT l.b, r.d FROM w AS l JOIN w AS r ON l.a = r.a
 30 3000
 
 # A recursive body is projected above the recursion.
+skipif top_down_decorrelation
 query TT
 EXPLAIN WITH RECURSIVE r AS MATERIALIZED (
   SELECT 1 AS n, 10 AS m, 100 AS unused

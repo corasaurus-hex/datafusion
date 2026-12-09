@@ -267,6 +267,7 @@ WHERE NOT EXISTS (SELECT 1 FROM banned b WHERE c.id = b.id);
 NULL Dave
 
 # Test 14c: Verify with EXPLAIN that NOT EXISTS doesn't use null-aware
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT * FROM customers c
 WHERE NOT EXISTS (SELECT 1 FROM banned b WHERE c.id = b.id);
@@ -282,6 +283,14 @@ physical_plan
 01)HashJoinExec: mode=CollectLeft, join_type=RightAnti, on=[(id@0, id@0)]
 02)--DataSourceExec: partitions=1, partition_sizes=[1]
 03)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+onlyif top_down_decorrelation
+query TT
+EXPLAIN SELECT * FROM customers c
+WHERE NOT EXISTS (SELECT 1 FROM banned b WHERE c.id = b.id);
+----
+<slt:ignore>physical_plan
+<slt:ignore>HashJoinExec: mode=CollectLeft, join_type=RightMark, on=[(key_0@0, id@0)]<slt:ignore>
 
 #############
 ## Test 15: NOT EXISTS - No NULLs
@@ -413,6 +422,7 @@ CREATE TABLE multi_col_inner(k INT, x INT, y INT) AS VALUES
 (1, 1, 2),
 (2, NULL, 4);
 
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT * FROM multi_col_outer o
 WHERE (a, b) NOT IN (SELECT x, y FROM multi_col_inner i WHERE i.k = o.k);
@@ -429,6 +439,14 @@ physical_plan
 01)HashJoinExec: mode=CollectLeft, join_type=RightAnti, on=[(x@0, a@1), (y@1, b@2), (k@2, k@0)], null_aware(value_keys=2)
 02)--DataSourceExec: partitions=1, partition_sizes=[1]
 03)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+onlyif top_down_decorrelation
+query TT
+EXPLAIN SELECT * FROM multi_col_outer o
+WHERE (a, b) NOT IN (SELECT x, y FROM multi_col_inner i WHERE i.k = o.k);
+----
+<slt:ignore>physical_plan
+<slt:ignore>HashJoinExec: mode=CollectLeft, join_type=RightAnti, on=[(key_0@0, a@1), (key_1@1, b@2), (key_2@2, k@0)], null_aware(value_keys=2)<slt:ignore>
 
 # A constant element is projected as an outer column so that it stays a join
 # key in its tuple position.
@@ -499,6 +517,7 @@ physical_plan
 03)--DataSourceExec: partitions=1, partition_sizes=[1]
 
 # The element scope key comes before the correlation keys.
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT * FROM multi_col_outer_nn o
 WHERE (b, a) NOT IN (SELECT y, x FROM multi_col_inner_nn i WHERE i.k = o.k);
@@ -515,6 +534,14 @@ physical_plan
 01)HashJoinExec: mode=CollectLeft, join_type=RightAnti, on=[(x@1, a@1), (y@0, b@2), (k@2, k@0)], null_aware
 02)--DataSourceExec: partitions=1, partition_sizes=[1]
 03)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+onlyif top_down_decorrelation
+query TT
+EXPLAIN SELECT * FROM multi_col_outer_nn o
+WHERE (b, a) NOT IN (SELECT y, x FROM multi_col_inner_nn i WHERE i.k = o.k);
+----
+<slt:ignore>physical_plan
+<slt:ignore>HashJoinExec: mode=CollectLeft, join_type=RightAnti, on=[(key_0@0, b@2), (key_1@1, a@1), (key_2@2, k@0)], null_aware(value_keys=2)<slt:ignore>
 
 # `NULLIF` can give a NULL, so `k` stays a value key, after `a` as in the
 # tuple, and only `b` moves.
@@ -595,6 +622,7 @@ physical_plan
 # A correlated filter that rejects NULL makes `b = y` a scope key although
 # both columns are nullable (the `mc_scope` results in
 # null_aware_multi_column.slt).
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT * FROM multi_col_outer o
 WHERE (a, b) NOT IN (SELECT x, y FROM multi_col_inner i WHERE i.y >= o.b);
@@ -610,6 +638,14 @@ physical_plan
 01)HashJoinExec: mode=CollectLeft, join_type=RightAnti, on=[(x@0, a@1), (y@1, b@2)], filter=y@1 >= b@0, null_aware
 02)--DataSourceExec: partitions=1, partition_sizes=[1]
 03)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+onlyif top_down_decorrelation
+query TT
+EXPLAIN SELECT * FROM multi_col_outer o
+WHERE (a, b) NOT IN (SELECT x, y FROM multi_col_inner i WHERE i.y >= o.b);
+----
+<slt:ignore>physical_plan
+<slt:ignore>HashJoinExec: mode=CollectLeft, join_type=Left, on=[(b@2, __df_exists_comparison_key_4@0), (__df_exists_probe_0@3, __df_exists_comparison_key_5@1), (__df_exists_probe_1@4, __df_exists_comparison_key_6@2)], projection=[k@0, a@1, b@2, __df_exists_comparison_state_7@8], NullsEqual: true<slt:ignore>
 
 # A dictionary can hold a NULL without a null bit, so its NOT NULL field does
 # not rule out a NULL element. A cast to a common type hides the dictionary
@@ -999,6 +1035,7 @@ SELECT z FROM naconst_corr_t3 WHERE 2 NOT IN (SELECT naconst_corr_t4.id FROM nac
 ----
 NULL
 
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT z FROM naconst_corr_t3 WHERE 1 NOT IN (SELECT naconst_corr_t4.id FROM naconst_corr_t4 WHERE naconst_corr_t4.z = naconst_corr_t3.z);
 ----
@@ -1016,6 +1053,13 @@ physical_plan
 03)----DataSourceExec: partitions=1, partition_sizes=[1]
 04)--ProjectionExec: expr=[CAST(id@0 AS Int64) as naconst_corr_t4.id, z@1 as z]
 05)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+onlyif top_down_decorrelation
+query TT
+EXPLAIN SELECT z FROM naconst_corr_t3 WHERE 1 NOT IN (SELECT naconst_corr_t4.id FROM naconst_corr_t4 WHERE naconst_corr_t4.z = naconst_corr_t3.z);
+----
+<slt:ignore>physical_plan
+<slt:ignore>SortMergeJoinExec: join_type=Left, on=[(z@0, __df_exists_comparison_key_3@0), (__df_exists_probe_0@1, __df_exists_comparison_key_4@1)], NullsEqual: true, projection=[z@0, __df_exists_comparison_state_5@4]<slt:ignore>
 
 statement ok
 SET datafusion.optimizer.prefer_hash_join = true;
@@ -1212,6 +1256,7 @@ NULL 0
 # filter. The alternative lowering materializes the mark of three joins, which
 # is correct but far slower. JoinSelection may still swap it into a null-aware
 # RightAnti, which applies the filter before deciding each outer row.
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT id, g FROM nai_res_og WHERE nai_res_og.id NOT IN (SELECT i.id FROM nai_res_ig i WHERE nai_res_og.g > 0);
 ----
@@ -1225,6 +1270,13 @@ physical_plan
 01)HashJoinExec: mode=CollectLeft, join_type=RightAnti, on=[(id@0, id@0)], filter=g@0 > 0, null_aware
 02)--DataSourceExec: partitions=1, partition_sizes=[1]
 03)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+onlyif top_down_decorrelation
+query TT
+EXPLAIN SELECT id, g FROM nai_res_og WHERE nai_res_og.id NOT IN (SELECT i.id FROM nai_res_ig i WHERE nai_res_og.g > 0);
+----
+<slt:ignore>physical_plan
+<slt:ignore>HashJoinExec: mode=CollectLeft, join_type=Left, on=[(g@1, __df_exists_comparison_key_3@0), (__df_exists_probe_0@2, __df_exists_comparison_key_4@1)], projection=[id@0, g@1, __df_exists_comparison_state_5@5], NullsEqual: true<slt:ignore>
 
 statement ok
 DROP TABLE nai_res_og;

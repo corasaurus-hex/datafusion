@@ -1880,6 +1880,7 @@ where join_t1.t1_id + 12 in (select join_t2.t2_id + 1 from join_t2)
 
 # Subquery to join with multi filter
 
+skipif top_down_decorrelation
 query TT
 EXPLAIN
 select join_t1.t1_id, join_t1.t1_name, join_t1.t1_int
@@ -1914,6 +1915,7 @@ where join_t1.t1_id + 12 in
 
 # Three projection exprs subquery to join
 
+skipif top_down_decorrelation
 query TT
 EXPLAIN
 select join_t1.t1_id, join_t1.t1_name, join_t1.t1_int
@@ -1952,6 +1954,7 @@ where join_t1.t1_id + 12 in
 
 # In subquery to join with correlated outer filter
 
+skipif top_down_decorrelation
 query TT
 EXPLAIN
 select join_t1.t1_id, join_t1.t1_name, join_t1.t1_int
@@ -1969,6 +1972,7 @@ logical_plan
 
 # Not in subquery to join with correlated outer filter
 
+skipif top_down_decorrelation
 query TT
 EXPLAIN
 select join_t1.t1_id, join_t1.t1_name, join_t1.t1_int
@@ -1985,6 +1989,7 @@ logical_plan
 
 # In subquery to join with outer filter
 
+skipif top_down_decorrelation
 query TT
 EXPLAIN
 select join_t1.t1_id, join_t1.t1_name, join_t1.t1_int
@@ -2239,6 +2244,7 @@ set datafusion.explain.logical_plan_only = true;
 
 # Exists subquery to join expr filter
 
+skipif top_down_decorrelation
 query TT
 EXPLAIN
 SELECT *
@@ -2291,6 +2297,7 @@ ORDER BY 1
 
 # Exists subquery to join inner filter
 
+skipif top_down_decorrelation
 query TT
 EXPLAIN
 SELECT *
@@ -2339,6 +2346,7 @@ WHERE EXISTS (
 
 # Exists subquery to join outer filter
 
+skipif top_down_decorrelation
 query TT
 EXPLAIN
 SELECT *
@@ -2386,6 +2394,7 @@ WHERE EXISTS (
 
 # Not exists subquery to join expr filter
 
+skipif top_down_decorrelation
 query TT
 EXPLAIN
 SELECT *
@@ -2432,6 +2441,7 @@ WHERE NOT EXISTS (
 
 # Exists distinct subquery to join
 
+skipif top_down_decorrelation
 query TT
 EXPLAIN
 SELECT *
@@ -2481,6 +2491,7 @@ WHERE NOT EXISTS (
 
 # Exists distinct subquery to join with expr
 
+skipif top_down_decorrelation
 query TT
 EXPLAIN
 SELECT *
@@ -2533,6 +2544,7 @@ WHERE NOT EXISTS(
 statement ok
 set datafusion.optimizer.repartition_joins = false;
 
+skipif top_down_decorrelation
 query TT
 EXPLAIN
 SELECT * FROM join_t1
@@ -2564,6 +2576,7 @@ WHERE NOT EXISTS(
 statement ok
 set datafusion.optimizer.repartition_joins = true;
 
+skipif top_down_decorrelation
 query TT
 EXPLAIN
 SELECT * FROM join_t1
@@ -3206,6 +3219,7 @@ set datafusion.execution.target_partitions = 2;
 statement ok
 set datafusion.execution.batch_size = 2;
 
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id, t1_name, t1_int FROM right_semi_anti_join_table_t1 t1 WHERE EXISTS (SELECT * FROM right_semi_anti_join_table_t2 t2 where t2.t2_id = t1.t1_id and t2.t2_name <> t1.t1_name) ORDER BY t1_id
 ----
@@ -3278,6 +3292,7 @@ set datafusion.execution.target_partitions = 2;
 statement ok
 set datafusion.execution.batch_size = 2;
 
+skipif top_down_decorrelation
 query TT
 explain SELECT t1_id, t1_name, t1_int FROM right_semi_anti_join_table_t1 t1 WHERE EXISTS (SELECT * FROM right_semi_anti_join_table_t2 t2 where t2.t2_id = t1.t1_id and t2.t2_name <> t1.t1_name) ORDER BY t1_id
 ----
@@ -4169,6 +4184,7 @@ physical_plan
 
 
 # Test CROSS JOIN LATERAL syntax (planning)
+skipif top_down_decorrelation
 query TT
 explain select t1_id, t1_name, i from join_t1 t1 cross join lateral (select * from unnest(generate_series(1, t1_int))) as series(i);
 ----
@@ -4188,14 +4204,32 @@ physical_plan_error This feature is not implemented: Physical plan does not supp
 
 # Test CROSS JOIN LATERAL syntax (execution)
 # TODO: https://github.com/apache/datafusion/issues/10048
+skipif top_down_decorrelation
 query error
 select t1_id, t1_name, i from join_t1 t1 cross join lateral (select * from unnest(generate_series(1, t1_int))) as series(i);
 ----
 DataFusion error: This feature is not implemented: Physical plan does not support logical expression OuterReferenceColumn(Field { name: "t1_int", data_type: UInt32, nullable: true }, Column { relation: Some(Bare { table: "t1" }), name: "t1_int" })
 
 
+onlyif top_down_decorrelation
+query ITI rowsort
+select t1_id, t1_name, i from join_t1 t1 cross join lateral (select * from unnest(generate_series(1, t1_int))) as series(i);
+----
+11 a 1
+22 b 1
+22 b 2
+33 c 1
+33 c 2
+33 c 3
+44 d 1
+44 d 2
+44 d 3
+44 d 4
+
+
 
 # Test INNER JOIN LATERAL syntax (planning)
+skipif top_down_decorrelation
 query TT
 explain select t1_id, t1_name, i from join_t1 t2 inner join lateral (select * from unnest(generate_series(1, t1_int))) as series(i) on(t1_id > i);
 ----
@@ -4215,10 +4249,27 @@ physical_plan_error This feature is not implemented: Physical plan does not supp
 
 # Test INNER JOIN LATERAL syntax (execution)
 # TODO: https://github.com/apache/datafusion/issues/10048
+skipif top_down_decorrelation
 query error
 select t1_id, t1_name, i from join_t1 t2 inner join lateral (select * from unnest(generate_series(1, t1_int))) as series(i) on(t1_id > i);
 ----
 DataFusion error: This feature is not implemented: Physical plan does not support logical expression OuterReferenceColumn(Field { name: "t1_int", data_type: UInt32, nullable: true }, Column { relation: Some(Bare { table: "t2" }), name: "t1_int" })
+
+
+onlyif top_down_decorrelation
+query ITI rowsort
+select t1_id, t1_name, i from join_t1 t2 inner join lateral (select * from unnest(generate_series(1, t1_int))) as series(i) on(t1_id > i);
+----
+11 a 1
+22 b 1
+22 b 2
+33 c 1
+33 c 2
+33 c 3
+44 d 1
+44 d 2
+44 d 3
+44 d 4
 
 
 # Test RIGHT JOIN LATERAL syntax (unsupported)
@@ -4798,6 +4849,7 @@ create table j3(j3_string varchar, j3_id int);
 statement count 0
 create table j4(j4_string varchar, j4_id int);
 
+skipif top_down_decorrelation
 query TT
 explain SELECT j1_string, j2_string FROM j1, LATERAL (SELECT * FROM j2 WHERE j1_id < j2_id) AS j2;
 ----
@@ -4854,6 +4906,7 @@ physical_plan
 04)----DataSourceExec: partitions=1, partition_sizes=[0]
 05)----DataSourceExec: partitions=1, partition_sizes=[0]
 
+skipif top_down_decorrelation
 query TT
 explain SELECT j1_string, j2_string FROM j1 LEFT JOIN LATERAL (SELECT * FROM j2 WHERE j1_id < j2_id) AS j2 ON(true);
 ----
@@ -4875,6 +4928,7 @@ query TITITI
 SELECT * FROM j1, (j2 CROSS JOIN LATERAL (SELECT * FROM j3 WHERE j1_id + j2_id = j3_id) AS j3_lat);
 ----
 
+skipif top_down_decorrelation
 query TT
 explain SELECT * FROM j1, (j2 LEFT JOIN LATERAL (SELECT * FROM j3 WHERE j1_id + j2_id = j3_id) AS j3 ON(true));
 ----
@@ -4888,6 +4942,14 @@ logical_plan
 07)--------Filter: outer_ref(j1.j1_id) + outer_ref(j2.j2_id) = j3.j3_id
 08)----------TableScan: j3 projection=[j3_string, j3_id]
 physical_plan_error This feature is not implemented: Physical plan does not support logical expression OuterReferenceColumn(Field { name: "j1_id", data_type: Int32, nullable: true }, Column { relation: Some(Bare { table: "j1" }), name: "j1_id" })
+
+onlyif top_down_decorrelation
+query TT
+explain SELECT * FROM j1, (j2 LEFT JOIN LATERAL (SELECT * FROM j3 WHERE j1_id + j2_id = j3_id) AS j3 ON(true));
+----
+logical_plan
+<slt:ignore>Left Join: j1.j1_id =<slt:ignore>j2.j2_id =<slt:ignore>physical_plan
+<slt:ignore>HashJoinExec: mode=CollectLeft, join_type=Left,<slt:ignore>
 
 query TT
 explain SELECT * FROM j1, LATERAL (SELECT 1) AS j2;
@@ -5228,6 +5290,7 @@ FULL JOIN t2 ON k1 = k2
 450015000 30000 NULL NULL
 
 # LEFT MARK JOIN
+skipif top_down_decorrelation
 query TT
 EXPLAIN
 SELECT *
@@ -6050,6 +6113,7 @@ SELECT order_id FROM elim_orders LEFT JOIN LATERAL (SELECT * FROM elim_users WHE
 
 # A non-equality lateral predicate becomes a join filter, which does not
 # block removal under a duplicate-insensitive ancestor (DISTINCT).
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT DISTINCT order_id FROM elim_orders LEFT JOIN LATERAL (SELECT * FROM elim_users WHERE id > user_id) AS u ON true;
 ----
@@ -6072,6 +6136,7 @@ SELECT DISTINCT order_id FROM elim_orders LEFT JOIN LATERAL (SELECT * FROM elim_
 # Negative case: without the DISTINCT a filter-only lateral can multiply left
 # rows observably (each order matches every user with a greater id), so the
 # join must stay.
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT order_id FROM elim_orders LEFT JOIN LATERAL (SELECT * FROM elim_users WHERE id > user_id) AS u ON true;
 ----

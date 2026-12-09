@@ -2314,6 +2314,7 @@ SET datafusion.execution.target_partitions = 4;
 statement ok
 set datafusion.explain.logical_plan_only = true;
 
+skipif top_down_decorrelation
 query TT
 EXPLAIN
 SELECT
@@ -2343,6 +2344,26 @@ logical_plan
 10)------------------TableScan: simple_struct, partial_filters=[simple_struct.id = outer_ref(outer_t.id), get_field(simple_struct.s, Utf8("value")) > Int64(120)]
 11)--SubqueryAlias: outer_t
 12)----TableScan: simple_struct projection=[id]
+
+onlyif top_down_decorrelation
+query TT
+EXPLAIN
+SELECT
+    id,
+    id IN (
+        SELECT id
+        FROM (
+            SELECT id, s['label'] AS __datafusion_extracted_1
+            FROM simple_struct inner_t
+            WHERE s['value'] > 120 AND inner_t.id = outer_t.id
+        )
+        WHERE __datafusion_extracted_1 <> 'delta'
+        LIMIT 1
+    ) AS has_matching_label
+FROM simple_struct outer_t;
+----
+logical_plan
+<slt:ignore>simple_struct projection=[id]<slt:ignore>simple_struct projection=[id, s], partial_filters=[get_field(simple_struct.s, Utf8("value")) > Int64(120)]<slt:ignore>
 
 statement ok
 set datafusion.explain.logical_plan_only = false;

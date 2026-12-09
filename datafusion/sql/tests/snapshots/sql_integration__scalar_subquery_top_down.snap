@@ -1,0 +1,13 @@
+---
+source: datafusion/sql/tests/sql_integration.rs
+expression: plan
+---
+Projection: p.id, (<subquery>)
+  Subquery:
+    CorrelationScope
+      Projection: max(person.id)
+        Aggregate: groupBy=[[]], aggr=[[max(person.id)]]
+          Filter: person.last_name = outer_ref(p.last_name)
+            TableScan: person
+  SubqueryAlias: p
+    TableScan: person

@@ -1132,6 +1132,11 @@ async fn parquet_recursive_projection_pushdown() -> Result<()> {
         replace_path_variants(&mut actual, url_path.as_ref());
     }
 
+    let work_table_name = regex::Regex::new(r"__df_sql_work_table_[0-9]+").unwrap();
+    if let Some(name) = work_table_name.find(&actual) {
+        actual = actual.replace(name.as_str(), "number_series");
+    }
+
     assert_snapshot!(
         actual,
         @r"

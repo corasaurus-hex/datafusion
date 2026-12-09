@@ -272,7 +272,6 @@ pub struct PlannerContext {
 #[derive(Debug, Clone, Copy)]
 struct LateralScope {
     preceding_columns: usize,
-    has_join_left: bool,
 }
 
 impl Default for PlannerContext {
@@ -358,10 +357,7 @@ impl PlannerContext {
         };
         self.lateral_scopes.insert(
             self.outer_queries_schemas_stack.len(),
-            LateralScope {
-                preceding_columns,
-                has_join_left: join_left.is_some(),
-            },
+            LateralScope { preceding_columns },
         );
         Ok(self.append_bound_outer_query_schema(schema))
     }
@@ -404,11 +400,6 @@ impl PlannerContext {
                         (None, false) => "outer_query",
                     },
                 );
-                if preceding_from && lateral.is_some_and(|scope| scope.has_join_left) {
-                    return not_impl_err!(
-                        "top-down decorrelation of LATERAL referencing preceding FROM column {column} outside the join's left input"
-                    );
-                }
                 if let Some(frame) = frame_id {
                     log::trace!(
                         target: "datafusion::sql::bound_outer_reference",

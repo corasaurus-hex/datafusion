@@ -598,19 +598,23 @@ SELECT k, j, g, n FROM bound_grouping_view;
 statement ok
 DROP VIEW bound_grouping_view;
 
-query error top-down decorrelation of LATERAL referencing preceding FROM column o.k
+query I
 SELECT o.k FROM (VALUES (1)) o(k)
 WHERE EXISTS (
     SELECT 1 FROM (VALUES (2)) o(k), (VALUES (0)) m(z)
     JOIN LATERAL (SELECT 1 AS one WHERE o.k = 2) x ON true
 );
+----
+1
 
-query error top-down decorrelation of LATERAL referencing preceding FROM column o.k
+query I
 SELECT o.k FROM (VALUES (1)) o(k)
 WHERE EXISTS (
     SELECT 1 FROM (VALUES (2)) o(k), (VALUES (0)) m(z)
     JOIN LATERAL (SELECT EXISTS (SELECT 1 WHERE o.k = 2) AS keep) x ON x.keep
 );
+----
+1
 
 query error Ambiguous reference to unqualified field k
 SELECT g.k FROM (VALUES (1)) g(k)
@@ -2299,6 +2303,25 @@ WHERE u.n IS NOT NULL;
 1 2
 1 2
 1 2
+
+# The nested LATERAL join sees the preceding FROM item. Its LEFT
+# variant preserves each unmatched combination of the two left inputs.
+query III rowsort
+SELECT o.k, j, x
+FROM (VALUES (1), (1), (3)) o(k), (
+    (VALUES (10), (20)) i(j) LEFT JOIN LATERAL
+      (SELECT x FROM (VALUES (11), (11), (13), (21)) r(x) WHERE x = o.k + i.j) s
+    ON true
+);
+----
+1 10 11
+1 10 11
+1 10 11
+1 10 11
+1 20 21
+1 20 21
+3 10 13
+3 20 NULL
 
 statement ok
 SET datafusion.optimizer.enable_top_down_decorrelation = false;

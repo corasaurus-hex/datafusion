@@ -794,6 +794,7 @@ set datafusion.explain.logical_plan_only = true;
 # join can match. Above the join, it removes rows instead, so the subquery stays
 # correlated. The derived table uses the table name as its alias: with a
 # different alias, the lateral join rewrite fails with a schema error first.
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT o.k, s.rts FROM asof_corr_o o, LATERAL (SELECT asof_corr_r.ts AS rts FROM asof_corr_l l ASOF JOIN (SELECT * FROM asof_corr_r WHERE asof_corr_r.val = o.k) AS asof_corr_r MATCH_CONDITION (l.ts >= asof_corr_r.ts)) AS s ORDER BY o.k;
 ----
@@ -813,17 +814,40 @@ logical_plan
 13)----------------Filter: asof_corr_r.val = outer_ref(o.k)
 14)------------------TableScan: asof_corr_r projection=[ts, val]
 
+onlyif top_down_decorrelation
+query TT
+EXPLAIN SELECT o.k, s.rts FROM asof_corr_o o, LATERAL (SELECT asof_corr_r.ts AS rts FROM asof_corr_l l ASOF JOIN (SELECT * FROM asof_corr_r WHERE asof_corr_r.val = o.k) AS asof_corr_r MATCH_CONDITION (l.ts >= asof_corr_r.ts)) AS s ORDER BY o.k;
+----
+logical_plan
+<slt:ignore>AsOf Join: match=[l.ts >= asof_corr_r.ts], constraint=On, on=[__df_exists_asof_key_3 = __df_exists_asof_key_4, __df_exists_asof_key_5 = __df_exists_asof_key_6]<slt:ignore>
+
 # It errors rather than returning wrong results. The right answer is
 # `(1, 5), (2, 8)`.
+skipif top_down_decorrelation
 query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression OuterReferenceColumn
 SELECT o.k, s.rts FROM asof_corr_o o, LATERAL (SELECT asof_corr_r.ts AS rts FROM asof_corr_l l ASOF JOIN (SELECT * FROM asof_corr_r WHERE asof_corr_r.val = o.k) AS asof_corr_r MATCH_CONDITION (l.ts >= asof_corr_r.ts)) AS s ORDER BY o.k;
 
+onlyif top_down_decorrelation
+query II rowsort
+SELECT o.k, s.rts FROM asof_corr_o o, LATERAL (SELECT asof_corr_r.ts AS rts FROM asof_corr_l l ASOF JOIN (SELECT * FROM asof_corr_r WHERE asof_corr_r.val = o.k) AS asof_corr_r MATCH_CONDITION (l.ts >= asof_corr_r.ts)) AS s ORDER BY o.k;
+----
+1 5
+2 8
+
 # The same for EXISTS. The right answer is `1`.
+skipif top_down_decorrelation
 query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT o.k FROM asof_corr_o o WHERE EXISTS (SELECT 1 FROM asof_corr_l l ASOF JOIN (SELECT * FROM asof_corr_r WHERE asof_corr_r.val = o.k) AS r MATCH_CONDITION (l.ts >= r.ts) WHERE r.ts = 5);
 
+onlyif top_down_decorrelation
+query I rowsort
+SELECT o.k FROM asof_corr_o o WHERE EXISTS (SELECT 1 FROM asof_corr_l l ASOF JOIN (SELECT * FROM asof_corr_r WHERE asof_corr_r.val = o.k) AS r MATCH_CONDITION (l.ts >= r.ts) WHERE r.ts = 5);
+----
+1
+
 # An ASOF join keeps each left row once, so a correlated filter on the left
 # side is still pulled up.
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT o.k FROM asof_corr_o o WHERE EXISTS (SELECT 1 FROM (SELECT * FROM asof_corr_l WHERE asof_corr_l.id = o.k) AS l ASOF JOIN asof_corr_r r MATCH_CONDITION (l.ts >= r.ts));
 ----
@@ -839,12 +863,20 @@ logical_plan
 09)--------SubqueryAlias: r
 10)----------TableScan: asof_corr_r projection=[ts]
 
+onlyif top_down_decorrelation
+query TT
+EXPLAIN SELECT o.k FROM asof_corr_o o WHERE EXISTS (SELECT 1 FROM (SELECT * FROM asof_corr_l WHERE asof_corr_l.id = o.k) AS l ASOF JOIN asof_corr_r r MATCH_CONDITION (l.ts >= r.ts));
+----
+logical_plan
+<slt:ignore>AsOf Join: match=[l.ts >= r.ts], constraint=On<slt:ignore>
+
 query I
 SELECT o.k FROM asof_corr_o o WHERE EXISTS (SELECT 1 FROM (SELECT * FROM asof_corr_l WHERE asof_corr_l.id = o.k) AS l ASOF JOIN asof_corr_r r MATCH_CONDITION (l.ts >= r.ts));
 ----
 1
 
 # So is a correlated filter above the ASOF join.
+skipif top_down_decorrelation
 query TT
 EXPLAIN SELECT o.k, s.rts FROM asof_corr_o o, LATERAL (SELECT r.ts AS rts FROM asof_corr_l l ASOF JOIN asof_corr_r r MATCH_CONDITION (l.ts >= r.ts) WHERE r.val = o.k) AS s ORDER BY o.k;
 ----
@@ -861,6 +893,13 @@ logical_plan
 10)--------------TableScan: asof_corr_l projection=[ts]
 11)------------SubqueryAlias: r
 12)--------------TableScan: asof_corr_r projection=[ts, val]
+
+onlyif top_down_decorrelation
+query TT
+EXPLAIN SELECT o.k, s.rts FROM asof_corr_o o, LATERAL (SELECT r.ts AS rts FROM asof_corr_l l ASOF JOIN asof_corr_r r MATCH_CONDITION (l.ts >= r.ts) WHERE r.val = o.k) AS s ORDER BY o.k;
+----
+logical_plan
+<slt:ignore>AsOf Join: match=[l.ts >= r.ts], constraint=On<slt:ignore>
 
 query II
 SELECT o.k, s.rts FROM asof_corr_o o, LATERAL (SELECT r.ts AS rts FROM asof_corr_l l ASOF JOIN asof_corr_r r MATCH_CONDITION (l.ts >= r.ts) WHERE r.val = o.k) AS s ORDER BY o.k;

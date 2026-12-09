@@ -189,9 +189,12 @@ fn semi_join_with_join_filter() -> Result<()> {
                AND test.col_uint32 != t2.col_uint32)";
     let plan = test_sql(sql)?;
 
-    assert_snapshot!(
-    format!("{plan}"),
-    @r"
+    if ConfigOptions::new().optimizer.enable_top_down_decorrelation {
+        assert_snapshot!("semi_join_with_join_filter_top_down", format!("{plan}"));
+    } else {
+        assert_snapshot!(
+        format!("{plan}"),
+        @r"
     Projection: test.col_utf8
       LeftSemi Join: test.col_int32 = __correlated_sq_1.col_int32 Filter: test.col_uint32 != __correlated_sq_1.col_uint32
         Filter: test.col_int32 IS NOT NULL
@@ -201,7 +204,8 @@ fn semi_join_with_join_filter() -> Result<()> {
             Filter: test.col_int32 IS NOT NULL
               TableScan: test projection=[col_int32, col_uint32]
     "
-    );
+        );
+    }
     Ok(())
 }
 
@@ -213,9 +217,12 @@ fn anti_join_with_join_filter() -> Result<()> {
                AND test.col_uint32 != t2.col_uint32)";
     let plan = test_sql(sql)?;
 
-    assert_snapshot!(
-    format!("{plan}"),
-    @r"
+    if ConfigOptions::new().optimizer.enable_top_down_decorrelation {
+        assert_snapshot!("anti_join_with_join_filter_top_down", format!("{plan}"));
+    } else {
+        assert_snapshot!(
+        format!("{plan}"),
+        @r"
     Projection: test.col_utf8
       LeftAnti Join: test.col_int32 = __correlated_sq_1.col_int32 Filter: test.col_uint32 != __correlated_sq_1.col_uint32
         TableScan: test projection=[col_int32, col_uint32, col_utf8]
@@ -224,7 +231,8 @@ fn anti_join_with_join_filter() -> Result<()> {
             Filter: test.col_int32 IS NOT NULL
               TableScan: test projection=[col_int32, col_uint32]
     "
-    );
+        );
+    }
     Ok(())
 }
 
@@ -234,9 +242,12 @@ fn where_exists_distinct() -> Result<()> {
                SELECT DISTINCT col_int32 FROM test t2 WHERE test.col_int32 = t2.col_int32)";
     let plan = test_sql(sql)?;
 
-    assert_snapshot!(
-    format!("{plan}"),
-    @r"
+    if ConfigOptions::new().optimizer.enable_top_down_decorrelation {
+        assert_snapshot!("where_exists_distinct_top_down", format!("{plan}"));
+    } else {
+        assert_snapshot!(
+        format!("{plan}"),
+        @r"
     LeftSemi Join: test.col_int32 = __correlated_sq_1.col_int32
       Filter: test.col_int32 IS NOT NULL
         TableScan: test projection=[col_int32]
@@ -247,7 +258,8 @@ fn where_exists_distinct() -> Result<()> {
               TableScan: test projection=[col_int32]
     "
 
-    );
+        );
+    }
     Ok(())
 }
 
@@ -497,9 +509,15 @@ fn select_correlated_predicate_subquery_with_uppercase_ident() {
     "#;
     let plan = test_sql(sql).unwrap();
 
-    assert_snapshot!(
-    format!("{plan}"),
-    @r"
+    if ConfigOptions::new().optimizer.enable_top_down_decorrelation {
+        assert_snapshot!(
+            "select_correlated_predicate_subquery_with_uppercase_ident_top_down",
+            format!("{plan}")
+        );
+    } else {
+        assert_snapshot!(
+        format!("{plan}"),
+        @r"
     LeftSemi Join: test.col_int32 = __correlated_sq_1.COL_INT32
       Filter: test.col_int32 IS NOT NULL
         TableScan: test projection=[col_int32, col_uint32, col_utf8, col_date32, col_date64, col_ts_nano_none, col_ts_nano_utc]
@@ -509,7 +527,8 @@ fn select_correlated_predicate_subquery_with_uppercase_ident() {
             Filter: test.col_int32 IS NOT NULL
               TableScan: test projection=[col_int32]
     "
-    );
+        );
+    }
 }
 #[test]
 fn recursive_cte_outer_projection_pushdown() -> Result<()> {

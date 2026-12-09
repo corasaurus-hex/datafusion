@@ -15,7 +15,10 @@ use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::datasource::MemTable;
 use datafusion::execution::SessionStateBuilder;
-use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
+use datafusion::functions_aggregate::expr_fn::min;
+use datafusion::logical_expr::{
+    ColumnarValue, Volatility, col, create_udf, out_ref_col, scalar_subquery,
+};
 use datafusion::optimizer::replace_distinct_aggregate::ReplaceDistinctWithAggregate;
 use datafusion::physical_plan::ExecutionPlanProperties;
 use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
@@ -908,6 +911,35 @@ async fn signed_zero_remains_visible_to_a_parameterized_consumer() -> Result<()>
 }
 
 #[tokio::test]
+async fn programmatic_aggregate_remains_at_its_plan_level() -> Result<()> {
+    let ctx = context(&[
+        "CREATE TABLE outer_keys(k INT) AS VALUES (1), (2), (2), (NULL)",
+        "CREATE TABLE inner_keys(k INT) AS VALUES (2), (3)",
+    ])
+    .await?;
+    let binding = out_ref_col(DataType::Int32, "outer_keys.k");
+    let aggregate = ctx
+        .table("inner_keys")
+        .await?
+        .filter(col("inner_keys.k").lt_eq(binding.clone()))?
+        .aggregate(vec![], vec![min(binding)])?;
+    let query = ctx.table("outer_keys").await?.select(vec![
+        col("outer_keys.k"),
+        scalar_subquery(Arc::new(aggregate.into_unoptimized_plan())).alias("m"),
+    ])?;
+    assert_row_bag(
+        dataframe_rows(query).await?,
+        &[
+            vec![1_i32.into(), ScalarValue::Int32(None)],
+            vec![2_i32.into(), 2_i32.into()],
+            vec![2_i32.into(), 2_i32.into()],
+            vec![ScalarValue::Int32(None), ScalarValue::Int32(None)],
+        ],
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn occurrence_keys_preserve_capture_bits_across_partitions() -> Result<()> {
     let zeroes = [(1, Some(-0.0)), (1, Some(-0.0)), (2, Some(0.0))];
     let nan_values = [
@@ -988,7 +1020,8 @@ async fn occurrence_keys_preserve_capture_bits_across_partitions() -> Result<()>
                 Ok(args[0].clone())
             }),
         ));
-        let inner = "SELECT min(float_bits($1)) FROM (VALUES (1), (2)) i(x)";
+        // Reading a local column in FILTER binds the aggregate to the inner query.
+        let inner = "SELECT min(float_bits($1)) FILTER (WHERE i.x > 0) FROM (VALUES (1), (2)) i(x)";
         let mut expected = Vec::new();
         for (id, value) in pairs.into_iter().flatten() {
             let mut result =
@@ -1027,8 +1060,8 @@ async fn occurrence_keys_preserve_capture_bits_across_partitions() -> Result<()>
         assert_eq!(calls.load(Ordering::Relaxed), expected.len());
 
         let nested = "SELECT o.id, (SELECT min(v) FROM (
-            SELECT (SELECT min(float_bits(o.f)) FROM (VALUES (1), (2)) i(x)
-                    WHERE i.x <= m.x) AS v
+            SELECT (SELECT min(float_bits(o.f)) FILTER (WHERE i.x > 0)
+                    FROM (VALUES (1), (2)) i(x) WHERE i.x <= m.x) AS v
             FROM (VALUES (1), (2)) m(x)) n) AS bits FROM float_input o";
         assert_row_bag(query_rows(&ctx, nested, &[]).await?, &expected);
     }

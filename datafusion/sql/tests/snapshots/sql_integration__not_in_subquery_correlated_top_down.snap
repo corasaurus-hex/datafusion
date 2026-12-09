@@ -1,0 +1,13 @@
+---
+source: datafusion/sql/tests/sql_integration.rs
+expression: plan
+---
+Projection: p.id
+  Filter: p.id NOT IN (<subquery>)
+    Subquery:
+      CorrelationScope
+        Projection: person.id
+          Filter: person.last_name = outer_ref(p.last_name) AND person.state = Utf8("CO")
+            TableScan: person
+    SubqueryAlias: p
+      TableScan: person

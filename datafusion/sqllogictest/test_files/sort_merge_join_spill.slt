@@ -249,6 +249,7 @@ SET datafusion.execution.sort_spill_reservation_bytes = 0
 
 # Prove the correlated EXISTS uses the filtered bitwise LeftSemi stream and
 # spills the complete multi-batch key group.
+skipif top_down_decorrelation
 query TT
 EXPLAIN ANALYZE
 SELECT pr.k
@@ -262,6 +263,21 @@ WHERE EXISTS (
 ----
 Plan with Metrics
 <slt:ignore>SortMergeJoinExec: join_type=LeftSemi, on=[(k@0, k@0)], filter=v@1 <= x@0 - 300, projection=[k@0], metrics=[output_rows=1,<slt:ignore>spill_count=1, spilled_bytes=<slt:ignore> KB, spilled_rows=<slt:ignore> K, peak_mem_used=<slt:ignore>
+
+onlyif top_down_decorrelation
+query TT
+EXPLAIN ANALYZE
+SELECT pr.k
+FROM probe pr
+WHERE EXISTS (
+  SELECT 1
+  FROM bitwise_wide wi
+  WHERE pr.k = wi.k
+    AND wi.v <= pr.x - 300
+)
+----
+Plan with Metrics
+<slt:ignore>SortMergeJoinExec: join_type=RightSemi, on=[(k@0, __df_exists_binding_1@0)], filter=v@0 <= __df_exists_binding_2@1 - 300, metrics=[output_rows=1,<slt:ignore>spill_count=1, spilled_bytes=<slt:ignore>input_batches=102, input_rows=20.00 K, join_time=<slt:ignore>
 
 # The same query must retain the matching first slice after later overflows.
 query I
