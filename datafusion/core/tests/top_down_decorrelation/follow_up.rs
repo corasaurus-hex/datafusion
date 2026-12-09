@@ -271,40 +271,134 @@ async fn demanded_scalar(ctx: &SessionContext, inner: &str) -> Result<Vec<Row>> 
 #[tokio::test]
 async fn guarded_scalar_demand_preserves_results_and_runtime_errors() -> Result<()> {
     let ctx = demand_context().await?;
-    let expected = [Some(7), Some(99), None, Some(99), Some(99), Some(7)]
-        .into_iter()
-        .zip(1_i32..)
-        .map(|(value, id)| vec![id.into(), ScalarValue::Int32(value)])
-        .collect::<Vec<_>>();
-    for (inner, kind) in [
-        (
-            "SELECT i.v FROM scalar_rows i WHERE i.k = $1",
-            FailureKind::Cardinality,
-        ),
-        (
-            "SELECT CAST(i.v AS INT) FROM text_rows i WHERE i.k = $1",
-            FailureKind::Cast,
-        ),
-    ] {
-        let scalar = format!("SELECT ({inner})");
-        assert_row_bag(demanded_scalar(&ctx, &scalar).await?, &expected);
-        let error = query_rows(&ctx, &scalar, &[99_i32.into()])
-            .await
-            .unwrap_err();
-        assert_eq!(failure_kind(&error), Some(kind), "{error}");
+    query_rows(
+        &ctx,
+        "INSERT INTO demands VALUES (6, 10, true), (7, 10, NULL)",
+        &[],
+    )
+    .await?;
+    let expected = [
+        Some(7),
+        Some(99),
+        None,
+        Some(99),
+        Some(99),
+        Some(7),
+        Some(7),
+        Some(99),
+    ]
+    .into_iter()
+    .zip([1_i32, 2, 3, 4, 5, 6, 6, 7])
+    .map(|(value, id)| vec![id.into(), ScalarValue::Int32(value)])
+    .collect::<Vec<_>>();
+    let scalar = "SELECT (SELECT i.v FROM scalar_rows i WHERE i.k = $1)";
+    assert_row_bag(demanded_scalar(&ctx, scalar).await?, &expected);
+    let error = query_rows(&ctx, scalar, &[99_i32.into()])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        failure_kind(&error),
+        Some(FailureKind::Cardinality),
+        "{error}"
+    );
 
-        let guarded = format!(
-            "SELECT o.id, CASE WHEN o.needed THEN ({}) ELSE 99 END FROM demands o",
-            inner.replace("$1", "o.k")
+    let guarded = "SELECT o.id, CASE WHEN o.needed THEN (
+        SELECT i.v FROM scalar_rows i WHERE i.k = o.k
+    ) ELSE 99::INT END AS v FROM demands o";
+    for partitions in [2, 1] {
+        query_rows(
+            &ctx,
+            &format!("SET datafusion.execution.target_partitions = {partitions}"),
+            &[],
+        )
+        .await?;
+        let query = ctx.sql(guarded).await?;
+        let (_, field) = query.schema().qualified_field(1);
+        assert_eq!(
+            (
+                field.name().as_str(),
+                field.data_type(),
+                field.is_nullable()
+            ),
+            ("v", &DataType::Int32, true)
         );
-        assert_unsupported(
-            &query_rows(&ctx, &guarded, &[]).await.unwrap_err(),
-            "conditionally evaluated scalar",
+        assert_row_bag(dataframe_rows(query).await?, &expected);
+    }
+    let demanded = guarded.replace("WHEN o.needed", "WHEN o.needed OR o.k = 99");
+    let error = query_rows(&ctx, &demanded, &[]).await.unwrap_err();
+    assert_eq!(
+        failure_kind(&error),
+        Some(FailureKind::Cardinality),
+        "{error}"
+    );
+
+    for condition in ["false", "false AND o.needed"] {
+        let skipped = guarded.replace("WHEN o.needed", &format!("WHEN {condition}"));
+        let query = ctx.sql(&skipped).await?;
+        assert!(!query.schema().field(1).is_nullable());
+        assert_row_bag(
+            dataframe_rows(query).await?,
+            &[1_i32, 2, 3, 4, 5, 6, 6, 7].map(|id| vec![id.into(), 99_i32.into()]),
         );
     }
+
+    let cast = "SELECT (SELECT CAST(i.v AS INT) FROM text_rows i WHERE i.k = $1)";
+    assert_row_bag(demanded_scalar(&ctx, cast).await?, &expected);
+    let error = query_rows(&ctx, cast, &[99_i32.into()]).await.unwrap_err();
+    assert_eq!(failure_kind(&error), Some(FailureKind::Cast), "{error}");
+    let guarded_cast =
+        guarded.replace("i.v FROM scalar_rows", "CAST(i.v AS INT) FROM text_rows");
+    assert_unsupported(
+        &query_rows(&ctx, &guarded_cast, &[]).await.unwrap_err(),
+        "conditionally evaluated scalar",
+    );
     let wrong_kind =
         DataFusionError::Plan("Scalar subquery returned more than one row".into());
     assert_eq!(failure_kind(&wrong_kind), None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn guarded_scalar_builds_its_domain_from_selected_rows() -> Result<()> {
+    let ctx = demand_context().await?;
+    let query = "EXPLAIN VERBOSE SELECT CASE WHEN o.needed THEN
+        (SELECT i.v FROM scalar_rows i WHERE i.k = o.k) END FROM demands o";
+    let plans = query_rows(&ctx, query, &[]).await?;
+    let analyzed = plans
+        .iter()
+        .find(|row| {
+            row[0] == ScalarValue::from("logical_plan after decorrelate_subqueries")
+        })
+        .expect("the analyzer decorrelates the CASE")[1]
+        .to_string();
+    assert_eq!(
+        analyzed.matches("o.needed AS __df_guard").count(),
+        1,
+        "{analyzed}"
+    );
+    assert!(
+        analyzed
+            .split_once("Distinct:")
+            .is_some_and(|(_, domain)| domain.contains("IS TRUE"))
+            && analyzed
+                .lines()
+                .any(|line| { line.contains("Left Join:") && line.contains("IS TRUE") })
+            && analyzed.contains("__df_check_scalar_rows"),
+        "{analyzed}"
+    );
+    let physical = plans
+        .iter()
+        .find(|row| row[0] == ScalarValue::from("physical_plan"))
+        .expect("the guarded CASE has a physical plan")[1]
+        .to_string();
+    assert!(
+        physical.lines().any(|line| {
+            line.contains("HashJoinExec")
+                && line.contains("filter=")
+                && line.contains("__df_guard")
+        }),
+        "{physical}"
+    );
     Ok(())
 }
 

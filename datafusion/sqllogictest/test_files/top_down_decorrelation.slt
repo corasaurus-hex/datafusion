@@ -865,6 +865,21 @@ SELECT o.g, x.v FROM scalar_ancestors o CROSS JOIN LATERAL (
 3 33
 3 NULL
 
+query III rowsort
+SELECT o.g, x.p, x.v FROM scalar_ancestors o CROSS JOIN LATERAL (
+    SELECT m.p, CASE WHEN o.g < 3 AND m.p = 10 THEN (
+        SELECT i.v FROM scalar_leaves i WHERE i.g = o.g AND i.p = m.p
+    ) ELSE 99 END AS v
+    FROM scalar_parents m
+) x;
+----
+1 10 11
+1 20 99
+2 10 22
+2 20 99
+3 10 99
+3 20 99
+
 query DI rowsort
 SELECT o.d, (SELECT count(*) FROM events WHERE CAST(ts AS DATE) = o.d) AS n FROM days o;
 ----
@@ -882,9 +897,45 @@ SELECT o.d, (SELECT count(*) FROM events WHERE CAST(ts AS DATE) = o.d
 2024-01-02 NULL
 NULL NULL
 
+query II rowsort
+SELECT o.k, CASE WHEN o.k < 4 THEN (
+    SELECT i.v FROM scalar_rows i WHERE i.k = o.k
+) ELSE 99 END AS v
+FROM scalar_keys o;
+----
+1 10
+1 10
+2 NULL
+3 NULL
+4 99
+5 99
+NULL 99
+
+query TT rowsort
+SELECT p.k::VARCHAR, CASE WHEN p.k = 1 THEN (
+    SELECT s.v FROM (VALUES (1, 'the first'), (4, 'duplicate'), (4, 'another')) s(k, v)
+    WHERE s.k = p.k
+) END AS v
+FROM (VALUES (1), (4)) p(k);
+----
+1 the first
+4 NULL
+
+query II rowsort
+SELECT p.k, CASE WHEN p.needed THEN (SELECT p.k) ELSE 99 END
+FROM (VALUES (1, true), (2, false)) p(k, needed);
+----
+1 1
+2 99
+
+query error Scalar subquery returned more than one row
+SELECT CASE WHEN o.k = 4 THEN (SELECT i.v FROM scalar_rows i WHERE i.k = o.k) END
+FROM scalar_keys o;
+
 query error top-down decorrelation of a conditionally evaluated scalar subquery
-SELECT CASE WHEN o.k = 0 THEN (SELECT i.v FROM scalar_rows i WHERE i.k = o.k) END
-FROM (SELECT k FROM scalar_keys WHERE k = 4) o;
+SELECT CASE WHEN o.k < 4 THEN CASE WHEN o.k > 0 THEN (
+    SELECT i.v FROM scalar_rows i WHERE i.k = o.k
+) END END FROM scalar_keys o;
 
 query error top-down decorrelation of a conditionally evaluated scalar subquery
 SELECT CASE WHEN o.k = 0 THEN (SELECT 1 / (i.v - i.v) FROM scalar_rows i WHERE i.k = o.k) END

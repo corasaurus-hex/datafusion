@@ -466,6 +466,12 @@ pub(super) fn subquery_body_is_total(plan: &LogicalPlan) -> Result<bool> {
     Ok(result != TreeNodeRecursion::Stop)
 }
 
+pub(super) fn case_guard_is_total(expr: &Expr, schema: &DFSchema) -> Result<bool> {
+    // Routing keeps this expression live even if a later projection drops the CASE.
+    Ok(subquery_expr_is_total(expr, schema)
+        && !expr.exists(|expr| Ok(matches!(expr, Expr::Exists(_))))?)
+}
+
 #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
 fn subquery_expr_is_total(expr: &Expr, schema: &DFSchema) -> bool {
     match without_alias(expr) {
