@@ -123,12 +123,14 @@ FROM (VALUES (1)) o(k);
 ----
 false
 
-query error top-down decorrelation of a conditionally evaluated EXISTS
+query B
 SELECT false AND EXISTS (
     SELECT 1 FROM (VALUES (1)) i(k)
     WHERE i.k = o.k AND 1 / (o.k - o.k) > 0
 ) AS result
 FROM (VALUES (1)) o(k);
+----
+false
 
 query error top-down decorrelation of a conditionally evaluated EXISTS
 SELECT CASE WHEN false THEN EXISTS (
@@ -934,10 +936,18 @@ query error Scalar subquery returned more than one row
 SELECT CASE WHEN o.k = 4 THEN (SELECT i.v FROM scalar_rows i WHERE i.k = o.k) END
 FROM scalar_keys o;
 
-query error top-down decorrelation of a conditionally evaluated scalar subquery
+query I rowsort
 SELECT CASE WHEN o.k < 4 THEN CASE WHEN o.k > 0 THEN (
     SELECT i.v FROM scalar_rows i WHERE i.k = o.k
 ) END END FROM scalar_keys o;
+----
+10
+10
+NULL
+NULL
+NULL
+NULL
+NULL
 
 query I
 SELECT CASE WHEN o.k = 0 THEN (SELECT 1 / (i.v - i.v) FROM scalar_rows i WHERE i.k = o.k) END
@@ -1163,15 +1173,21 @@ query error top-down decorrelation of a volatile quantified comparison subquery
 SELECT o.v = ANY (SELECT CAST(random() AS INT) FROM quantified_values i WHERE i.k = o.k)
 FROM quantified_probes o;
 
-query error top-down decorrelation of a conditionally evaluated quantified comparison
+query B rowsort
 SELECT CASE WHEN o.id < 0 THEN o.v IN (
     SELECT 1 / (i.v - i.v) FROM quantified_values i WHERE i.k = o.k
-) END FROM quantified_probes o;
+) END FROM quantified_probes o WHERE o.id IN (2, 11);
+----
+NULL
+NULL
 
-query error top-down decorrelation of a conditionally evaluated quantified comparison
+query B rowsort
 SELECT CASE WHEN o.id < 0 THEN (1 / (o.v - o.v)) IN (
     SELECT i.v FROM quantified_values i WHERE i.k = o.k
-) END FROM quantified_probes o;
+) END FROM quantified_probes o WHERE o.id IN (2, 11);
+----
+NULL
+NULL
 
 query error top-down decorrelation of a row-valued quantified comparison
 SELECT (o.v, o.cohort) IN (SELECT i.v, i.cohort FROM quantified_values i WHERE i.k = o.k)

@@ -81,6 +81,23 @@ impl LoweredPlan {
                     }
                 }
             }
+            LogicalPlan::Aggregate(aggregate) => {
+                let schema = aggregate.input.schema();
+                if aggregate
+                    .group_expr
+                    .iter()
+                    .any(|expr| !subquery_expr_is_total(expr, schema))
+                    || aggregate
+                        .aggr_expr
+                        .iter()
+                        .any(|expr| !aggregate_arguments_are_total(expr, schema))
+                {
+                    return Ok(None);
+                }
+                // This aggregate is in the dependent operator tree. Its
+                // transfer groups by the demanded keys even for empty input.
+                matched = true;
+            }
             LogicalPlan::SubqueryAlias(_) => {}
             _ => return Ok(None),
         }
@@ -107,8 +124,32 @@ fn supports_protected_expression(expr: &Expr) -> Result<bool> {
                 | Expr::IsNotNull(_)
                 | Expr::IsTrue(_)
                 | Expr::IsFalse(_)
+                | Expr::IsNotTrue(_)
+                | Expr::IsNotFalse(_)
+                | Expr::IsUnknown(_)
+                | Expr::IsNotUnknown(_)
+                | Expr::Between(_)
+                | Expr::InList(_)
         ))
     })?)
+}
+
+#[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+fn aggregate_arguments_are_total(
+    expr: &Expr,
+    schema: &datafusion_common::DFSchema,
+) -> bool {
+    match expr {
+        Expr::Alias(alias) => aggregate_arguments_are_total(&alias.expr, schema),
+        Expr::AggregateFunction(function) => function
+            .params
+            .args
+            .iter()
+            .chain(function.params.filter.iter().map(Box::as_ref))
+            .chain(function.params.order_by.iter().map(|sort| &sort.expr))
+            .all(|expr| subquery_expr_is_total(expr, schema)),
+        _ => false,
+    }
 }
 
 impl Rewriter {

@@ -391,6 +391,27 @@ fn optimize_projections(
         LogicalPlan::Join(join) => {
             let left_len = join.left.schema().fields().len();
             let right_len = join.right.schema().fields().len();
+            // A dependent mark that is unused must not keep the CASE arm live.
+            // Both mark joins emit one row per row of their preserved input.
+            if config.options().optimizer.enable_top_down_decorrelation {
+                let preserved = match join.join_type {
+                    JoinType::LeftMark if !indices.indices().contains(&left_len) => {
+                        Some(&join.left)
+                    }
+                    JoinType::RightMark if !indices.indices().contains(&right_len) => {
+                        Some(&join.right)
+                    }
+                    _ => None,
+                };
+                if let Some(preserved) = preserved {
+                    let input = optimize_projections(
+                        preserved.as_ref().clone(),
+                        config,
+                        indices,
+                    )?;
+                    return Ok(Transformed::yes(input.data));
+                }
+            }
             let (left_req_indices, right_req_indices) =
                 split_join_requirements(left_len, right_len, indices, &join.join_type);
             let mut left_indices =
@@ -2707,14 +2728,32 @@ mod tests {
             .join(table_c, JoinType::Left, (vec!["a"], vec!["a"]), None)?
             .build()?;
 
-        assert_optimized_plan_equal!(
-            plan,
+        let config = |enabled| {
+            let mut options = datafusion_common::config::ConfigOptions::default();
+            options.optimizer.enable_top_down_decorrelation = enabled;
+            OptimizerContext::new_with_config_options(Arc::new(options))
+                .with_max_passes(1)
+        };
+        assert_optimized_plan_eq_snapshot!(
+            config(false),
+            vec![Arc::new(OptimizeProjections::new())],
+            plan.clone(),
             @r"
         Left Join: a.a = c.a
           Projection: a.a, a.b, a.c
             LeftMark Join: a.a = b.a
               TableScan: a projection=[a, b, c]
               TableScan: b projection=[a]
+          TableScan: c projection=[a, b, c]
+        "
+        )?;
+        assert_optimized_plan_eq_snapshot!(
+            config(true),
+            vec![Arc::new(OptimizeProjections::new())],
+            plan,
+            @r"
+        Left Join: a.a = c.a
+          TableScan: a projection=[a, b, c]
           TableScan: c projection=[a, b, c]
         "
         )

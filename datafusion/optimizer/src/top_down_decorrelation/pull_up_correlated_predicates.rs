@@ -8,7 +8,7 @@ use arrow::datatypes::DataType;
 use datafusion_common::nested_struct::is_injective_cast;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{
-    Column, DFSchema, ExprSchema, NullEquality, Result, TableReference,
+    Column, DFSchema, ExprSchema, NullEquality, Result, ScalarValue, TableReference,
 };
 use datafusion_expr::expr::{BinaryExpr, SetQuantifier};
 use datafusion_expr::utils::{conjunction, split_conjunction};
@@ -469,6 +469,13 @@ pub(super) fn subquery_body_is_total(plan: &LogicalPlan) -> Result<bool> {
             LogicalPlan::Filter(filter) => {
                 subquery_expr_is_total(&filter.predicate, filter.input.schema())
             }
+            LogicalPlan::Join(join) => {
+                join.join_type == JoinType::Inner
+                    && join.on.is_empty()
+                    && join.filter.as_ref().is_none_or(|predicate| {
+                        subquery_expr_is_total(predicate, &join.schema)
+                    })
+            }
             _ => false,
         };
         Ok(if total {
@@ -481,7 +488,7 @@ pub(super) fn subquery_body_is_total(plan: &LogicalPlan) -> Result<bool> {
 }
 
 pub(super) fn case_guard_is_total(expr: &Expr, schema: &DFSchema) -> Result<bool> {
-    // Routing keeps this expression live even if a later projection drops the CASE.
+    // An EXISTS expression needs a separate proof about its body.
     Ok(subquery_expr_is_total(expr, schema)
         && !expr.exists(|expr| Ok(matches!(expr, Expr::Exists(_))))?)
 }
@@ -504,10 +511,23 @@ pub(super) fn subquery_expr_is_total(expr: &Expr, schema: &DFSchema) -> bool {
         },
         // apply_with_subqueries also checks the body of each EXISTS.
         Expr::Exists(_) => true,
-        Expr::Not(expr) => subquery_expr_is_total(expr, schema),
-        Expr::IsNull(expr) | Expr::IsNotNull(expr) => {
-            subquery_operand_is_total(expr, schema)
+        Expr::Not(expr)
+        | Expr::IsTrue(expr)
+        | Expr::IsFalse(expr)
+        | Expr::IsNotTrue(expr)
+        | Expr::IsNotFalse(expr)
+        | Expr::IsUnknown(expr)
+        | Expr::IsNotUnknown(expr)
+        | Expr::IsNull(expr)
+        | Expr::IsNotNull(expr) => subquery_expr_is_total(expr, schema),
+        Expr::Between(between) => {
+            total_comparison(&between.expr, &between.low, schema, subquery_value)
+                && total_comparison(&between.expr, &between.high, schema, subquery_value)
         }
+        Expr::InList(list) => list
+            .list
+            .iter()
+            .all(|value| total_comparison(&list.expr, value, schema, subquery_value)),
         expr => subquery_operand_is_total(expr, schema),
     }
 }
@@ -546,6 +566,9 @@ fn total_operand(
     schema: &DFSchema,
     total_value: impl Fn(&Expr) -> bool,
 ) -> bool {
+    if constant_value(expr).is_some() {
+        return true;
+    }
     match without_alias(expr) {
         Expr::Cast(cast) => {
             total_value(&cast.expr)
@@ -554,6 +577,26 @@ fn total_operand(
                 })
         }
         _ => total_value(expr),
+    }
+}
+
+#[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+fn constant_value(expr: &Expr) -> Option<ScalarValue> {
+    match without_alias(expr) {
+        Expr::Literal(value, _) => Some(value.clone()),
+        Expr::Cast(cast) => constant_value(&cast.expr)?
+            .cast_to(cast.field.data_type())
+            .ok(),
+        Expr::BinaryExpr(BinaryExpr { left, op, right }) => match op {
+            BinaryOperator::Plus => constant_value(left)?
+                .add_checked(constant_value(right)?)
+                .ok(),
+            BinaryOperator::Minus => constant_value(left)?
+                .sub_checked(constant_value(right)?)
+                .ok(),
+            _ => None,
+        },
+        _ => None,
     }
 }
 

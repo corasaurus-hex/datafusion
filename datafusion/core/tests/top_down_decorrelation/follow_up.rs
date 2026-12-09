@@ -271,6 +271,198 @@ async fn demanded_scalar(ctx: &SessionContext, inner: &str) -> Result<Vec<Row>> 
 }
 
 #[tokio::test]
+async fn guarded_case_routes_later_and_nested_arms() -> Result<()> {
+    let ctx = demand_context().await?;
+    let query = "SELECT o.id, CASE
+        WHEN o.needed THEN (SELECT i.v FROM scalar_rows i WHERE i.k = o.k)
+        WHEN o.k = 99 THEN 99::INT
+        ELSE CASE WHEN o.k = 10 THEN
+            (SELECT CAST(i.v AS INT) FROM text_rows i WHERE i.k = o.k)
+        END
+    END FROM demands o";
+    assert_row_bag(
+        query_rows(&ctx, query, &[]).await?,
+        &[
+            (1_i32, Some(7)),
+            (2, Some(99)),
+            (3, None),
+            (4, Some(99)),
+            (5, Some(7)),
+            (6, Some(7)),
+        ]
+        .map(|(id, value)| vec![id.into(), ScalarValue::Int32(value)]),
+    );
+    let bypass_later_duplicate = "SELECT CASE
+        WHEN o.k = 99 THEN (SELECT o.id)
+        WHEN o.needed THEN (SELECT i.v FROM scalar_rows i WHERE i.k = o.k)
+        ELSE (SELECT i.v FROM scalar_rows i WHERE i.k = o.k)
+    END FROM demands o";
+    assert_row_bag(
+        query_rows(&ctx, bypass_later_duplicate, &[]).await?,
+        &[Some(7), Some(2), None, Some(4), Some(7), Some(7)]
+            .map(|value| vec![ScalarValue::Int32(value)]),
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn guarded_aggregate_can_fail_only_for_a_demanded_key() -> Result<()> {
+    let ctx = demand_context().await?;
+    let input = "SELECT o.id, CASE WHEN o.id = 1 THEN (
+        SELECT 100::INT / CAST(count(*) AS INT)
+        FROM scalar_rows i, (VALUES (10), (20)) p(bound)
+        WHERE i.k = o.k AND p.bound BETWEEN 10 AND 10 + 1
+    ) ELSE 99::INT END FROM demands o";
+    assert_row_bag(
+        query_rows(&ctx, input, &[]).await?,
+        &(1_i32..=6)
+            .map(|id| vec![id.into(), (if id == 1 { 100_i32 } else { 99 }).into()])
+            .collect::<Vec<_>>(),
+    );
+    let demanded_empty = input.replace("WHEN o.id = 1", "WHEN o.id = 3");
+    let error = query_rows(&ctx, &demanded_empty, &[]).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("divide by zero"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn guarded_simple_case_evaluates_the_base_once() -> Result<()> {
+    let ctx = demand_context().await?;
+    let rows = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&rows);
+    ctx.register_udf(create_udf(
+        "counted_base",
+        vec![DataType::Int32],
+        DataType::Int32,
+        Volatility::Volatile,
+        Arc::new(move |args: &[ColumnarValue]| {
+            let count = match &args[0] {
+                ColumnarValue::Array(array) => array.len(),
+                ColumnarValue::Scalar(_) => 1,
+            };
+            counted.fetch_add(count, Ordering::Relaxed);
+            Ok(args[0].clone())
+        }),
+    ));
+    let sql = "SELECT o.id, CASE counted_base(CASE WHEN o.id = 3 THEN NULL ELSE o.k END)
+        WHEN 99 THEN (SELECT o.id)
+        WHEN NULL::INT THEN (SELECT i.v FROM scalar_rows i WHERE i.k = 99 AND o.k = 42)
+        WHEN CAST(CASE WHEN o.id = 3 THEN 'bad' ELSE '10' END AS INT)
+          THEN (SELECT i.v FROM scalar_rows i WHERE i.k = o.k)
+        ELSE (SELECT o.k)
+    END AS v FROM demands o";
+    assert_row_bag(
+        query_rows(&ctx, sql, &[]).await?,
+        &[(1_i32, 7_i32), (2, 2), (3, 42), (4, 4), (5, 7), (6, 7)]
+            .map(|(id, value)| vec![id.into(), value.into()]),
+    );
+    assert_eq!(rows.swap(0, Ordering::Relaxed), 6);
+    assert_row_bag(
+        query_rows(&ctx, &format!("SELECT id FROM ({sql}) q"), &[]).await?,
+        &(1_i32..=6).map(|id| vec![id.into()]).collect::<Vec<_>>(),
+    );
+    assert_eq!(rows.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn guarded_boolean_preserves_unknown_and_cast_demand() -> Result<()> {
+    let ctx = demand_context().await?;
+    let rhs = "EXISTS (
+        SELECT 1 FROM text_rows i WHERE i.k = o.k AND CAST(i.v AS INT) > 0
+    )";
+    let sql = format!(
+        "SELECT o.id, o.needed AND {rhs}, NOT o.needed OR {rhs}
+         FROM demands o WHERE o.id <> 4"
+    );
+    assert_row_bag(
+        query_rows(&ctx, &sql, &[]).await?,
+        &[
+            (1_i32, true, true),
+            (2, false, true),
+            (3, false, false),
+            (5, false, true),
+            (6, true, true),
+        ]
+        .map(|(id, a, b)| vec![id.into(), a.into(), b.into()]),
+    );
+    for query in [
+        format!("SELECT o.needed AND {rhs} FROM demands o WHERE o.id = 4"),
+        format!("SELECT NOT o.needed OR {rhs} FROM demands o WHERE o.id = 4"),
+    ] {
+        let error = query_rows(&ctx, &query, &[]).await.unwrap_err();
+        assert_eq!(failure_kind(&error), Some(FailureKind::Cast), "{error}");
+    }
+    let sql = format!(
+        "SELECT lhs AND {rhs}, lhs OR {rhs}
+         FROM demands o CROSS JOIN (VALUES (CAST(NULL AS BOOLEAN))) a(lhs)
+         WHERE id IN (1, 3)"
+    );
+    assert_row_bag(
+        query_rows(&ctx, &sql, &[]).await?,
+        &[
+            vec![ScalarValue::Boolean(None), true.into()],
+            vec![false.into(), ScalarValue::Boolean(None)],
+        ],
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn guarded_quantified_probe_can_fail_only_when_demanded() -> Result<()> {
+    let ctx = context(&[
+        "CREATE TABLE probes(id INT, k INT, needed BOOLEAN, v VARCHAR) AS VALUES
+         (1, 1, true, '7'), (2, 2, false, 'bad'), (3, 3, true, '7'),
+         (4, 4, true, '7'), (5, 2, NULL, 'bad')",
+        "CREATE TABLE rhs(k INT, v INT) AS VALUES (1, 7), (2, 7), (3, NULL)",
+    ])
+    .await?;
+    let mut expected = Vec::new();
+    for row in query_rows(&ctx, "SELECT id, k, needed, v FROM probes", &[]).await? {
+        let mut output = vec![row[0].clone()];
+        if row[2] == ScalarValue::Boolean(Some(true)) {
+            output.extend(
+                query_rows(
+                    &ctx,
+                    "SELECT
+                        CAST($1 AS INT) IN (SELECT v FROM rhs WHERE k = $2),
+                        CAST($1 AS INT) NOT IN (SELECT v FROM rhs WHERE k = $2),
+                        CAST($1 AS INT) = ANY (SELECT v FROM rhs WHERE k = $2),
+                        CAST($1 AS INT) >= ALL (SELECT v FROM rhs WHERE k = $2)",
+                    &[row[3].clone(), row[1].clone()],
+                )
+                .await?
+                .remove(0),
+            );
+        } else {
+            output.extend((0..4).map(|_| ScalarValue::Boolean(None)));
+        }
+        expected.push(output);
+    }
+    let sql = "SELECT id,
+        CASE WHEN needed THEN CAST(o.v AS INT) IN (SELECT i.v FROM rhs i WHERE i.k = o.k) END,
+        CASE WHEN needed THEN CAST(o.v AS INT) NOT IN (SELECT i.v FROM rhs i WHERE i.k = o.k) END,
+        CASE WHEN needed THEN CAST(o.v AS INT) = ANY (SELECT i.v FROM rhs i WHERE i.k = o.k) END,
+        CASE WHEN needed THEN CAST(o.v AS INT) >= ALL (SELECT i.v FROM rhs i WHERE i.k = o.k) END
+        FROM probes o";
+    assert_row_bag(query_rows(&ctx, sql, &[]).await?, &expected);
+    let demanded = sql.replace("WHEN needed", "WHEN id = 2");
+    let error = query_rows(&ctx, &demanded, &[]).await.unwrap_err();
+    assert_eq!(failure_kind(&error), Some(FailureKind::Cast), "{error}");
+    assert_row_bag(
+        query_rows(&ctx, &format!("SELECT id FROM ({demanded}) q"), &[]).await?,
+        &(1_i32..=5).map(|id| vec![id.into()]).collect::<Vec<_>>(),
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn guarded_scalar_demand_preserves_results_and_runtime_errors() -> Result<()> {
     let ctx = demand_context().await?;
     query_rows(
@@ -447,6 +639,16 @@ async fn guarded_exists_only_evaluates_the_bound_cast() -> Result<()> {
     let query = format!(
         "SELECT o.id FROM demands o WHERE CASE WHEN o.needed THEN EXISTS ({}) ELSE false END",
         inner.replace("$1", "o.k")
+    );
+    let unused = format!(
+        "SELECT id FROM (SELECT o.id,
+            CASE WHEN o.k = 99 THEN EXISTS ({}) ELSE false END
+            FROM demands o) q",
+        inner.replace("$1", "o.k"),
+    );
+    assert_row_bag(
+        query_rows(&ctx, &unused, &[]).await?,
+        &(1_i32..=6).map(|id| vec![id.into()]).collect::<Vec<_>>(),
     );
     let split = format!(
         "SELECT o.id FROM (SELECT * FROM demands WHERE needed IS TRUE) o WHERE EXISTS ({})",

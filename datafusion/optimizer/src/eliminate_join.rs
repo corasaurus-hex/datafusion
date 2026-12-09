@@ -71,7 +71,7 @@ use datafusion_expr::{
     Expr, JoinType,
     logical_plan::{
         Aggregate, Distinct, DistinctOn, EmptyRelation, Filter, Join, Limit, LogicalPlan,
-        Partitioning, Projection, Repartition, Sort, SubqueryAlias,
+        MaterializedCtePlan, Partitioning, Projection, Repartition, Sort, SubqueryAlias,
     },
 };
 use std::sync::Arc;
@@ -372,6 +372,21 @@ fn rewrite_node(
                 }))
             })
         }
+        LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
+            let continuation = cte.map_continuation(|continuation| {
+                rewrite_subtree(continuation, live, duplicate_insensitive)
+            })?;
+            // The shared body can have other readers. Only the continuation
+            // inherits the parent context.
+            continuation
+                .transform_data(|cte| {
+                    cte.map_body(|body| {
+                        let live = LiveColumns::all(body.schema());
+                        rewrite_subtree(body, live, false)
+                    })
+                })?
+                .map_data(|cte| Ok(LogicalPlan::from(cte)))
+        }
         // Conservatively treat any other plan node as a fresh root, since we are
         // not sure of its semantics with respect to duplicates or live columns.
         _ => plan.map_children(|child| {
@@ -667,7 +682,8 @@ fn side_unique_on_join<'a>(
 
     schema.functional_dependencies().iter().any(|dependency| {
         dependency.mode == Dependency::Single
-            && (!dependency.nullable || null_equality == NullEquality::NullEqualsNothing)
+            && (null_equality == NullEquality::NullEqualsNothing
+                || dependency.is_valid_across_nulls(schema))
             && dependency
                 .source_indices
                 .iter()
