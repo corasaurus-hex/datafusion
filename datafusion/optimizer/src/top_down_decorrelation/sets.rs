@@ -29,7 +29,7 @@ impl Rewriter {
                     .schema()
                     .columns()
                     .into_iter()
-                    .chain(domain.columns.values().cloned())
+                    .chain(domain.columns().cloned())
                     .collect::<Vec<_>>();
                 let input = if input.schema().columns() == columns {
                     input

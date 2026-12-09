@@ -27,7 +27,7 @@ impl Rewriter {
         domain: &Domain,
     ) -> Result<LogicalPlan> {
         let input = self.rewrite(input, Some(domain))?;
-        let partition = domain.columns.values().cloned().map(Expr::Column);
+        let partition = domain.keys().cloned().map(Expr::Column);
         let outputs = window.schema.columns();
         let window_expr = expressions
             .into_iter()
@@ -50,7 +50,12 @@ impl Rewriter {
         // A Window appends its fields after its input, which now includes the bindings.
         let result = LogicalPlanBuilder::from(input)
             .window(window_expr)?
-            .project(outputs.into_iter().map(Expr::Column).chain(partition))?
+            .project(
+                outputs
+                    .into_iter()
+                    .chain(domain.columns().cloned())
+                    .map(Expr::Column),
+            )?
             .build()?;
         if !result
             .schema()
@@ -164,14 +169,8 @@ impl Rewriter {
         }
         let output = input.schema().columns().into_iter().map(Expr::Column);
         let position = self.new_name("row_number");
-        let mut window = WindowFunction::new(
-            Arc::new(WindowUDF::from(RowNumber {
-                signature: Signature::nullary(Volatility::Immutable),
-            })),
-            vec![],
-        );
-        window.params.partition_by =
-            domain.columns.values().cloned().map(Expr::Column).collect();
+        let mut window = binding_row_number();
+        window.params.partition_by = domain.keys().cloned().map(Expr::Column).collect();
         window.params.order_by.clone_from(&order_by);
 
         let skip = skip as u64;
@@ -192,6 +191,15 @@ impl Rewriter {
             builder.sort(order_by)?.build()
         }
     }
+}
+
+pub(super) fn binding_row_number() -> WindowFunction {
+    WindowFunction::new(
+        Arc::new(WindowUDF::from(RowNumber {
+            signature: Signature::nullary(Volatility::Immutable),
+        })),
+        vec![],
+    )
 }
 
 fn has_sort_order(mut plan: &LogicalPlan) -> bool {

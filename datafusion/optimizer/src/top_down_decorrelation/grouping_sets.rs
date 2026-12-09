@@ -35,7 +35,7 @@ impl Rewriter {
                 "top-down decorrelation changed the grouping expressions"
             );
         }
-        let keys = domain.columns.values().cloned().collect::<Vec<_>>();
+        let keys = domain.keys().cloned().collect::<Vec<_>>();
         if user_count + keys.len() > 64 {
             return not_impl_err!("top-down decorrelation exceeds 64 grouping ID bits");
         }
@@ -67,7 +67,7 @@ impl Rewriter {
             .collect::<Vec<_>>();
         let (input, aggr_expr, marker) = if has_empty_set {
             let (input, aggr_expr, marker) =
-                self.retain_empty_aggregate_groups(input, aggr_expr, domain, &keys)?;
+                self.retain_empty_aggregate_groups(input, aggr_expr, domain)?;
             (
                 input,
                 aggr_expr,
@@ -186,7 +186,8 @@ impl Rewriter {
                 }
             })
             .chain(keys.into_iter().map(Expr::Column));
-        project_aggregate_output(aggregate, result, output)
+        let result = project_aggregate_output(aggregate, result, output)?;
+        self.restore_captures(result, domain)
     }
 }
 

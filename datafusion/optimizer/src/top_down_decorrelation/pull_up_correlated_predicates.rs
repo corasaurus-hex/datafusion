@@ -69,7 +69,7 @@ impl Rewriter {
             .into_iter()
             .map(|comparison| {
                 (
-                    domain.columns[&comparison.binding].clone(),
+                    domain.captures[&comparison.binding].clone(),
                     comparison.column,
                 )
             })
@@ -275,9 +275,7 @@ impl Rewriter {
                     .into_iter()
                     .map(|(left, _, right)| (left, right))
                     .unzip();
-                let hidden = domain
-                    .into_iter()
-                    .flat_map(|domain| domain.columns.values());
+                let hidden = domain.into_iter().flat_map(Domain::columns);
                 LogicalPlanBuilder::from(left.clone())
                     .join_detailed(
                         right,

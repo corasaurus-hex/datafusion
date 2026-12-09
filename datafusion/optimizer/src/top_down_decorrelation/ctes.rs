@@ -16,8 +16,8 @@ use datafusion_expr::{
 };
 
 use super::{
-    BindingId, Bindings, Domain, LoweredPlan, Lowerer, Operator, PlanNode, Rewriter,
-    lateral_body, sets,
+    BindingId, Bindings, Domain, LoweredPlan, Lowerer, Occurrence, Operator, PlanNode,
+    Rewriter, lateral_body, sets,
 };
 
 pub(super) struct CteDefinition {
@@ -28,12 +28,14 @@ pub(super) struct CteDefinition {
 pub(super) struct BoundCte {
     scan: MaterializedCteScan,
     columns: BTreeMap<BindingId, Column>,
+    occurrence: Option<Occurrence>,
 }
 
 pub(super) struct BoundWorkTable {
     original: Arc<dyn TableSource>,
     widened: Arc<dyn TableSource>,
     columns: BTreeMap<BindingId, Column>,
+    occurrence: Option<Occurrence>,
 }
 
 impl Lowerer {
@@ -174,19 +176,25 @@ impl Rewriter {
         // If the continuation needs extra bindings, those bindings must not
         // multiply the rows saved for a read that captures only the producer's keys.
         let projected_domain;
-        let body_domain = if body.free_bindings.len() == domain.columns.len() {
+        let body_domain = if domain.occurrence.is_some()
+            || body.free_bindings.len() == domain.captures.len()
+        {
             domain
         } else {
             let columns = body
                 .free_bindings
                 .keys()
-                .map(|id| (*id, domain.columns[id].clone()))
+                .map(|id| (*id, domain.captures[id].clone()))
                 .collect::<BTreeMap<_, _>>();
             let plan = LogicalPlanBuilder::from(domain.plan.clone())
                 .project(columns.values().cloned().map(Expr::Column))?
                 .distinct()?
                 .build()?;
-            projected_domain = Domain { plan, columns };
+            projected_domain = Domain {
+                plan,
+                captures: columns,
+                occurrence: None,
+            };
             &projected_domain
         };
         let body = self.rewrite(body, Some(body_domain))?;
@@ -195,7 +203,8 @@ impl Rewriter {
             cte.id(),
             BoundCte {
                 scan: builder.scan(),
-                columns: body_domain.columns.clone(),
+                columns: body_domain.captures.clone(),
+                occurrence: body_domain.occurrence.clone(),
             },
         );
         let continuation = self.rewrite(continuation, Some(domain));
@@ -217,16 +226,33 @@ impl Rewriter {
 
         let fields = scan.schema().columns();
         let input = LogicalPlanBuilder::from(LogicalPlan::from(cte.scan.clone()));
-        if cte.columns.keys().eq(domain.columns.keys()) {
+        if cte.occurrence.as_ref().map(|occurrence| &occurrence.source)
+            != domain
+                .occurrence
+                .as_ref()
+                .map(|occurrence| &occurrence.source)
+        {
+            return not_impl_err!(
+                "top-down decorrelation of a MATERIALIZED CTE read across occurrence domains"
+            );
+        }
+        if cte.columns.keys().eq(domain.captures.keys()) {
+            let stored = cte
+                .columns
+                .values()
+                .chain(cte.occurrence.iter().map(|occurrence| &occurrence.column));
             return input
                 .project(fields.into_iter().map(Expr::Column).chain(
-                    cte.columns.values().zip(domain.columns.values()).map(
-                        |(source, target)| {
-                            Expr::Column(source.clone()).alias(&target.name)
-                        },
-                    ),
+                    stored.zip(domain.columns()).map(|(source, target)| {
+                        Expr::Column(source.clone()).alias(&target.name)
+                    }),
                 ))?
                 .build();
+        }
+        if domain.occurrence.is_some() {
+            return not_impl_err!(
+                "top-down decorrelation of a MATERIALIZED CTE read with different occurrence captures"
+            );
         }
 
         let bindings = cte.columns.clone();
@@ -236,7 +262,7 @@ impl Rewriter {
             .collect::<Vec<_>>();
         let right_keys = bindings
             .keys()
-            .map(|id| domain.columns[id].clone())
+            .map(|id| domain.captures[id].clone())
             .collect::<Vec<_>>();
         input
             .project(fields.iter().cloned().map(Expr::Column).chain(
@@ -254,7 +280,7 @@ impl Rewriter {
             .project(
                 fields
                     .into_iter()
-                    .chain(domain.columns.values().cloned())
+                    .chain(domain.columns().cloned())
                     .map(Expr::Column),
             )?
             .build()
@@ -291,7 +317,22 @@ impl Rewriter {
                 "top-down decorrelation of a recursive work table in a subquery"
             );
         }
-        let seed = self.rewrite(seed, Some(domain))?;
+        let project_work_rows = |plan: LogicalPlan| {
+            if domain.occurrence.is_some() {
+                let columns = plan
+                    .schema()
+                    .columns()
+                    .into_iter()
+                    .take(query.schema.fields().len())
+                    .chain(domain.keys().cloned());
+                LogicalPlanBuilder::from(plan)
+                    .project(columns.map(Expr::Column))?
+                    .build()
+            } else {
+                Ok(plan)
+            }
+        };
+        let seed = project_work_rows(self.rewrite(seed, Some(domain))?)?;
         let name = self.new_name("work_table");
         let schema = source.schema();
         let fields = schema
@@ -314,20 +355,22 @@ impl Rewriter {
         let saved = self.work_table.replace(BoundWorkTable {
             original: source,
             widened,
-            columns: domain.columns.clone(),
+            columns: domain.captures.clone(),
+            occurrence: domain.occurrence.clone(),
         });
         let term = self.rewrite(term, Some(domain));
         self.work_table = saved;
 
-        // Seed and every iteration use the same row shape. UNION's visited
-        // table then distinguishes equal visible rows from different bindings.
-        LogicalPlanBuilder::from(seed)
-            .to_recursive_query(name, term?, query.is_distinct)?
-            .build()
+        // The visited table needs the visible row and its identity. The
+        // original capture values are read via that key at every scan.
+        let recursive = LogicalPlanBuilder::from(seed)
+            .to_recursive_query(name, project_work_rows(term?)?, query.is_distinct)?
+            .build()?;
+        self.restore_captures(recursive, domain)
     }
 
     pub(super) fn rewrite_work_table(
-        &self,
+        &mut self,
         scan: TableScan,
         domain: Option<&Domain>,
     ) -> Result<LogicalPlan> {
@@ -355,8 +398,13 @@ impl Rewriter {
         }
 
         let visible = scan.source.schema().fields().len();
+        let stored_keys = if let Some(occurrence) = &work_table.occurrence {
+            vec![occurrence.column.clone()]
+        } else {
+            work_table.columns.values().cloned().collect()
+        };
         let projection = scan.projection.map(|mut projection| {
-            projection.extend(visible..visible + work_table.columns.len());
+            projection.extend(visible..visible + stored_keys.len());
             projection
         });
         let fields = scan.projected_schema.columns();
@@ -365,22 +413,32 @@ impl Rewriter {
             TableScanBuilder::new(table_name.clone(), Arc::clone(&work_table.widened))
                 .with_projection(projection)
                 .build()?;
-        if !work_table.columns.keys().eq(domain.columns.keys()) {
+        if work_table
+            .occurrence
+            .as_ref()
+            .map(|occurrence| &occurrence.source)
+            != domain
+                .occurrence
+                .as_ref()
+                .map(|occurrence| &occurrence.source)
+            || !work_table.columns.keys().eq(domain.captures.keys())
+        {
             return not_impl_err!(
                 "top-down decorrelation changed the recursive work-table bindings"
             );
         }
-        let bindings = work_table
-            .columns
-            .values()
-            .zip(domain.columns.values())
-            .map(|(source, target)| {
-                Expr::Column(Column::new(Some(table_name.clone()), &source.name))
-                    .alias(&target.name)
-            });
-        LogicalPlanBuilder::from(LogicalPlan::TableScan(widened))
+        let bindings =
+            stored_keys
+                .into_iter()
+                .zip(domain.keys())
+                .map(|(source, target)| {
+                    Expr::Column(Column::new(Some(table_name.clone()), &source.name))
+                        .alias(&target.name)
+                });
+        let plan = LogicalPlanBuilder::from(LogicalPlan::TableScan(widened))
             .project(fields.into_iter().map(Expr::Column).chain(bindings))?
-            .build()
+            .build()?;
+        self.restore_captures(plan, domain)
     }
 }
 

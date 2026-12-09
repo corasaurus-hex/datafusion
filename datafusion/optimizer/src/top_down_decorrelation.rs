@@ -860,7 +860,29 @@ fn decode_run_end_operand(expr: Expr, value_type: &DataType) -> Expr {
 
 struct Domain {
     plan: LogicalPlan,
-    columns: BTreeMap<BindingId, Column>,
+    captures: BTreeMap<BindingId, Column>,
+    occurrence: Option<Occurrence>,
+}
+
+#[derive(Clone)]
+struct Occurrence {
+    column: Column,
+    source: Column,
+}
+
+impl Domain {
+    fn keys(&self) -> impl Iterator<Item = &Column> + Clone {
+        self.occurrence
+            .iter()
+            .map(|occurrence| &occurrence.column)
+            .chain(self.captures.values().filter(|_| self.occurrence.is_none()))
+    }
+
+    fn columns(&self) -> impl Iterator<Item = &Column> + Clone {
+        self.captures
+            .values()
+            .chain(self.occurrence.iter().map(|occurrence| &occurrence.column))
+    }
 }
 
 struct Rewriter {
@@ -1039,9 +1061,7 @@ impl Rewriter {
             })
             .transpose()?;
         let mut output_columns = plan.schema().columns();
-        let bindings = domain
-            .into_iter()
-            .flat_map(|domain| domain.columns.values());
+        let bindings = domain.into_iter().flat_map(Domain::columns);
         let rewritten = match &plan {
             LogicalPlan::Projection(_) => {
                 for (expr, column) in expressions.iter_mut().zip(&output_columns) {
@@ -1080,6 +1100,22 @@ impl Rewriter {
                     .project(output_columns.into_iter().map(Expr::Column).chain(hidden))?
                     .build()
             }
+            LogicalPlan::Distinct(Distinct::All(_))
+                if let Some(domain) = domain
+                    && domain.occurrence.is_some() =>
+            {
+                let [input] = inputs.try_into().expect("DISTINCT has one input");
+                let distinct = LogicalPlanBuilder::from(input)
+                    .project(
+                        output_columns
+                            .into_iter()
+                            .chain(domain.keys().cloned())
+                            .map(Expr::Column),
+                    )?
+                    .distinct()?
+                    .build()?;
+                self.restore_captures(distinct, domain)
+            }
             _ => plan.with_new_exprs(expressions, inputs),
         }?;
         match matched_rows {
@@ -1109,7 +1145,7 @@ impl Rewriter {
             .collect::<Result<Vec<_>>>()?;
 
         let (group_expr, aggr_expr) = expressions.split_at(group_count);
-        let keys = domain.columns.values().cloned().collect::<Vec<_>>();
+        let keys = domain.keys().cloned().collect::<Vec<_>>();
         let groups = group_expr
             .iter()
             .cloned()
@@ -1126,7 +1162,6 @@ impl Rewriter {
                     input,
                     aggr_expr.to_vec(),
                     domain,
-                    &keys,
                 )?;
                 (input, aggr_expr)
             }
@@ -1139,7 +1174,8 @@ impl Rewriter {
             aggr_expr,
         )?);
         let output = columns.into_iter().chain(keys).map(Expr::Column);
-        project_aggregate_output(aggregate, result, output)
+        let result = project_aggregate_output(aggregate, result, output)?;
+        self.restore_captures(result, domain)
     }
 
     fn retain_empty_aggregate_groups(
@@ -1147,39 +1183,34 @@ impl Rewriter {
         input: LogicalPlan,
         aggr_expr: Vec<Expr>,
         domain: &Domain,
-        keys: &[Column],
     ) -> Result<(LogicalPlan, Vec<Expr>, Column)> {
         let actual_columns = input.schema().columns();
         let (actual, marker) = self.mark_aggregate_input(input)?;
-        let left_keys = self
-            .new_binding_columns(domain.columns.keys().copied())
-            .into_values()
-            .collect::<Vec<_>>();
-        let all_keys = LogicalPlanBuilder::from(domain.plan.clone())
-            .project(keys.iter().zip(&left_keys).map(|(source, target)| {
-                Expr::Column(source.clone()).alias(&target.name)
-            }))?
+        let preserved = self.rename_domain(domain)?;
+        let keys = (
+            preserved.keys().cloned().collect::<Vec<_>>(),
+            domain.keys().cloned().collect::<Vec<_>>(),
+        );
+        let hidden = domain.columns().cloned().collect::<Vec<_>>();
+        let input = LogicalPlanBuilder::from(preserved.plan.clone())
+            .join_detailed(
+                actual,
+                JoinType::Left,
+                keys,
+                None,
+                NullEquality::NullEqualsNull,
+            )?
+            .project(
+                actual_columns
+                    .into_iter()
+                    .filter(|column| !hidden.contains(column))
+                    .map(Expr::Column)
+                    .chain(preserved.columns().zip(&hidden).map(|(source, target)| {
+                        Expr::Column(source.clone()).alias(&target.name)
+                    }))
+                    .chain([Expr::Column(marker.clone())]),
+            )?
             .build()?;
-        let input =
-            LogicalPlanBuilder::from(all_keys)
-                .join_detailed(
-                    actual,
-                    JoinType::Left,
-                    (left_keys.clone(), keys.to_vec()),
-                    None,
-                    NullEquality::NullEqualsNull,
-                )?
-                .project(
-                    actual_columns
-                        .into_iter()
-                        .filter(|column| !keys.contains(column))
-                        .map(Expr::Column)
-                        .chain(left_keys.into_iter().zip(keys).map(|(source, target)| {
-                            Expr::Column(source).alias(&target.name)
-                        }))
-                        .chain([Expr::Column(marker.clone())]),
-                )?
-                .build()?;
 
         let aggr_expr = guard_aggregate_inputs(aggr_expr, &marker)?;
         Ok((input, aggr_expr, marker))
@@ -1234,12 +1265,7 @@ impl Rewriter {
         let keys = left_domain
             .into_iter()
             .zip(right_domain)
-            .flat_map(|(left, right)| {
-                left.columns
-                    .values()
-                    .cloned()
-                    .zip(right.columns.values().cloned())
-            });
+            .flat_map(|(left, right)| left.keys().cloned().zip(right.keys().cloned()));
         let plan = join_with_binding_keys(
             join,
             left,
@@ -1248,18 +1274,18 @@ impl Rewriter {
             Some(output_domain),
             keys,
         )?;
-        let output_bindings = output_domain
-            .columns
-            .values()
-            .zip(domain.columns.values())
-            .map(|(source, target)| {
-                let expr = Expr::Column(source.clone());
-                if source == target {
-                    expr
-                } else {
-                    expr.alias(&target.name)
-                }
-            });
+        let output_bindings =
+            output_domain
+                .columns()
+                .zip(domain.columns())
+                .map(|(source, target)| {
+                    let expr = Expr::Column(source.clone());
+                    if source == target {
+                        expr
+                    } else {
+                        expr.alias(&target.name)
+                    }
+                });
         LogicalPlanBuilder::from(plan)
             .project(
                 join.schema
@@ -1288,9 +1314,7 @@ impl Rewriter {
         if let Some(right_domain) = &right_domain {
             let mut projected_left = Vec::new();
             let mut projected_right = Vec::new();
-            for (left_key, right_key) in
-                domain.columns.values().zip(right_domain.columns.values())
-            {
+            for (left_key, right_key) in domain.keys().zip(right_domain.keys()) {
                 let left_expr = Expr::Column(left_key.clone());
                 let right_expr = Expr::Column(right_key.clone());
                 if !left_expr.nullable(left.schema())?
@@ -1349,20 +1373,68 @@ impl Rewriter {
                 join.schema
                     .columns()
                     .into_iter()
-                    .chain(domain.columns.values().cloned())
+                    .chain(domain.columns().cloned())
                     .map(Expr::Column),
             )?
             .build()
     }
 
     fn rename_domain(&mut self, domain: &Domain) -> Result<Domain> {
-        let columns = self.new_binding_columns(domain.columns.keys().copied());
+        let captures = self.new_binding_columns(domain.captures.keys().copied());
+        let occurrence = domain.occurrence.as_ref().map(|occurrence| Occurrence {
+            column: Column::new_unqualified(self.new_name("occurrence")),
+            source: occurrence.source.clone(),
+        });
+        let columns = captures
+            .values()
+            .chain(occurrence.iter().map(|occurrence| &occurrence.column));
         let plan = LogicalPlanBuilder::from(domain.plan.clone())
-            .project(domain.columns.values().zip(columns.values()).map(
-                |(source, target)| Expr::Column(source.clone()).alias(&target.name),
-            ))?
+            .project(domain.columns().zip(columns).map(|(source, target)| {
+                Expr::Column(source.clone()).alias(&target.name)
+            }))?
             .build()?;
-        Ok(Domain { plan, columns })
+        Ok(Domain {
+            plan,
+            captures,
+            occurrence,
+        })
+    }
+
+    fn restore_captures(
+        &mut self,
+        plan: LogicalPlan,
+        domain: &Domain,
+    ) -> Result<LogicalPlan> {
+        let Some(occurrence) = &domain.occurrence else {
+            return Ok(plan);
+        };
+        let key = Column::new_unqualified(self.new_name("occurrence"));
+        let payload =
+            LogicalPlanBuilder::from(domain.plan.clone())
+                .project(
+                    domain.captures.values().cloned().map(Expr::Column).chain([
+                        Expr::Column(occurrence.column.clone()).alias(&key.name),
+                    ]),
+                )?
+                .build()?;
+        let columns = plan.schema().columns();
+        // Grouping must not encode the captured values as keys. The unique
+        // occurrence identifies their original payload after grouping.
+        LogicalPlanBuilder::from(plan)
+            .join(
+                payload,
+                JoinType::Inner,
+                (vec![occurrence.column.clone()], vec![key]),
+                None,
+            )?
+            .project(
+                columns
+                    .into_iter()
+                    .filter(|column| column != &occurrence.column)
+                    .chain(domain.columns().cloned())
+                    .map(Expr::Column),
+            )?
+            .build()
     }
 
     fn new_binding_columns(
@@ -1388,7 +1460,7 @@ impl Rewriter {
         } = join;
         let local_columns = outer.schema().columns();
         let left = self.rewrite(*outer, domain)?;
-        let left_keys = subquery
+        let captures = subquery
             .free_bindings
             .keys()
             .map(|id| {
@@ -1396,7 +1468,7 @@ impl Rewriter {
                     Ok(local_columns[id.slot].clone())
                 } else {
                     domain
-                        .and_then(|domain| domain.columns.get(id))
+                        .and_then(|domain| domain.captures.get(id))
                         .cloned()
                         .ok_or_else(|| {
                             internal_datafusion_err!(
@@ -1409,14 +1481,17 @@ impl Rewriter {
 
         if guard.is_none()
             && let Some(plan) = self.try_decorrelate_with_predicate_pull_up(
-                &left, &subquery, &left_keys, &consumer, &schema, domain,
+                &left, &subquery, &captures, &consumer, &schema, domain,
             )?
         {
             return Ok(plan);
         }
 
+        let mut use_occurrences = false;
         for field in subquery.free_bindings.values() {
-            if !supports_null_equal_identity(field.data_type()) {
+            if field.data_type() == &DataType::Float64 {
+                use_occurrences = true;
+            } else if !supports_null_equal_identity(field.data_type()) {
                 return not_impl_err!(
                     "top-down decorrelation with binding type {}",
                     field.data_type()
@@ -1469,24 +1544,40 @@ impl Rewriter {
         } else {
             (left, Vec::new())
         };
-        let (left, shared) =
-            if left_keys.is_empty() && probe_columns.is_empty() && guard_column.is_none()
-            {
-                (left, None)
-            } else {
-                // Both consumers must see the same outer rows, including values from sources
-                // or expressions whose results may change between evaluations.
-                let shared = MaterializedCteBuilder::new(self.new_name("outer"), left);
-                (shared.scan().into(), Some(shared))
-            };
-        let right_domain = if left_keys.is_empty() {
+        let (left, occurrence) = if use_occurrences {
+            let column = Column::new_unqualified(self.new_name("occurrence"));
+            let left = LogicalPlanBuilder::from(left)
+                .window([
+                    Expr::WindowFunction(Box::new(ordered::binding_row_number()))
+                        .alias(&column.name),
+                ])?
+                .build()?;
+            (left, Some(column))
+        } else {
+            (left, None)
+        };
+        let (left, shared) = if captures.is_empty()
+            && probe_columns.is_empty()
+            && guard_column.is_none()
+        {
+            (left, None)
+        } else {
+            // Both consumers must see the same outer rows, including values from sources
+            // or expressions whose results may change between evaluations.
+            let shared = MaterializedCteBuilder::new(self.new_name("outer"), left);
+            (shared.scan().into(), Some(shared))
+        };
+        let left_keys = occurrence
+            .as_ref()
+            .map_or_else(|| captures.clone(), |column| vec![column.clone()]);
+        let right_domain = if captures.is_empty() {
             None
         } else {
-            let columns =
+            let capture_columns =
                 self.new_binding_columns(subquery.free_bindings.keys().copied());
-            let projected_keys = left_keys
+            let projected_captures = captures
                 .iter()
-                .zip(columns.values())
+                .zip(capture_columns.values())
                 .map(|(src, dest)| Expr::Column(src.clone()).alias(&dest.name));
             let input = LogicalPlanBuilder::from(left.clone());
             let input = if let Some(guard) = &guard_column {
@@ -1494,8 +1585,32 @@ impl Rewriter {
             } else {
                 input
             };
-            let plan = input.project(projected_keys)?.distinct()?.build()?;
-            Some(Domain { plan, columns })
+            let (plan, occurrence) = if let Some(source) = &occurrence {
+                let column = Column::new_unqualified(self.new_name("occurrence"));
+                let plan = input
+                    .project(
+                        projected_captures
+                            .chain([Expr::Column(source.clone()).alias(&column.name)]),
+                    )?
+                    .build()?;
+                (
+                    plan,
+                    Some(Occurrence {
+                        column,
+                        source: source.clone(),
+                    }),
+                )
+            } else {
+                (
+                    input.project(projected_captures)?.distinct()?.build()?,
+                    None,
+                )
+            };
+            Some(Domain {
+                plan,
+                captures: capture_columns,
+                occurrence,
+            })
         };
 
         let right = self.rewrite(*subquery, right_domain.as_ref())?;
@@ -1531,9 +1646,7 @@ impl Rewriter {
                 join,
                 outer_references,
             } => {
-                let right_keys = right_domain
-                    .iter()
-                    .flat_map(|domain| domain.columns.values());
+                let right_keys = right_domain.iter().flat_map(Domain::keys);
                 let keys = left_keys.into_iter().zip(right_keys.cloned());
                 let joined = join_with_binding_keys(
                     &join,
@@ -1543,9 +1656,7 @@ impl Rewriter {
                     domain,
                     keys,
                 )?;
-                let hidden = domain
-                    .into_iter()
-                    .flat_map(|domain| domain.columns.values());
+                let hidden = domain.into_iter().flat_map(Domain::columns);
                 LogicalPlanBuilder::from(joined)
                     .project(
                         schema
@@ -1556,6 +1667,20 @@ impl Rewriter {
                     )?
                     .build()?
             }
+        };
+        let continuation = if let Some(occurrence) = occurrence
+            && continuation.schema().has_column(&occurrence)
+        {
+            let visible = continuation
+                .schema()
+                .columns()
+                .into_iter()
+                .filter(|column| column != &occurrence);
+            LogicalPlanBuilder::from(continuation)
+                .project(visible.map(Expr::Column))?
+                .build()?
+        } else {
+            continuation
         };
         match shared {
             Some(shared) => Ok(shared.build(continuation)?.into()),
@@ -1573,9 +1698,7 @@ impl Rewriter {
         guard: Option<Column>,
     ) -> Result<LogicalPlan> {
         let right_alias = TableReference::bare(self.new_name("right"));
-        let right_keys = right_domain
-            .iter()
-            .flat_map(|domain| domain.columns.values());
+        let right_keys = right_domain.into_iter().flat_map(Domain::keys);
         let right_projection = if right_domain.is_some() {
             right_keys.clone().cloned().map(Expr::Column).collect()
         } else {
@@ -1643,7 +1766,7 @@ impl Rewriter {
                 JoinType::Inner,
                 (
                     summary_keys[..binding_count].to_vec(),
-                    domain.columns.values().cloned().collect::<Vec<_>>(),
+                    domain.keys().cloned().collect::<Vec<_>>(),
                 ),
                 None,
                 NullEquality::NullEqualsNull,
@@ -1756,7 +1879,7 @@ fn attach_scalar(
     } = scalar;
     let right_keys = right_domain
         .into_iter()
-        .flat_map(|domain| domain.columns.values())
+        .flat_map(Domain::keys)
         .cloned()
         .collect::<Vec<_>>();
     let (qualifier, field) = right.schema().qualified_field(0);
@@ -1877,7 +2000,7 @@ fn replace_outer_references(
         if let Some(reference) = OuterReference::from_expr(&expr) {
             let replacement = outer_references
                 .get(&reference.key())
-                .and_then(|id| domain?.columns.get(id))
+                .and_then(|id| domain?.captures.get(id))
                 .ok_or_else(|| {
                     internal_datafusion_err!(
                         "top-down decorrelation lost binding for {}",

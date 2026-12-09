@@ -6,14 +6,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use datafusion::arrow::array::{
-    ArrayRef, Float64Array, Int32Array, RecordBatch, RunArray,
+    ArrayRef, Float64Array, Int32Array, RecordBatch, RunArray, UInt64Array,
 };
-use datafusion::arrow::datatypes::{DataType, Int32Type};
+use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Schema};
 use datafusion::arrow::error::ArrowError;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
+use datafusion::datasource::MemTable;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
 use datafusion::optimizer::replace_distinct_aggregate::ReplaceDistinctWithAggregate;
+use datafusion::physical_plan::ExecutionPlanProperties;
+use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
 use datafusion::prelude::{SessionConfig, SessionContext};
 
 use super::{Row, assert_row_bag, compare_row_bags, dataframe_rows, query_rows};
@@ -839,7 +843,135 @@ async fn signed_zero_remains_visible_to_a_parameterized_consumer() -> Result<()>
         "SELECT o.id, ({}) FROM zero_keys o",
         inner.replace("$1", "o.f")
     );
-    assert_unsupported(&query_rows(&ctx, &query, &[]).await.unwrap_err(), "Float64");
+    assert_row_bag(query_rows(&ctx, &query, &[]).await?, &by_sign);
+    Ok(())
+}
+
+#[tokio::test]
+async fn occurrence_keys_preserve_capture_bits_across_partitions() -> Result<()> {
+    let zeroes = [(1, Some(-0.0)), (1, Some(-0.0)), (2, Some(0.0))];
+    let nan_values = [
+        (3, Some(f64::from_bits(0x7ff8_0000_0000_0001))),
+        (4, Some(f64::from_bits(0x7ff8_0000_0000_0002))),
+        (5, None),
+    ];
+
+    for (partitions, batch_size, pairs) in [
+        (1, 64, [zeroes, nan_values]),
+        (4, 1, [nan_values, [zeroes[2], zeroes[0], zeroes[1]]]),
+    ] {
+        let mut config = SessionConfig::new()
+            .with_target_partitions(partitions)
+            .with_batch_size(batch_size);
+        config.options_mut().optimizer.enable_top_down_decorrelation = true;
+        let ctx = SessionContext::new_with_config(config);
+        assert!(
+            ctx.state()
+                .config_options()
+                .optimizer
+                .enable_top_down_decorrelation
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("f", DataType::Float64, true),
+        ]));
+        let batches = pairs
+            .iter()
+            .map(|partition| {
+                partition
+                    .iter()
+                    .map(|(id, value)| {
+                        RecordBatch::try_new(
+                            Arc::clone(&schema),
+                            vec![
+                                Arc::new(Int32Array::from(vec![*id])),
+                                Arc::new(Float64Array::from(vec![*value])),
+                            ],
+                        )
+                        .map_err(DataFusionError::from)
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ctx.register_table("float_input", Arc::new(MemTable::try_new(schema, batches)?))?;
+        ctx.register_udf(create_udf(
+            "float_bits",
+            vec![DataType::Float64],
+            DataType::UInt64,
+            Volatility::Immutable,
+            Arc::new(|args| match &args[0] {
+                ColumnarValue::Scalar(ScalarValue::Float64(value)) => Ok(
+                    ColumnarValue::Scalar(ScalarValue::UInt64(value.map(f64::to_bits))),
+                ),
+                ColumnarValue::Array(values) => {
+                    let values = values.as_any().downcast_ref::<Float64Array>().unwrap();
+                    Ok(ColumnarValue::Array(Arc::new(UInt64Array::from_iter(
+                        values.iter().map(|value| value.map(f64::to_bits)),
+                    ))))
+                }
+                unexpected => panic!("unexpected input: {unexpected:?}"),
+            }),
+        ));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&calls);
+        ctx.register_udf(create_udf(
+            "observed_float",
+            vec![DataType::Float64],
+            DataType::Float64,
+            Volatility::Volatile,
+            Arc::new(move |args| {
+                let rows = match &args[0] {
+                    ColumnarValue::Array(array) => array.len(),
+                    ColumnarValue::Scalar(_) => 1,
+                };
+                observed.fetch_add(rows, Ordering::Relaxed);
+                Ok(args[0].clone())
+            }),
+        ));
+        let inner = "SELECT min(float_bits($1)) FROM (VALUES (1), (2)) i(x)";
+        let mut expected = Vec::new();
+        for (id, value) in pairs.into_iter().flatten() {
+            let mut result =
+                query_rows(&ctx, inner, &[ScalarValue::Float64(value)]).await?;
+            assert_eq!(
+                result,
+                vec![vec![ScalarValue::UInt64(value.map(f64::to_bits))]]
+            );
+            expected.push(vec![id.into(), result.remove(0).remove(0)]);
+        }
+        let query = format!(
+            "SELECT o.id, ({}) AS bits FROM (SELECT id, observed_float(f) AS f FROM float_input) o",
+            inner.replace("$1", "o.f")
+        );
+        let plan = ctx.sql(&query).await?.create_physical_plan().await?;
+        let mut numbered = 0;
+        plan.apply(|node| {
+            if let Some((expressions, input)) = node
+                .downcast_ref::<BoundedWindowAggExec>()
+                .map(|window| (window.window_expr(), window.input()))
+                .or_else(|| {
+                    node.downcast_ref::<WindowAggExec>()
+                        .map(|window| (window.window_expr(), window.input()))
+                })
+                && expressions
+                    .iter()
+                    .any(|expr| expr.name().contains("occurrence"))
+            {
+                assert_eq!(input.output_partitioning().partition_count(), 1);
+                numbered += 1;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        assert_eq!(numbered, 1);
+        assert_row_bag(query_rows(&ctx, &query, &[]).await?, &expected);
+        assert_eq!(calls.load(Ordering::Relaxed), expected.len());
+
+        let nested = "SELECT o.id, (SELECT min(v) FROM (
+            SELECT (SELECT min(float_bits(o.f)) FROM (VALUES (1), (2)) i(x)
+                    WHERE i.x <= m.x) AS v
+            FROM (VALUES (1), (2)) m(x)) n) AS bits FROM float_input o";
+        assert_row_bag(query_rows(&ctx, nested, &[]).await?, &expected);
+    }
     Ok(())
 }
 

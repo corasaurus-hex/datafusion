@@ -52,6 +52,93 @@ FROM float_probes o;
 5 true
 6 NULL
 
+statement ok
+CREATE TABLE occurrence_probes(id INT, f DOUBLE, k INT) AS VALUES
+    (1, CAST('-0.0' AS DOUBLE), 1), (1, CAST('-0.0' AS DOUBLE), 1),
+    (2, 0.0, 1), (3, NULL, 0);
+
+statement ok
+SET datafusion.sql_parser.dialect = 'PostgreSQL';
+
+# The materialized producer reads k, while its continuation also reads f.
+query II rowsort
+SELECT o.id, (WITH picked AS MATERIALIZED (
+    SELECT i.x FROM (VALUES (1), (2)) i(x) WHERE i.x <= o.k
+)
+    SELECT min(CASE WHEN 1.0 / o.f > 0 THEN x ELSE -x END) FROM picked
+) AS n FROM occurrence_probes o;
+----
+1 -1
+1 -1
+2 1
+3 NULL
+
+query II rowsort
+SELECT o.id, q.n FROM occurrence_probes o CROSS JOIN LATERAL (
+    WITH RECURSIVE walk(n) AS (
+        SELECT o.k UNION
+        SELECT CASE WHEN 1.0 / o.f > 0 AND n < 2 THEN n + 1 ELSE n END FROM walk
+    )
+    SELECT n FROM walk
+) q;
+----
+1 1
+1 1
+2 1
+2 2
+3 0
+
+statement ok
+RESET datafusion.sql_parser.dialect;
+
+# Restore the capture after grouping and DISTINCT. The hidden occurrence
+# key also isolates the window partition and OFFSET.
+query III rowsort
+SELECT o.id, s.n, s.pos FROM occurrence_probes o CROSS JOIN LATERAL (
+    SELECT CASE WHEN 1.0 / o.f > 0 THEN n ELSE -n END AS n,
+           row_number() OVER (ORDER BY q.n DESC) AS pos
+    FROM (
+        SELECT DISTINCT count(*) AS n FROM (VALUES (1), (1), (2)) i(x)
+        WHERE i.x * 1.0 >= o.f GROUP BY GROUPING SETS ((i.x), ())
+    ) q
+    ORDER BY pos LIMIT 1 OFFSET 1
+) s;
+----
+1 -2 2
+1 -2 2
+2 2 2
+
+# Both ASOF inputs read the capture. Candidate rows from a different outer
+# occurrence cannot participate even when their match condition would pass.
+query II rowsort
+SELECT o.id, s.ts FROM occurrence_probes o CROSS JOIN LATERAL (
+    SELECT r.ts FROM (
+        SELECT l.ts FROM (VALUES (10), (20)) l(ts)
+        WHERE l.ts = CASE WHEN 1.0 / o.f > 0 THEN 20 ELSE 10 END
+    ) l ASOF JOIN (
+        SELECT r.ts FROM (VALUES (5), (9)) r(ts)
+        WHERE r.ts = CASE WHEN 1.0 / o.f > 0 THEN 5 ELSE 9 END
+    ) r MATCH_CONDITION (l.ts >= r.ts)
+) s;
+----
+1 9
+1 9
+2 5
+3 9
+
+query II rowsort
+SELECT o.id, s.x FROM occurrence_probes o CROSS JOIN LATERAL (
+    SELECT CASE WHEN 1.0 / o.f > 0 THEN t.x ELSE -t.x END AS x
+    FROM (
+        SELECT i.x FROM (VALUES (1), (1), (2)) i(x) WHERE i.x * 1.0 >= o.f
+        INTERSECT SELECT j.x FROM (VALUES (1), (3)) j(x)
+    ) t
+) s;
+----
+1 -1
+1 -1
+2 1
+
 # Only the innermost query refers to the outer row.
 query I rowsort
 SELECT o.g FROM outer_rows o
