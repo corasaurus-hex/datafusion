@@ -20,7 +20,9 @@ use crate::utils::{
 
 use arrow::datatypes::DataType;
 use datafusion_common::error::DataFusionErrorBuilder;
-use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_common::tree_node::{
+    Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
+};
 use datafusion_common::{
     Column, DFSchema, DFSchemaRef, DataFusionError, HashMap, Result, not_impl_err,
     plan_err,
@@ -39,8 +41,8 @@ use datafusion_expr::utils::{
     find_window_exprs, split_conjunction_owned,
 };
 use datafusion_expr::{
-    Aggregate, Expr, Filter, GroupingSet, LogicalPlan, LogicalPlanBuilder,
-    LogicalPlanBuilderOptions, Partitioning, SortExpr,
+    Aggregate, CorrelationScope, Expr, Filter, GroupingSet, LogicalPlan,
+    LogicalPlanBuilder, LogicalPlanBuilderOptions, Partitioning, SortExpr,
 };
 
 use indexmap::IndexMap;
@@ -99,6 +101,58 @@ fn flatten_expr_groups(expr_groups: Vec<Vec<Expr>>) -> Vec<Expr> {
     expr_groups.into_iter().flatten().collect()
 }
 
+fn has_bound_subquery(expr: &Expr) -> Result<bool> {
+    expr.exists(|expr| {
+        let subquery = match expr {
+            Expr::Exists(exists) => &exists.subquery,
+            Expr::InSubquery(in_subquery) => &in_subquery.subquery,
+            Expr::SetComparison(set) => &set.subquery,
+            Expr::ScalarSubquery(subquery) => subquery,
+            _ => return Ok(false),
+        };
+        Ok(CorrelationScope::from_plan(&subquery.subquery).is_some())
+    })
+}
+
+fn disambiguate_aggregate_outputs(
+    expressions: &[Expr],
+    schema: &DFSchema,
+) -> Result<(Vec<Expr>, HashMap<usize, Column>)> {
+    let mut seen = HashMap::<String, usize>::new();
+    let mut renamed = HashMap::new();
+    let mut next_alias = 0;
+    let expressions_for_plan = expressions
+        .iter()
+        .enumerate()
+        .map(|(index, expr)| {
+            let name = expr.schema_name().to_string();
+            let Some(&first) = seen.get(&name) else {
+                seen.insert(name, index);
+                return Ok(expr.clone());
+            };
+            if !has_bound_subquery(expr)? && !has_bound_subquery(&expressions[first])? {
+                return Ok(expr.clone());
+            }
+            // Separately bound subqueries can render identically. Keep both
+            // aggregate occurrences and refer to their outputs by unique names.
+            let name = loop {
+                let name = format!("__df_aggregate_{next_alias}");
+                next_alias += 1;
+                if !schema.has_column_with_unqualified_name(&name)
+                    && expressions
+                        .iter()
+                        .all(|expr| expr.schema_name().to_string() != name)
+                {
+                    break name;
+                }
+            };
+            renamed.insert(index, Column::new_unqualified(&name));
+            Ok(expr.clone().alias(name))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((expressions_for_plan, renamed))
+}
+
 impl<S: ContextProvider> SqlToRel<'_, S> {
     /// Generate a logic plan from an SQL select
     pub(super) fn select_to_plan(
@@ -140,6 +194,27 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         self.match_window_definitions(&mut select.qualify, &select.named_window)?;
         self.match_window_definitions(&mut query_order_by, &select.named_window)?;
 
+        let grouped_projections = match &select.group_by {
+            GroupByExpr::Expressions(keys, _)
+                if self
+                    .context_provider
+                    .options()
+                    .optimizer
+                    .enable_top_down_decorrelation =>
+            {
+                keys.iter()
+                    .map(|key| {
+                        select.projection.iter().position(|item| match item {
+                            SelectItem::UnnamedExpr(expr)
+                            | SelectItem::ExprWithAlias { expr, .. } => expr == key,
+                            _ => false,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            }
+            _ => Vec::new(),
+        };
+
         // Process the SELECT expressions
         let select_exprs = self.prepare_select_exprs(
             &base_plan,
@@ -147,6 +222,20 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             empty_from,
             planner_context,
         )?;
+
+        // A repeated grouping expression names the same key as the SELECT
+        // expression. Replanning it would give its subqueries new binding frames.
+        let grouped_projections = grouped_projections
+            .into_iter()
+            .map(|position| {
+                let Some(SelectExpr::Expression(expr)) =
+                    position.and_then(|index| select_exprs.get(index))
+                else {
+                    return Ok(None);
+                };
+                Ok(has_bound_subquery(expr)?.then(|| expr.clone().unalias()))
+            })
+            .collect::<Result<Vec<_>>>()?;
 
         // Having and group by clause may reference aliases defined in select projection
         let projected_plan =
@@ -279,6 +368,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
 
         // All of the group by expressions
         let group_by_exprs = if let GroupByExpr::Expressions(exprs, _) = select.group_by {
+            let mut grouped_projections = grouped_projections.into_iter();
             exprs
                 .into_iter()
                 .map(|e| {
@@ -289,11 +379,14 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     }
                     let window_span = self.window_function_span(&e, &alias_map);
 
-                    let group_by_expr = self.sql_expr_to_logical_expr(
-                        e,
-                        &combined_schema,
-                        planner_context,
-                    )?;
+                    let group_by_expr = match grouped_projections.next().flatten() {
+                        Some(expr) => expr,
+                        None => self.sql_expr_to_logical_expr(
+                            e,
+                            &combined_schema,
+                            planner_context,
+                        )?,
+                    };
                     let group_by_expr =
                         resolve_aliases_to_exprs(group_by_expr, &alias_map)?;
                     let group_by_expr =
@@ -1369,12 +1462,12 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         group_by_exprs: &[Expr],
         aggr_exprs: &[Expr],
     ) -> Result<AggregatePlanResult> {
-        if self
+        let top_down_decorrelation = self
             .context_provider
             .options()
             .optimizer
-            .enable_top_down_decorrelation
-        {
+            .enable_top_down_decorrelation;
+        if top_down_decorrelation {
             for expr in aggr_exprs {
                 let Expr::AggregateFunction(function) = expr else {
                     continue;
@@ -1396,12 +1489,18 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             }
         }
 
+        let (aggr_exprs_for_plan, renamed_outputs) = if top_down_decorrelation {
+            disambiguate_aggregate_outputs(aggr_exprs, input.schema())?
+        } else {
+            (aggr_exprs.to_vec(), HashMap::new())
+        };
+
         // create the aggregate plan
         let options =
             LogicalPlanBuilderOptions::new().with_add_implicit_group_by_exprs(true);
         let plan = LogicalPlanBuilder::from(input.clone())
             .with_options(options)
-            .aggregate(group_by_exprs.to_vec(), aggr_exprs.to_vec())?
+            .aggregate(group_by_exprs.to_vec(), aggr_exprs_for_plan)?
             .build()?;
         let group_by_exprs = if let LogicalPlan::Aggregate(agg) = &plan {
             &agg.group_expr
@@ -1434,6 +1533,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 _ => aggr_projection_exprs.push(expr.clone()),
             }
         }
+        let group_expr_count = aggr_projection_exprs.len();
         aggr_projection_exprs.extend_from_slice(aggr_exprs);
 
         // now attempt to resolve columns and replace with fully-qualified columns
@@ -1446,13 +1546,50 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         // an output column from the aggregate schema
         let column_exprs_post_aggr = aggr_projection_exprs
             .iter()
-            .map(|expr| expr_as_column_expr(expr, input))
+            .enumerate()
+            .map(|(index, expr)| {
+                if let Some(column) = index
+                    .checked_sub(group_expr_count)
+                    .and_then(|index| renamed_outputs.get(&index))
+                {
+                    Ok(Expr::Column(column.clone()))
+                } else {
+                    expr_as_column_expr(expr, input)
+                }
+            })
             .collect::<Result<Vec<Expr>>>()?;
+
+        let rebase = |expr: &Expr| {
+            expr.clone()
+                .transform_down(|nested| {
+                    let column = aggr_projection_exprs
+                        .iter()
+                        .position(|expr| expr == &nested)
+                        .map(|index| column_exprs_post_aggr[index].clone());
+                    Ok(match column {
+                        Some(column) => Transformed::yes(column),
+                        None => Transformed::no(nested),
+                    })
+                })
+                .data()
+        };
 
         // next we re-write the projection
         let select_exprs_post_aggr = select_exprs
             .iter()
-            .map(|expr| rebase_expr(expr, &aggr_projection_exprs, input))
+            .map(|expr| {
+                let rewritten = rebase(expr)?;
+                let (qualifier, name) = expr.qualified_name();
+                Ok(
+                    if !renamed_outputs.is_empty()
+                        && rewritten.qualified_name() != (qualifier.clone(), name.clone())
+                    {
+                        rewritten.alias_qualified(qualifier, &name)
+                    } else {
+                        rewritten
+                    },
+                )
+            })
             .collect::<Result<Vec<Expr>>>()?;
 
         // finally, we have some validation that the re-written projection can be resolved
@@ -1468,8 +1605,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         // Rewrite the HAVING expression to use the columns produced by the
         // aggregation.
         let having_expr_post_aggr = if let Some(having_expr) = having_expr_opt {
-            let having_expr_post_aggr =
-                rebase_expr(having_expr, &aggr_projection_exprs, input)?;
+            let having_expr_post_aggr = rebase(having_expr)?;
 
             check_columns_satisfy_exprs(
                 &column_exprs_post_aggr,
@@ -1487,8 +1623,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         // Rewrite the QUALIFY expression to use the columns produced by the
         // aggregation.
         let qualify_expr_post_aggr = if let Some(qualify_expr) = qualify_expr_opt {
-            let qualify_expr_post_aggr =
-                rebase_expr(qualify_expr, &aggr_projection_exprs, input)?;
+            let qualify_expr_post_aggr = rebase(qualify_expr)?;
 
             check_columns_satisfy_exprs(
                 &column_exprs_post_aggr,
@@ -1510,8 +1645,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         let order_by_post_aggr = order_by_exprs
             .iter()
             .map(|sort_expr| {
-                let rewritten_expr =
-                    rebase_expr(&sort_expr.expr, &aggr_projection_exprs, input)?;
+                let rewritten_expr = rebase(&sort_expr.expr)?;
 
                 // A SELECT alias in ORDER BY names that output column, also
                 // inside an expression (`ORDER BY 10 - price`). The SELECT
@@ -1571,10 +1705,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         // Rewrite the DISTINCT ON expressions to use the columns produced by
         // the aggregation. Same shape as ORDER BY rewriting so a hidden
         // grouping column or a raw aggregate expression in ON is resolved.
-        let on_exprs_post_aggr = on_exprs
-            .iter()
-            .map(|expr| rebase_expr(expr, &aggr_projection_exprs, input))
-            .collect::<Result<Vec<Expr>>>()?;
+        let on_exprs_post_aggr =
+            on_exprs.iter().map(rebase).collect::<Result<Vec<Expr>>>()?;
         check_columns_satisfy_exprs(
             &all_valid_exprs,
             &on_exprs_post_aggr,

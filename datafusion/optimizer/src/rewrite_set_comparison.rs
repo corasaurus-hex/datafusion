@@ -12,10 +12,10 @@ use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{
     Column, DFSchema, ExprSchema, Result, ScalarValue, Spans, plan_err,
 };
-use datafusion_expr::expr::{self, Exists, SetComparison, SetQuantifier};
+use datafusion_expr::expr::{self, Exists, InSubquery, SetComparison, SetQuantifier};
 use datafusion_expr::logical_plan::Subquery;
 use datafusion_expr::logical_plan::builder::LogicalPlanBuilder;
-use datafusion_expr::{Expr, LogicalPlan, lit};
+use datafusion_expr::{Expr, LogicalPlan, Operator, lit};
 use std::sync::Arc;
 
 use datafusion_expr::utils::merge_schema;
@@ -33,7 +33,11 @@ impl RewriteSetComparison {
         Self
     }
 
-    fn rewrite_plan(&self, plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    fn rewrite_plan(
+        &self,
+        plan: LogicalPlan,
+        preserve_membership: bool,
+    ) -> Result<Transformed<LogicalPlan>> {
         let mut schema = merge_schema(&plan.inputs());
         if let Some(merge_schema) = merge_into_schema(&plan)? {
             schema = merge_schema;
@@ -49,8 +53,10 @@ impl RewriteSetComparison {
         let name_preserver = NamePreserver::new(&plan);
         plan.map_expressions(|expr| {
             let original_name = name_preserver.save(&expr);
-            expr.transform_up(|expr| rewrite_set_comparison(expr, &schema))
-                .map(|t| t.update_data(|expr| original_name.restore(expr)))
+            expr.transform_up(|expr| {
+                rewrite_set_comparison(expr, &schema, preserve_membership)
+            })
+            .map(|t| t.update_data(|expr| original_name.restore(expr)))
         })
     }
 }
@@ -63,17 +69,33 @@ impl OptimizerRule for RewriteSetComparison {
     fn rewrite(
         &self,
         plan: LogicalPlan,
-        _config: &dyn OptimizerConfig,
+        config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
-        plan.transform_up_with_subqueries(|plan| self.rewrite_plan(plan))
+        plan.transform_up_with_subqueries(|plan| {
+            // Keep the probe attached to its input when later rules push an
+            // ON predicate through aliased join inputs.
+            let preserve_membership =
+                config.options().optimizer.enable_top_down_decorrelation
+                    && matches!(&plan, LogicalPlan::Join(_));
+            self.rewrite_plan(plan, preserve_membership)
+        })
     }
 }
 
 fn rewrite_set_comparison(
     expr: Expr,
     outer_schema: &DFSchema,
+    preserve_membership: bool,
 ) -> Result<Transformed<Expr>> {
     match expr {
+        Expr::SetComparison(SetComparison {
+            expr,
+            subquery,
+            op: Operator::Eq,
+            quantifier: SetQuantifier::Any,
+        }) if preserve_membership => Ok(Transformed::yes(Expr::InSubquery(
+            InSubquery::new(expr, subquery, false),
+        ))),
         Expr::SetComparison(set_comparison) => {
             let rewritten = build_set_comparison_subquery(set_comparison, outer_schema)?;
             Ok(Transformed::yes(rewritten))

@@ -79,7 +79,7 @@ impl Lowerer {
             )
         {
             match &expr {
-                Expr::Case(_) if has_observable_subquery(&expr)? => {
+                Expr::Case(_) if self.has_observable_subquery(&expr)? => {
                     let Expr::Case(case) = expr else {
                         unreachable!()
                     };
@@ -93,7 +93,7 @@ impl Lowerer {
                         unreachable!()
                     };
                     let left = self.lower_expression(*left, demand.clone(), input)?;
-                    if !has_observable_subquery(&right)? {
+                    if !self.has_observable_subquery(&right)? {
                         let right =
                             self.lower_expression(*right, Demand::Unknown, input)?;
                         return Ok(binary_expr(left, op, right));
@@ -125,6 +125,28 @@ impl Lowerer {
                     .map(Transformed::yes)
             })?
             .data)
+    }
+
+    fn is_aggregate_quantifier(&self, expr: &Expr) -> bool {
+        self.aggregate_subquery_input
+            && matches!(expr, Expr::InSubquery(_) | Expr::SetComparison(_))
+    }
+    fn has_observable_subquery(&self, expr: &Expr) -> Result<bool> {
+        expr.exists(|expr| {
+            let Some(subquery) = expression_subquery(expr) else {
+                return Ok(false);
+            };
+            if self.is_aggregate_quantifier(expr) {
+                return Ok(true);
+            }
+            if matches!(expr, Expr::Exists(_))
+                && subquery_body_is_total(&subquery.subquery)?
+            {
+                return Ok(false);
+            }
+            Ok(!subquery.outer_ref_columns.is_empty()
+                || has_correlation(&subquery.subquery)?)
+        })
     }
 
     fn lower_case(
@@ -172,7 +194,7 @@ impl Lowerer {
             // an arm whose total predicate checks that value, such as x IS NOT NULL.
             **condition = if condition_is_total
                 && !matches!(saved, Expr::Literal(..))
-                && !has_observable_subquery(result)?
+                && !self.has_observable_subquery(result)?
                 && !Expr::Case(Case::new(
                     None,
                     vec![(Box::new(original.clone()), result.clone())],
@@ -265,7 +287,9 @@ impl Lowerer {
         let inner = self.plan(body);
         self.outer_scopes.pop();
         let mut inner = inner?;
-        if inner.is_ordinary_except_set_operations() {
+        if inner.is_ordinary_except_set_operations()
+            && !self.is_aggregate_quantifier(expr)
+        {
             if !subquery.outer_ref_columns.is_empty() {
                 return plan_err!(
                     "{} has an outer reference summary but an independent body",
@@ -483,21 +507,5 @@ fn comparison_probes(expr: &Expr, subquery: &LogicalPlan) -> Result<Option<Vec<E
         ),
         Expr::SetComparison(comparison) => Some(vec![comparison.expr.as_ref().clone()]),
         _ => None,
-    })
-}
-
-fn has_observable_subquery(expr: &Expr) -> Result<bool> {
-    expr.exists(|expr| {
-        let Some(subquery) = expression_subquery(expr) else {
-            return Ok(false);
-        };
-        if matches!(expr, Expr::Exists(_)) && subquery_body_is_total(&subquery.subquery)?
-        {
-            return Ok(false);
-        }
-        Ok(
-            !subquery.outer_ref_columns.is_empty()
-                || has_correlation(&subquery.subquery)?,
-        )
     })
 }

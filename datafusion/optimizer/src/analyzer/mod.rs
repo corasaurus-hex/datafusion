@@ -21,7 +21,9 @@ use datafusion_expr::{
 
 use crate::analyzer::resolve_grouping_function::ResolveGroupingFunction;
 use crate::analyzer::type_coercion::TypeCoercion;
-use crate::top_down_decorrelation::{DecorrelateSubqueries, has_correlation};
+use crate::top_down_decorrelation::{
+    DecorrelateSubqueries, has_aggregate_subqueries, has_correlation,
+};
 use crate::utils::log_plan;
 
 use self::function_rewrite::ApplyFunctionRewrites;
@@ -186,7 +188,7 @@ impl Analyzer {
             BindingFrameId::has_allocated() && has_sql_binding_metadata(&new_plan)?;
         if has_sql_bindings
             || (config.optimizer.enable_top_down_decorrelation
-                && has_correlation(&new_plan)?)
+                && (has_correlation(&new_plan)? || has_aggregate_subqueries(&new_plan)?))
             || new_plan.apply_with_subqueries(|plan| {
                 Ok(if SetOperation::from_plan(plan).is_some() {
                     TreeNodeRecursion::Stop

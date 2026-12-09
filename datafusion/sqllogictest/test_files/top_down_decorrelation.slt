@@ -1752,12 +1752,19 @@ SELECT o.k, x.v FROM set_keys o CROSS JOIN LATERAL (
 2 7
 NULL NULL
 
-query error top-down decorrelation of INTERSECT requires full row keys of supported identical types without join casts
+query II rowsort
 SELECT o.k, x.v FROM set_keys o CROSS JOIN LATERAL (
     SELECT l.v FROM set_left l WHERE l.k IS NOT DISTINCT FROM o.k
     INTERSECT DISTINCT
     SELECT CAST(r.w AS BIGINT) AS w FROM set_right r WHERE r.k IS NOT DISTINCT FROM o.k
 ) x;
+----
+1 7
+1 7
+1 NULL
+1 NULL
+2 NULL
+NULL 7
 
 query II rowsort
 SELECT o.k, x.v FROM set_keys o CROSS JOIN LATERAL (

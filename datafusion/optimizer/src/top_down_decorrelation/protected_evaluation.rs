@@ -3,11 +3,13 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use datafusion_common::{Result, tree_node::TreeNode};
+use datafusion_expr::logical_plan::{FetchType, SkipType};
 use datafusion_expr::utils::{conjunction, split_conjunction, split_conjunction_owned};
 use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, MaterializedCteBuilder};
 
 use super::pull_up_correlated_predicates::{
-    is_binding_comparison, subquery_body_is_total, subquery_expr_is_total,
+    is_binding_comparison, sort_keys_are_total, subquery_body_is_total,
+    subquery_expr_is_total,
 };
 use super::{LoweredPlan, PlanNode, Rewriter};
 
@@ -120,6 +122,10 @@ impl LoweredPlan {
                 matched = true;
             }
             LogicalPlan::SubqueryAlias(_) => {}
+            LogicalPlan::Sort(sort) if sort_keys_are_total(sort) => {}
+            LogicalPlan::Limit(limit)
+                if matches!(limit.get_skip_type(), Ok(SkipType::Literal(_)))
+                    && matches!(limit.get_fetch_type(), Ok(FetchType::Literal(_))) => {}
             _ => return Ok(None),
         }
         Ok(Some(matched))

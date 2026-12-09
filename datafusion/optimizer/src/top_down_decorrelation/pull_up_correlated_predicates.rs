@@ -536,6 +536,7 @@ fn supports_native_comparison(data_type: &DataType) -> bool {
         | DataType::Float64
         | DataType::Date32
         | DataType::Timestamp(_, _)
+        | DataType::Decimal128(_, _)
         | DataType::Decimal256(_, _)
         | DataType::Utf8
         | DataType::LargeUtf8
@@ -727,14 +728,17 @@ fn total_filter(expr: &Expr, schema: &DFSchema) -> bool {
 }
 
 fn total_sort(sort: &Sort) -> bool {
-    sort.fetch.is_none()
-        && sort.expr.iter().all(|order| {
-            subquery_operand_is_total(&order.expr, sort.input.schema())
-                && order
-                    .expr
-                    .get_type(sort.input.schema())
-                    .is_ok_and(|data_type| supports_native_comparison(&data_type))
-        })
+    sort.fetch.is_none() && sort_keys_are_total(sort)
+}
+
+pub(super) fn sort_keys_are_total(sort: &Sort) -> bool {
+    sort.expr.iter().all(|order| {
+        subquery_operand_is_total(&order.expr, sort.input.schema())
+            && order
+                .expr
+                .get_type(sort.input.schema())
+                .is_ok_and(|data_type| supports_native_comparison(&data_type))
+    })
 }
 
 #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
@@ -751,6 +755,18 @@ fn total_operand(
             total_value(&cast.expr)
                 && cast.expr.get_type(schema).is_ok_and(|source| {
                     is_injective_cast(&source, cast.field.data_type())
+                        || matches!(
+                            (source, cast.field.data_type()),
+                            (
+                                DataType::Int8
+                                    | DataType::Int16
+                                    | DataType::Int32
+                                    | DataType::UInt8
+                                    | DataType::UInt16
+                                    | DataType::UInt32,
+                                DataType::Float64
+                            )
+                        )
                 })
         }
         Expr::BinaryExpr(BinaryExpr {

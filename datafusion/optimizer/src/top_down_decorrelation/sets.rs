@@ -116,9 +116,9 @@ impl Rewriter {
             "INTERSECT"
         };
         if !operation.is_all() {
-            if domain.is_some() && !has_exact_row_keys(join) {
+            if domain.is_some() && !has_identity_preserving_comparison_keys(join) {
                 return not_impl_err!(
-                    "top-down decorrelation of {kind} requires full row keys of supported identical types without join casts"
+                    "top-down decorrelation of {kind} requires full row keys with identity-preserving comparison types"
                 );
             }
             return self.rewrite_set_membership(operation, left, right, domain);
@@ -317,5 +317,27 @@ fn has_exact_row_keys(join: &Join) -> bool {
             && data_type == right.field(index).data_type()
             && left.index_of_column(l).is_ok_and(|slot| slot == index)
             && right.index_of_column(r).is_ok_and(|slot| slot == index)
+    })
+}
+
+fn has_identity_preserving_comparison_keys(join: &Join) -> bool {
+    let left = join.left.schema();
+    let right = join.right.schema();
+    join.on.iter().enumerate().all(|(index, (l, r))| {
+        let Ok(comparison) = l.get_type(left) else {
+            return false;
+        };
+        supports_null_equal_identity(&comparison)
+            && r.get_type(right).is_ok_and(|ty| ty == comparison)
+            && [(left, l), (right, r)].into_iter().all(|(schema, key)| {
+                let visible = schema.field(index).data_type();
+                key.get_as_join_column().is_some_and(|column| {
+                    schema
+                        .index_of_column(column)
+                        .is_ok_and(|slot| slot == index)
+                }) && (visible == &comparison
+                    || visible == &DataType::Null
+                    || is_injective_cast(visible, &comparison))
+            })
     })
 }

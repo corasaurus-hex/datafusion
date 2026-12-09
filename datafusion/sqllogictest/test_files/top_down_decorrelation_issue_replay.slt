@@ -1,0 +1,264 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query TT
+SHOW datafusion.optimizer.enable_top_down_decorrelation;
+----
+datafusion.optimizer.enable_top_down_decorrelation true
+
+# https://github.com/apache/datafusion/issues/27768
+statement ok
+CREATE TABLE set_outer(k INT) AS VALUES (1), (2), (3);
+
+statement ok
+CREATE TABLE set_inner(k INT, v INT) AS VALUES (1, 10), (1, 11), (2, 20);
+
+query I
+SELECT k FROM set_outer l
+WHERE EXISTS (SELECT r.v FROM set_inner r WHERE r.k = l.k EXCEPT SELECT 10)
+ORDER BY k;
+----
+1
+2
+
+query I
+SELECT k FROM set_outer l
+WHERE EXISTS (SELECT r.v FROM set_inner r WHERE r.k = l.k INTERSECT SELECT 10)
+ORDER BY k;
+----
+1
+
+query I
+SELECT k FROM set_outer l
+WHERE k IN (SELECT r.k FROM set_inner r WHERE r.v > l.k EXCEPT SELECT 1)
+ORDER BY k;
+----
+2
+
+# https://github.com/apache/datafusion/issues/27781
+statement ok
+CREATE TABLE on_left(a INT) AS VALUES (1), (2), (2), (NULL);
+
+statement ok
+CREATE TABLE on_right(a INT) AS VALUES (1), (2), (NULL);
+
+statement ok
+CREATE TABLE on_probe(a INT) AS VALUES (1);
+
+query II rowsort
+SELECT l.a, r.a FROM on_left l LEFT JOIN on_right r
+ON l.a = r.a AND EXISTS (SELECT 1 FROM on_probe p WHERE p.a = l.a);
+----
+1 1
+2 NULL
+2 NULL
+NULL NULL
+
+query II rowsort
+SELECT l.a, r.a FROM on_left l RIGHT JOIN on_right r
+ON l.a = r.a AND EXISTS (SELECT 1 FROM on_probe p WHERE p.a = r.a);
+----
+1 1
+NULL 2
+NULL NULL
+
+query II rowsort
+SELECT l.a, r.a FROM on_left l FULL JOIN on_right r
+ON l.a = r.a AND r.a > ALL (SELECT p.a FROM on_probe p WHERE p.a <= r.a);
+----
+1 NULL
+2 2
+2 2
+NULL 1
+NULL NULL
+NULL NULL
+
+# https://github.com/apache/datafusion/issues/26573
+query II rowsort
+SELECT x.a, y.a FROM on_right AS x JOIN on_right AS y
+ON x.a = ANY (SELECT a FROM on_probe);
+----
+1 1
+1 2
+1 NULL
+
+# https://github.com/apache/datafusion/issues/26704
+statement ok
+CREATE TABLE aggregate_inputs (a INT, b VARCHAR, x INT);
+
+statement ok
+INSERT INTO aggregate_inputs VALUES (1, 'p', 10), (2, 'p', 20), (3, 'q', 30), (NULL, 'q', 40), (2, 'q', 50);
+
+statement ok
+CREATE TABLE aggregate_lookup (a INT, y INT);
+
+statement ok
+INSERT INTO aggregate_lookup VALUES (2, 7), (2, 9), (3, 5), (NULL, 1);
+
+query I
+SELECT count(*) FILTER (
+  WHERE EXISTS (SELECT 1 FROM aggregate_lookup t2 WHERE t2.a = t1.a)
+) AS n FROM aggregate_inputs t1;
+----
+3
+
+query TI
+SELECT CASE WHEN EXISTS (SELECT 1 FROM aggregate_lookup t2 WHERE t2.a = t1.a)
+       THEN 'yes' ELSE 'no' END AS has_t2, count(*) AS n
+FROM aggregate_inputs t1 GROUP BY 1 ORDER BY 1;
+----
+no 2
+yes 3
+
+query TI rowsort
+SELECT CASE WHEN EXISTS (SELECT 1 FROM aggregate_lookup t2 WHERE t2.a = t1.a)
+       THEN 'yes' ELSE 'no' END AS has_t2, count(*) AS n
+FROM aggregate_inputs t1
+GROUP BY CASE WHEN EXISTS (SELECT 1 FROM aggregate_lookup t2 WHERE t2.a = t1.a)
+         THEN 'yes' ELSE 'no' END;
+----
+no 2
+yes 3
+
+query TII rowsort
+SELECT CASE WHEN EXISTS (SELECT 1 FROM aggregate_lookup t2 WHERE t2.a = t1.a)
+       THEN 'yes' ELSE 'no' END AS has_t2, GROUPING(b), count(*) AS n
+FROM aggregate_inputs t1 GROUP BY GROUPING SETS ((b, has_t2), (has_t2), ());
+----
+NULL 1 5
+no 0 1
+no 0 1
+no 1 2
+yes 0 1
+yes 0 2
+yes 1 3
+
+query I
+SELECT sum(CASE WHEN t1.a IN (SELECT a FROM aggregate_lookup) THEN t1.x ELSE 0 END)
+FROM aggregate_inputs t1;
+----
+100
+
+query TI
+SELECT t1.b, sum((SELECT max(t2.y) FROM aggregate_lookup t2 WHERE t2.a = t1.a)) AS s
+FROM aggregate_inputs t1 GROUP BY t1.b ORDER BY t1.b;
+----
+p 9
+q 14
+
+query I
+SELECT count(*) FILTER (WHERE t1.a NOT IN (SELECT a FROM aggregate_lookup))
+FROM aggregate_inputs t1;
+----
+0
+
+query I
+SELECT sum((SELECT t2.y FROM aggregate_lookup t2 WHERE t2.a = t1.a))
+FILTER (WHERE t1.a = 3) FROM aggregate_inputs t1;
+----
+5
+
+query error Scalar subquery returned more than one row
+SELECT sum((SELECT t2.y FROM aggregate_lookup t2 WHERE t2.a = t1.a))
+FILTER (WHERE t1.a = 2) FROM aggregate_inputs t1;
+
+query TI rowsort
+WITH qualifying AS (SELECT DISTINCT a FROM aggregate_lookup WHERE y > 7)
+SELECT CASE WHEN t1.a IN (SELECT a FROM qualifying) THEN 'yes' ELSE 'no' END AS qualified,
+       count(*) AS n
+FROM aggregate_inputs t1 GROUP BY qualified;
+----
+no 3
+yes 2
+
+query IIII
+SELECT count(*) FILTER (WHERE EXISTS (
+           SELECT 1 FROM aggregate_lookup t2 WHERE t2.a = t1.a AND t2.y < 8
+       )) AS n1,
+       count(*) FILTER (WHERE EXISTS (
+           SELECT 1 FROM aggregate_lookup t2 WHERE t2.a = t1.a AND t2.y > 8
+       )) AS n2,
+       sum(CASE WHEN EXISTS (
+           SELECT 1 FROM aggregate_lookup t2 WHERE t2.a = t1.a AND t2.y < 8
+       ) THEN t1.x ELSE 0 END) AS s1,
+       sum(CASE WHEN EXISTS (
+           SELECT 1 FROM aggregate_lookup t2 WHERE t2.a = t1.a AND t2.y > 8
+       ) THEN t1.x ELSE 0 END) AS s2
+FROM aggregate_inputs t1;
+----
+3 2 100 70
+
+statement ok
+CREATE TABLE payments_for_aggregate (currency VARCHAR, closing VARCHAR, amount BIGINT)
+AS VALUES ('EUR', 'unused-invalid-date', 10), ('USD', '2025-01-02', 20);
+
+statement ok
+CREATE TABLE rates_for_aggregate (currency VARCHAR, effective DATE, amount BIGINT)
+AS VALUES ('EUR', DATE '2025-01-01', 1), ('USD', DATE '2025-01-01', 4),
+          ('USD', DATE '2024-01-01', 3), ('USD', DATE '2025-01-03', 9);
+
+query I
+SELECT sum(CASE WHEN p.currency = 'EUR' THEN p.amount ELSE (
+    SELECT r.amount FROM rates_for_aggregate r
+    WHERE r.currency = p.currency AND r.effective <= CAST(p.closing AS DATE)
+    ORDER BY r.effective DESC LIMIT 1
+) END) FROM payments_for_aggregate p;
+----
+14
+
+query error Cannot cast string 'unused-invalid-date'
+SELECT sum(CASE WHEN p.currency = 'USD' THEN p.amount ELSE (
+    SELECT r.amount FROM rates_for_aggregate r
+    WHERE r.currency = p.currency AND r.effective <= CAST(p.closing AS DATE)
+    ORDER BY r.effective DESC LIMIT 1
+) END) FROM payments_for_aggregate p;
+
+# https://github.com/apache/datafusion/issues/15558
+statement ok
+CREATE TABLE nested_employees(name VARCHAR, dept INT, salary INT)
+AS VALUES ('a', 1, 10), ('b', 1, 20), ('c', 1, 30), ('d', 2, 40);
+
+query T
+SELECT e1.name FROM nested_employees e1
+WHERE e1.salary >= (
+    SELECT AVG(e2.salary) FROM nested_employees e2
+    WHERE e2.dept = e1.dept AND e2.salary >= (
+        SELECT AVG(e3.salary) FROM nested_employees e3 WHERE e3.dept = e1.dept
+    )
+)
+ORDER BY 1;
+----
+c
+d
+
+# https://github.com/apache/datafusion/pull/16186
+statement ok
+CREATE TABLE decimal_bounds(id INT, bound DECIMAL(15,2))
+AS VALUES (1, 20.25), (1, 20.25), (1, 20.24), (2, NULL);
+
+statement ok
+CREATE TABLE decimal_orders(code INT, id INT) AS VALUES (1, 1), (2, 1), (3, 2);
+
+statement ok
+CREATE TABLE decimal_lines(code INT, price DECIMAL(15,2))
+AS VALUES (1, 20.24), (1, 20.25), (2, 20.25), (3, 20.25);
+
+query ITI rowsort
+SELECT d.id, CAST(d.bound AS VARCHAR), (
+    SELECT count(*) FROM decimal_orders o
+    WHERE o.id = d.id AND EXISTS (
+        SELECT 1 FROM decimal_lines l WHERE l.code = o.code AND l.price < d.bound
+    )
+) FROM decimal_bounds d;
+----
+1 20.24 0
+1 20.25 1
+1 20.25 1
+2 NULL 0
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;

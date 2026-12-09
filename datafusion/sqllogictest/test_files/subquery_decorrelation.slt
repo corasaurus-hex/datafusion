@@ -354,16 +354,16 @@ statement ok
 INSERT INTO employees VALUES (1,'a',1,10),(2,'b',1,20),(3,'c',1,30),(4,'d',2,40);
 
 # correlated_scalar_subquery_depth_2
-# Fails today. Expected (DuckDB):
-# c
-# d
 skipif top_down_decorrelation
 query error Schema error: No field named e1\.dept_id
 SELECT e1.employee_name FROM employees e1 WHERE e1.salary >= (SELECT AVG(e2.salary) FROM employees e2 WHERE e2.dept_id = e1.dept_id AND e2.salary >= (SELECT AVG(e3.salary) FROM employees e3 WHERE e3.dept_id = e1.dept_id)) ORDER BY 1;
 
 onlyif top_down_decorrelation
-query error This feature is not implemented: top\-down decorrelation of a conditionally evaluated scalar subquery
+query T
 SELECT e1.employee_name FROM employees e1 WHERE e1.salary >= (SELECT AVG(e2.salary) FROM employees e2 WHERE e2.dept_id = e1.dept_id AND e2.salary >= (SELECT AVG(e3.salary) FROM employees e3 WHERE e3.dept_id = e1.dept_id)) ORDER BY 1;
+----
+c
+d
 
 statement ok
 DROP TABLE employees;
@@ -524,27 +524,27 @@ statement ok
 INSERT INTO t2 VALUES (2, 7), (2, 9), (3, 5), (NULL, 1);
 
 # exists_in_aggregate_filter
-# Fails today. Expected (DuckDB):
-# 3
 skipif top_down_decorrelation
 query error Physical plan does not support logical expression Exists
 SELECT count(*) FILTER (WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a)) AS n FROM t1;
 
 onlyif top_down_decorrelation
-query error This feature is not implemented: top\-down decorrelation of EXISTS in Aggregate: groupBy=\[\[\]\], aggr=\[\[count\(Int64\(1\)\) FILTER \(WHERE EXISTS \(<subquery>\)\)\]\]
+query I
 SELECT count(*) FILTER (WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a = t1.a)) AS n FROM t1;
+----
+3
 
 # correlated_scalar_subquery_in_aggregate_argument
-# Fails today. Expected (DuckDB):
-# p 9
-# q 14
 skipif top_down_decorrelation
 query error Physical plan does not support logical expression ScalarSubquery
 SELECT t1.b, sum((SELECT max(t2.y) FROM t2 WHERE t2.a = t1.a)) AS s FROM t1 GROUP BY t1.b ORDER BY t1.b;
 
 onlyif top_down_decorrelation
-query error This feature is not implemented: top\-down decorrelation of scalar subquery in Aggregate: groupBy=\[\[t1\.b\]\], aggr=\[\[sum\(\(<subquery>\)\)\]\]
+query TI
 SELECT t1.b, sum((SELECT max(t2.y) FROM t2 WHERE t2.a = t1.a)) AS s FROM t1 GROUP BY t1.b ORDER BY t1.b;
+----
+p 9
+q 14
 
 statement ok
 DROP TABLE t1;
@@ -933,11 +933,16 @@ statement ok
 CREATE TABLE s (b INT) AS VALUES (1);
 
 # any_in_join_on_over_aliased_table
-# Fails today. Expected (DuckDB):
-# 1 1
-# 1 2
+skipif top_down_decorrelation
 query error Schema error: No field named x\.a
 SELECT * FROM t AS x JOIN t AS y ON x.a = ANY (SELECT b FROM s) ORDER BY 1,2;
+
+onlyif top_down_decorrelation
+query II
+SELECT * FROM t AS x JOIN t AS y ON x.a = ANY (SELECT b FROM s) ORDER BY 1,2;
+----
+1 1
+1 2
 
 statement ok
 DROP TABLE t;

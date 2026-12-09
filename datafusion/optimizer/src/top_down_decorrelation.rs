@@ -43,7 +43,7 @@ use datafusion_expr::{
 
 use crate::analyzer::AnalyzerRule;
 use expressions::{Demand, ExpressionInput};
-pub(crate) use placements::restore_provider_subqueries;
+pub(crate) use placements::{has_aggregate_subqueries, restore_provider_subqueries};
 use protected_evaluation::EvaluationBoundary;
 
 #[derive(Debug)]
@@ -393,6 +393,7 @@ struct Lowerer {
     next_result: usize,
     materialized_ctes: BTreeMap<MaterializedCteId, ctes::CteDefinition>,
     has_independent_expression_sets: bool,
+    aggregate_subquery_input: bool,
 }
 
 #[cfg(test)]
@@ -403,8 +404,12 @@ fn lower(plan: &LogicalPlan) -> Result<LoweredPlan> {
 impl Lowerer {
     #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
     fn plan(&mut self, plan: &LogicalPlan) -> Result<LoweredPlan> {
-        if let Some(plan) = self.expand_subquery_placement(plan)? {
-            return self.plan(&plan);
+        if let Some(expanded) = self.expand_subquery_placement(plan)? {
+            let aggregate_subquery_input = self.aggregate_subquery_input;
+            self.aggregate_subquery_input |= matches!(plan, LogicalPlan::Aggregate(_));
+            let result = self.plan(&expanded);
+            self.aggregate_subquery_input = aggregate_subquery_input;
+            return result;
         }
         if let LogicalPlan::Dml(dml) = plan
             && matches!(dml.op, WriteOp::Delete | WriteOp::Update)
@@ -914,6 +919,7 @@ fn supports_null_equal_identity(data_type: &DataType) -> bool {
             | DataType::UInt64
             | DataType::Date32
             | DataType::Timestamp(_, _)
+            | DataType::Decimal128(_, _)
             | DataType::Decimal256(_, _)
             | DataType::Utf8
             | DataType::LargeUtf8
