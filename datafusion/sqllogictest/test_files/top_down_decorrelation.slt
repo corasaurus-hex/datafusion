@@ -17,6 +17,11 @@ VALUES (101, 1), (202, NULL), (303, 2);
 statement ok
 SET datafusion.optimizer.enable_top_down_decorrelation = true;
 
+query TT
+SHOW datafusion.optimizer.enable_top_down_decorrelation;
+----
+datafusion.optimizer.enable_top_down_decorrelation true
+
 # Only the innermost query refers to the outer row.
 query I rowsort
 SELECT o.g FROM outer_rows o
@@ -1820,7 +1825,7 @@ SELECT o.k FROM asof_outer o WHERE EXISTS (
 );
 
 statement ok
-RESET datafusion.optimizer.enable_top_down_decorrelation;
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
 
 query BB
 SELECT CASE WHEN false THEN EXISTS (
@@ -1834,6 +1839,9 @@ false AND EXISTS (
 FROM (VALUES (1)) o(k);
 ----
 false false
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 statement ok
 RESET datafusion.sql_parser.dialect;

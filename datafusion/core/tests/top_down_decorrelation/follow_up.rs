@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::error::ArrowError;
+use datafusion::common::{DataFusionError, Result, ScalarValue};
+use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
+use datafusion::prelude::{SessionConfig, SessionContext};
+
+use super::{Row, assert_row_bag, compare_row_bags, query_rows};
+
+#[derive(Debug, PartialEq, Eq)]
+enum FailureKind {
+    Unsupported,
+    Cardinality,
+    Cast,
+}
+
+fn failure_kind(error: &DataFusionError) -> Option<FailureKind> {
+    match error.find_root() {
+        DataFusionError::NotImplemented(message)
+            if message.starts_with("top-down decorrelation ") =>
+        {
+            Some(FailureKind::Unsupported)
+        }
+        DataFusionError::Execution(message)
+            if message.contains("Scalar subquery returned more than one row") =>
+        {
+            Some(FailureKind::Cardinality)
+        }
+        DataFusionError::ArrowError(error, _)
+            if matches!(**error, ArrowError::CastError(_)) =>
+        {
+            Some(FailureKind::Cast)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn assert_unsupported(error: &DataFusionError, reason: &str) {
+    assert_eq!(
+        failure_kind(error),
+        Some(FailureKind::Unsupported),
+        "{error}"
+    );
+    assert!(error.to_string().contains(reason), "{error}");
+}
+
+async fn context(statements: &[&str]) -> Result<SessionContext> {
+    let mut config = SessionConfig::new().with_target_partitions(2);
+    config.options_mut().optimizer.enable_top_down_decorrelation = true;
+    let ctx = SessionContext::new_with_config(config);
+    assert!(
+        ctx.state()
+            .config_options()
+            .optimizer
+            .enable_top_down_decorrelation
+    );
+    for sql in statements {
+        query_rows(&ctx, sql, &[]).await?;
+    }
+    Ok(ctx)
+}
+
+#[tokio::test]
+async fn float_equality_and_having_have_independent_oracles() -> Result<()> {
+    let ctx = context(&[
+        "CREATE TABLE probes(id INT, k INT, f DOUBLE) AS
+         VALUES (1, 1, 1.25), (2, 2, 2.5), (3, 3, 3.75)",
+        "CREATE TABLE float_keys(f DOUBLE) AS VALUES (1.25), (3.75)",
+        "CREATE TABLE hits(k INT) AS VALUES (2), (2)",
+    ])
+    .await?;
+    let mut expected = Vec::new();
+    for probe in query_rows(&ctx, "SELECT id, k, f FROM probes", &[]).await? {
+        let direct =
+            query_rows(&ctx, "SELECT 1 FROM float_keys WHERE f = $1", &probe[2..])
+                .await?;
+        let having = query_rows(
+            &ctx,
+            "SELECT count(*) FROM hits WHERE k = $1 HAVING count(*) + $1 > 1",
+            &probe[1..2],
+        )
+        .await?;
+        expected.push(vec![
+            probe[0].clone(),
+            (!direct.is_empty()).into(),
+            (!having.is_empty()).into(),
+        ]);
+    }
+    assert_row_bag(
+        expected,
+        &[(1_i32, true, false), (2, false, true), (3, true, true)]
+            .map(|(id, direct, having)| vec![id.into(), direct.into(), having.into()]),
+    );
+
+    let having = "SELECT o.id FROM probes o WHERE EXISTS (
+        SELECT count(*) FROM hits i WHERE i.k = o.k HAVING count(*) + o.k > 1)";
+    assert_row_bag(
+        query_rows(&ctx, having, &[]).await?,
+        &[vec![2_i32.into()], vec![3_i32.into()]],
+    );
+    let plan = query_rows(&ctx, &format!("EXPLAIN VERBOSE {having}"), &[]).await?;
+    assert!(
+        plan.iter().any(|row| {
+            row[0] == ScalarValue::from("logical_plan after decorrelate_subqueries")
+                && row[1].to_string().contains("Join")
+        }),
+        "{plan:?}"
+    );
+
+    let direct = "EXISTS (SELECT 1 FROM float_keys i WHERE i.f = o.f)";
+    let mixed = format!(
+        "SELECT o.id, {direct} AS float_match, EXISTS (
+        SELECT count(*) FROM hits i WHERE i.k = o.k HAVING count(*) + o.k > 1
+    ) AS having_match FROM probes o"
+    );
+    let float_only = format!("SELECT o.id FROM probes o WHERE {direct}");
+    for sql in [&float_only, &mixed] {
+        assert_unsupported(&query_rows(&ctx, sql, &[]).await.unwrap_err(), "Float64");
+    }
+
+    query_rows(
+        &ctx,
+        "SET datafusion.optimizer.enable_top_down_decorrelation = false",
+        &[],
+    )
+    .await?;
+    assert_row_bag(
+        query_rows(&ctx, &float_only, &[]).await?,
+        &[vec![1_i32.into()], vec![3_i32.into()]],
+    );
+    assert_row_bag(query_rows(&ctx, having, &[]).await?, &[vec![2_i32.into()]]);
+    Ok(())
+}
+
+async fn demand_context() -> Result<SessionContext> {
+    context(&[
+        "CREATE TABLE demands(id INT, k INT, needed BOOLEAN) AS VALUES
+         (1, 10, true), (2, 99, false), (3, 42, true), (4, 99, NULL), (5, 10, false), (6, 10, true)",
+        "CREATE TABLE scalar_rows(k INT, v INT) AS VALUES (10, 7), (99, 8), (99, 9)",
+        "CREATE TABLE text_rows(k INT, v VARCHAR) AS VALUES (10, '7'), (99, 'bad')",
+    ]).await
+}
+
+async fn demanded_scalar(ctx: &SessionContext, inner: &str) -> Result<Vec<Row>> {
+    let mut expected = Vec::new();
+    for row in query_rows(ctx, "SELECT id, k, needed FROM demands", &[]).await? {
+        let value = if row[2] == ScalarValue::Boolean(Some(true)) {
+            query_rows(ctx, inner, &row[1..2])
+                .await?
+                .remove(0)
+                .remove(0)
+        } else {
+            99_i32.into()
+        };
+        expected.push(vec![row[0].clone(), value]);
+    }
+    Ok(expected)
+}
+
+#[tokio::test]
+async fn guarded_scalar_demand_preserves_results_and_runtime_errors() -> Result<()> {
+    let ctx = demand_context().await?;
+    let expected = [Some(7), Some(99), None, Some(99), Some(99), Some(7)]
+        .into_iter()
+        .zip(1_i32..)
+        .map(|(value, id)| vec![id.into(), ScalarValue::Int32(value)])
+        .collect::<Vec<_>>();
+    for (inner, kind) in [
+        (
+            "SELECT i.v FROM scalar_rows i WHERE i.k = $1",
+            FailureKind::Cardinality,
+        ),
+        (
+            "SELECT CAST(i.v AS INT) FROM text_rows i WHERE i.k = $1",
+            FailureKind::Cast,
+        ),
+    ] {
+        let scalar = format!("SELECT ({inner})");
+        assert_row_bag(demanded_scalar(&ctx, &scalar).await?, &expected);
+        let error = query_rows(&ctx, &scalar, &[99_i32.into()])
+            .await
+            .unwrap_err();
+        assert_eq!(failure_kind(&error), Some(kind), "{error}");
+
+        let guarded = format!(
+            "SELECT o.id, CASE WHEN o.needed THEN ({}) ELSE 99 END FROM demands o",
+            inner.replace("$1", "o.k")
+        );
+        assert_unsupported(
+            &query_rows(&ctx, &guarded, &[]).await.unwrap_err(),
+            "conditionally evaluated scalar",
+        );
+    }
+    let wrong_kind =
+        DataFusionError::Plan("Scalar subquery returned more than one row".into());
+    assert_eq!(failure_kind(&wrong_kind), None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn guarded_exists_only_evaluates_the_bound_cast() -> Result<()> {
+    let ctx = demand_context().await?;
+    let inner = "SELECT 1 FROM text_rows i WHERE i.k = $1 AND CAST(i.v AS INT) > 0";
+    let mut expected = Vec::new();
+    for row in query_rows(&ctx, "SELECT id, k, needed FROM demands", &[]).await? {
+        if row[2] == ScalarValue::Boolean(Some(true))
+            && !query_rows(&ctx, inner, &row[1..2]).await?.is_empty()
+        {
+            expected.push(vec![row[0].clone()]);
+        }
+    }
+    assert_row_bag(expected, &[vec![1_i32.into()], vec![6_i32.into()]]);
+    let error = query_rows(&ctx, inner, &[99_i32.into()]).await.unwrap_err();
+    assert_eq!(failure_kind(&error), Some(FailureKind::Cast), "{error}");
+
+    let query = format!(
+        "SELECT o.id FROM demands o WHERE CASE WHEN o.needed THEN EXISTS ({}) ELSE false END",
+        inner.replace("$1", "o.k")
+    );
+    assert_unsupported(
+        &query_rows(&ctx, &query, &[]).await.unwrap_err(),
+        "conditionally evaluated EXISTS",
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn signed_zero_remains_visible_to_a_parameterized_consumer() -> Result<()> {
+    let ctx = context(&["CREATE TABLE zero_keys(id INT, f DOUBLE) AS VALUES
+         (1, CAST('-0.0' AS DOUBLE)), (2, CAST('0.0' AS DOUBLE))"])
+    .await?;
+    let inner = "SELECT min(CASE WHEN CAST(1 AS DOUBLE) / $1 > 0 THEN i.x ELSE -i.x END)
+                 FROM (VALUES (1), (2)) i(x)";
+    let mut expected = Vec::new();
+    for row in query_rows(&ctx, "SELECT id, f FROM zero_keys", &[]).await? {
+        let inner = format!("SELECT ({inner})");
+        let value = query_rows(&ctx, &inner, &row[1..])
+            .await?
+            .remove(0)
+            .remove(0);
+        expected.push(vec![row[0].clone(), value]);
+    }
+    let by_sign = [
+        vec![1_i32.into(), (-2_i64).into()],
+        vec![2_i32.into(), 1_i64.into()],
+    ];
+    assert_row_bag(expected, &by_sign);
+    let swapped = [
+        vec![1_i32.into(), 1_i64.into()],
+        vec![2_i32.into(), (-2_i64).into()],
+    ];
+    assert!(compare_row_bags(swapped.to_vec(), &by_sign).is_err());
+
+    let query = format!(
+        "SELECT o.id, ({}) FROM zero_keys o",
+        inner.replace("$1", "o.f")
+    );
+    assert_unsupported(&query_rows(&ctx, &query, &[]).await.unwrap_err(), "Float64");
+    Ok(())
+}
+
+#[tokio::test]
+async fn volatile_consumer_counts_each_demanded_occurrence() -> Result<()> {
+    let ctx = demand_context().await?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let function_calls = Arc::clone(&calls);
+    ctx.register_udf(create_udf(
+        "count_evaluation",
+        vec![DataType::Int32],
+        DataType::Int32,
+        Volatility::Volatile,
+        Arc::new(move |args| {
+            let rows = match &args[0] {
+                ColumnarValue::Scalar(_) => 1,
+                ColumnarValue::Array(array) => array.len(),
+            };
+            function_calls.fetch_add(rows, Ordering::Relaxed);
+            Ok(args[0].clone())
+        }),
+    ));
+    let inner = "SELECT count_evaluation(i.v) FROM scalar_rows i WHERE i.k = $1";
+    demanded_scalar(&ctx, &format!("SELECT ({inner})")).await?;
+    assert_eq!(calls.swap(0, Ordering::Relaxed), 2);
+
+    let query = format!(
+        "SELECT o.id, ({}) FROM demands o WHERE o.k = 10",
+        inner.replace("$1", "o.k")
+    );
+    assert_unsupported(
+        &query_rows(&ctx, &query, &[]).await.unwrap_err(),
+        "volatile scalar",
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    Ok(())
+}

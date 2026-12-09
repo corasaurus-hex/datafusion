@@ -26,6 +26,9 @@ use datafusion::physical_plan::{SendableRecordBatchStream, collect, displayable}
 use datafusion::prelude::{SessionConfig, SessionContext};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 
+#[path = "top_down_decorrelation/follow_up.rs"]
+mod follow_up;
+
 type Row = Vec<ScalarValue>;
 
 async fn query_rows(
@@ -71,17 +74,24 @@ async fn reference_exists(
     Ok(matches)
 }
 
-fn assert_row_bag(mut actual: Vec<Row>, expected: &[Row]) {
+fn assert_row_bag(actual: Vec<Row>, expected: &[Row]) {
+    compare_row_bags(actual, expected).unwrap_or_else(|message| panic!("{message}"));
+}
+
+fn compare_row_bags(
+    mut actual: Vec<Row>,
+    expected: &[Row],
+) -> std::result::Result<(), String> {
     for row in expected {
-        let index = actual
-            .iter()
-            .position(|candidate| candidate == row)
-            .unwrap_or_else(|| {
-                panic!("Missing row {row:?} in remaining rows {actual:?}")
-            });
+        let Some(index) = actual.iter().position(|candidate| candidate == row) else {
+            return Err(format!("Missing row {row:?} in remaining rows {actual:?}"));
+        };
         actual.swap_remove(index);
     }
-    assert!(actual.is_empty(), "Unexpected rows {actual:?}");
+    if !actual.is_empty() {
+        return Err(format!("Unexpected rows {actual:?}"));
+    }
+    Ok(())
 }
 
 async fn nested_exists_context() -> Result<SessionContext> {
@@ -208,6 +218,12 @@ async fn seeded_nullable_consumers_match_oracle() -> Result<()> {
 #[tokio::test]
 async fn nested_exists_matches_reference() -> Result<()> {
     let ctx = nested_exists_context().await?;
+    query_rows(
+        &ctx,
+        "SET datafusion.optimizer.enable_top_down_decorrelation = false",
+        &[],
+    )
+    .await?;
     let filtered =
         format!("SELECT o.g, o.cohort FROM outer_rows o WHERE {NESTED_EXISTS}");
     let error = query_rows(&ctx, &filtered, &[]).await.unwrap_err();
@@ -289,7 +305,9 @@ async fn replanning_bound_sql_with_experiment_disabled() -> Result<()> {
         SELECT (SELECT q.carried FROM q) FROM (VALUES (9)) o(k)) AS result
         FROM (VALUES (1), (3)) o(k)";
     let (_, plan) = experimental.sql(sql).await?.into_parts();
-    let legacy = SessionContext::new();
+    let mut config = SessionConfig::new();
+    config.options_mut().optimizer.enable_top_down_decorrelation = false;
+    let legacy = SessionContext::new_with_config(config);
     let query = legacy.execute_logical_plan(plan).await?;
     let expected = [1_i64, 3].map(|key| vec![key.into(), key.into()]);
     assert_row_bag(dataframe_rows(query).await?, &expected);
@@ -1468,6 +1486,12 @@ async fn set_operations_match_per_binding_bags() -> Result<()> {
         query_rows(&ctx, sql, &[]).await?;
     }
 
+    assert!(
+        ctx.state()
+            .config_options()
+            .optimizer
+            .enable_top_down_decorrelation
+    );
     let left = "SELECT l.v, l.p FROM set_left l WHERE l.k IS NOT DISTINCT FROM $1";
     let right = "SELECT r.w, r.q FROM set_right r WHERE r.k IS NOT DISTINCT FROM $1";
     for (operation, distinct_left) in [
@@ -1478,6 +1502,8 @@ async fn set_operations_match_per_binding_bags() -> Result<()> {
         ("EXCEPT", false),
         ("INTERSECT ALL", true),
         ("EXCEPT ALL", true),
+        ("INTERSECT ALL", false),
+        ("EXCEPT ALL", false),
     ] {
         let left = if distinct_left {
             left.replace("SELECT", "SELECT DISTINCT")
@@ -1493,14 +1519,6 @@ async fn set_operations_match_per_binding_bags() -> Result<()> {
             "SELECT o.k, x.v, x.p FROM set_keys o CROSS JOIN LATERAL ({}) x",
             inner.replace("$1", "o.k")
         );
-        let query = ctx.sql(&sql).await?;
-        let schema = query.schema().clone();
-        let optimized = query.clone().into_optimized_plan()?;
-        assert!(optimized.schema().iter().eq(schema.iter()), "{operation}");
-        optimized.apply_with_subqueries(|plan| {
-            assert!(!plan.contains_outer_reference());
-            Ok(TreeNodeRecursion::Continue)
-        })?;
         let mut expected = Vec::new();
         for key in query_rows(&ctx, "SELECT k FROM set_keys", &[]).await? {
             let left_rows = query_rows(&ctx, &left, &key).await?;
@@ -1536,6 +1554,30 @@ async fn set_operations_match_per_binding_bags() -> Result<()> {
                 result
             }));
         }
+        if !distinct_left && matches!(operation, "INTERSECT ALL" | "EXCEPT ALL") {
+            let repeated_row = vec![1_i32.into(), 7_i32.into(), 4_i32.into()];
+            let occurrences = expected.iter().filter(|row| **row == repeated_row).count();
+            assert_eq!(
+                occurrences,
+                if operation == "INTERSECT ALL" { 2 } else { 4 }
+            );
+            let mut extra_duplicate = expected.clone();
+            extra_duplicate.push(repeated_row);
+            assert!(compare_row_bags(extra_duplicate, &expected).is_err());
+            follow_up::assert_unsupported(
+                &query_rows(&ctx, &sql, &[]).await.unwrap_err(),
+                "requires occurrence matching",
+            );
+            continue;
+        }
+        let query = ctx.sql(&sql).await?;
+        let schema = query.schema().clone();
+        let optimized = query.clone().into_optimized_plan()?;
+        assert!(optimized.schema().iter().eq(schema.iter()), "{operation}");
+        optimized.apply_with_subqueries(|plan| {
+            assert!(!plan.contains_outer_reference());
+            Ok(TreeNodeRecursion::Continue)
+        })?;
         assert_row_bag(dataframe_rows(query).await?, &expected);
     }
     Ok(())
