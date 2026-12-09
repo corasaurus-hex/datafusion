@@ -1189,9 +1189,24 @@ SELECT CASE WHEN o.id < 0 THEN (1 / (o.v - o.v)) IN (
 NULL
 NULL
 
-query error top-down decorrelation of a row-valued quantified comparison
-SELECT (o.v, o.cohort) IN (SELECT i.v, i.cohort FROM quantified_values i WHERE i.k = o.k)
+query IB rowsort
+SELECT o.id, (o.v, o.cohort) IN (
+    SELECT i.v, i.cohort FROM quantified_values i WHERE i.k = o.k
+)
 FROM quantified_probes o;
+----
+1 true
+1 true
+10 false
+11 true
+2 false
+3 false
+4 false
+5 false
+6 true
+7 false
+8 false
+9 false
 
 statement ok
 CREATE TABLE ordered_keys(k INT) AS VALUES (1), (1), (2), (3), (4), (NULL);

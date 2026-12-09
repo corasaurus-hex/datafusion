@@ -5,8 +5,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use datafusion::arrow::array::{Float64Array, Int32Array, RecordBatch};
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::array::{
+    ArrayRef, Float64Array, Int32Array, RecordBatch, RunArray,
+};
+use datafusion::arrow::datatypes::{DataType, Int32Type};
 use datafusion::arrow::error::ArrowError;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::execution::SessionStateBuilder;
@@ -67,6 +69,99 @@ async fn context(statements: &[&str]) -> Result<SessionContext> {
         query_rows(&ctx, sql, &[]).await?;
     }
     Ok(ctx)
+}
+
+#[tokio::test]
+async fn correlated_tuple_membership_matches_truth_table() -> Result<()> {
+    let ctx = context(&[
+        "CREATE TABLE probes(id INT, k INT, g INT, a INT, b INT) AS VALUES
+         (1, 1, 1, 1, 2), (1, 1, 1, 1, 2), (2, 1, 1, NULL, 3),
+         (3, 1, 1, NULL, 2), (4, 1, 1, 9, NULL), (5, NULL, 1, 1, 2),
+         (6, 2, 1, NULL, NULL), (7, 1, 2, 1, 2)",
+        "CREATE TABLE items(k INT, g INT, x INT, y INT) AS VALUES
+         (1, 1, 1, 2), (1, 1, NULL, 2), (2, 2, 9, NULL),
+         (NULL, 1, NULL, NULL)",
+    ])
+    .await?;
+    let probes = query_rows(&ctx, "SELECT * FROM probes", &[]).await?;
+    let items = query_rows(&ctx, "SELECT * FROM items", &[]).await?;
+    let sql_eq = |left: &ScalarValue, right: &ScalarValue| {
+        (!left.is_null() && !right.is_null()).then(|| left == right)
+    };
+    for (correlation, fallback) in [
+        ("i.k = o.k AND i.g = o.g", false),
+        ("i.k >= o.k AND i.g = o.g", true),
+    ] {
+        let mut expected = Vec::new();
+        let mut absent = Vec::new();
+        for probe in &probes {
+            let mut matched = Some(false);
+            for item in &items {
+                let k_matches = if fallback {
+                    !probe[1].is_null() && !item[0].is_null() && item[0] >= probe[1]
+                } else {
+                    sql_eq(&item[0], &probe[1]) == Some(true)
+                };
+                if !k_matches || sql_eq(&item[1], &probe[2]) != Some(true) {
+                    continue;
+                }
+                match (sql_eq(&probe[3], &item[2]), sql_eq(&probe[4], &item[3])) {
+                    (Some(true), Some(true)) => {
+                        matched = Some(true);
+                        break;
+                    }
+                    (Some(false), _) | (_, Some(false)) => {}
+                    _ => matched = None,
+                }
+            }
+            let not_in = matched.map(|value| !value);
+            expected.push(vec![
+                probe[0].clone(),
+                ScalarValue::Boolean(matched),
+                ScalarValue::Boolean(not_in),
+            ]);
+            if not_in == Some(true) {
+                absent.push(vec![probe[0].clone()]);
+            }
+        }
+        let rhs = format!("(SELECT x, y FROM items i WHERE {correlation})");
+        let projection =
+            format!("SELECT id, (a, b) IN {rhs}, (a, b) NOT IN {rhs} FROM probes o");
+        assert_row_bag(query_rows(&ctx, &projection, &[]).await?, &expected);
+        let filter = format!("SELECT id FROM probes o WHERE (a, b) NOT IN {rhs}");
+        assert_row_bag(query_rows(&ctx, &filter, &[]).await?, &absent);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn encoded_probe_preserves_nulls_in_nonnullable_fields() -> Result<()> {
+    let ctx = context(&[]).await?;
+    for (name, keys, values) in [
+        ("probes", vec![1, 2, 3], vec![None, None, Some(7)]),
+        ("items", vec![1, 3], vec![Some(7), None]),
+    ] {
+        let ends = Int32Array::from_iter_values(1..=keys.len() as i32);
+        let values = Int32Array::from(values);
+        let encoded = RunArray::<Int32Type>::try_new(&ends, &values)?;
+        let batch = RecordBatch::try_from_iter([
+            ("k", Arc::new(Int32Array::from(keys)) as ArrayRef),
+            ("a", Arc::new(encoded) as ArrayRef),
+        ])?;
+        assert!(!batch.schema().field(1).is_nullable());
+        ctx.register_batch(name, batch)?;
+    }
+    assert_row_bag(
+        query_rows(
+            &ctx,
+            "SELECT o.k FROM probes o WHERE o.a NOT IN
+             (SELECT i.a FROM items i WHERE i.k = o.k)",
+            &[],
+        )
+        .await?,
+        &[vec![2_i32.into()]],
+    );
+    Ok(())
 }
 
 #[tokio::test]

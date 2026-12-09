@@ -19,7 +19,7 @@ use datafusion_expr::{
 
 use super::{
     BindingId, CorrelationScope, DependentConsumer, Domain, LoweredPlan, Operator,
-    OuterReference, OuterReferences, PlanNode, Rewriter, project_mark,
+    OuterReference, OuterReferences, PlanNode, QuantifiedOutput, Rewriter, project_mark,
     supports_null_equal_identity,
 };
 
@@ -35,9 +35,9 @@ struct PulledUpComparison {
 }
 
 enum SimpleAttachment<'a> {
-    Mark {
-        output: &'a Column,
-        membership_probe: Option<Column>,
+    MarkOrAnti {
+        mark: Option<&'a Column>,
+        membership_probes: Vec<Column>,
         nullable: bool,
     },
     Lateral(&'a Join),
@@ -100,26 +100,39 @@ impl Rewriter {
             return Ok(None);
         }
         let attachment = match consumer {
-            DependentConsumer::Exists(output) => SimpleAttachment::Mark {
-                output,
-                membership_probe: None,
+            DependentConsumer::Exists(output) => SimpleAttachment::MarkOrAnti {
+                mark: Some(output),
+                membership_probes: Vec::new(),
                 nullable: false,
             },
             DependentConsumer::Quantified(comparison)
                 if comparison.op == BinaryOperator::Eq
                     && comparison.quantifier == SetQuantifier::Any =>
             {
-                let Expr::Column(probe) = &comparison.probe else {
+                let Some(probes) = comparison
+                    .probes
+                    .iter()
+                    .map(|probe| match probe {
+                        Expr::Column(column) => Some(column.clone()),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()
+                else {
                     return Ok(None);
                 };
-                let value = subquery.schema().qualified_field(0).1;
-                let field = left.schema().field_from_column(probe)?;
-                if field.data_type() != value.data_type() {
-                    return Ok(None);
+                for (probe, value) in probes.iter().zip(subquery.schema().fields()) {
+                    if left.schema().field_from_column(probe)?.data_type()
+                        != value.data_type()
+                    {
+                        return Ok(None);
+                    }
                 }
-                SimpleAttachment::Mark {
-                    output: &comparison.output,
-                    membership_probe: Some(probe.clone()),
+                SimpleAttachment::MarkOrAnti {
+                    mark: match &comparison.output {
+                        QuantifiedOutput::Mark(output) => Some(output),
+                        QuantifiedOutput::NotInFilter => None,
+                    },
+                    membership_probes: probes,
                     nullable: comparison.nullable,
                 }
             }
@@ -173,25 +186,29 @@ impl Rewriter {
             .collect::<Vec<_>>();
 
         match attachment {
-            SimpleAttachment::Mark {
-                output,
-                membership_probe,
+            SimpleAttachment::MarkOrAnti {
+                mark,
+                membership_probes,
                 nullable,
             } => {
-                if let Some(probe) = membership_probe {
-                    let value_key = (
-                        probe,
-                        BinaryOperator::Eq,
-                        Column::from(right.schema().qualified_field(0)),
-                    );
-                    if !comparisons.contains(&value_key) {
-                        // A null-aware mark treats the first key as the compared value and
-                        // the following keys as SQL equality restrictions on its scope.
-                        comparisons.insert(0, value_key);
-                    } else if nullable {
-                        return Ok(None);
-                    }
+                let value_key_count = membership_probes.len();
+                let value_keys = membership_probes
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, probe)| {
+                        (
+                            probe,
+                            BinaryOperator::Eq,
+                            Column::from(right.schema().qualified_field(index)),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                // Even if the SQL predicate repeats the same equality in both
+                // roles, a null-aware join needs the independent scope check.
+                if nullable && value_keys.iter().any(|key| comparisons.contains(key)) {
+                    return Ok(None);
                 }
+                comparisons.splice(0..0, value_keys);
                 let right_alias = TableReference::bare(self.new_name("right"));
                 let right = LogicalPlanBuilder::from(right)
                     .project(comparisons.iter().enumerate().map(
@@ -220,7 +237,11 @@ impl Rewriter {
                 let joined = LogicalPlanBuilder::from(left.clone())
                     .join_detailed_with_options(
                         right,
-                        JoinType::LeftMark,
+                        if mark.is_some() {
+                            JoinType::LeftMark
+                        } else {
+                            JoinType::LeftAnti
+                        },
                         (left_keys, right_keys),
                         conjunction(residual),
                         NullEquality::NullEqualsNothing,
@@ -231,19 +252,23 @@ impl Rewriter {
                         unreachable!();
                     };
                     LogicalPlanBuilder::from(LogicalPlan::Join(
-                        join.with_null_aware_value_keys(1),
+                        join.with_null_aware_value_keys(value_key_count),
                     ))
                 } else {
                     joined
                 };
-                project_mark(
-                    joined,
-                    left.schema().columns(),
-                    right_alias,
-                    output.clone(),
-                    nullable,
-                )
-                .map(Some)
+                let plan = if let Some(mark) = mark {
+                    project_mark(
+                        joined,
+                        left.schema().columns(),
+                        right_alias,
+                        mark.clone(),
+                        nullable,
+                    )?
+                } else {
+                    joined.build()?
+                };
+                Ok(Some(plan))
             }
             SimpleAttachment::Lateral(join) => {
                 let (left_keys, right_keys): (Vec<_>, Vec<_>) = comparisons
@@ -342,7 +367,9 @@ impl Rewriter {
                 }
             }
             LogicalPlan::Projection(projection) => {
-                if !projection.expr.iter().all(total_value) {
+                if !projection.expr.iter().all(|expr| {
+                    total_operand(expr, projection.input.schema(), total_value)
+                }) {
                     return Ok(None);
                 }
                 let mut exprs = projection.expr.clone();
@@ -435,12 +462,15 @@ fn ordinary_input_is_total(plan: &LogicalPlan) -> Result<bool> {
         Ok(match node {
             LogicalPlan::TableScan(scan) => !scan.filters.is_empty(),
             LogicalPlan::EmptyRelation(_) | LogicalPlan::SubqueryAlias(_) => false,
-            LogicalPlan::Values(values) => {
-                !values.values.iter().flatten().all(total_value)
-            }
-            LogicalPlan::Projection(projection) => {
-                !projection.expr.iter().all(total_value)
-            }
+            LogicalPlan::Values(values) => !values
+                .values
+                .iter()
+                .flatten()
+                .all(|expr| total_operand(expr, &values.schema, total_value)),
+            LogicalPlan::Projection(projection) => !projection
+                .expr
+                .iter()
+                .all(|expr| total_operand(expr, projection.input.schema(), total_value)),
             LogicalPlan::Filter(filter) => !split_conjunction(&filter.predicate)
                 .into_iter()
                 .all(|part| total_filter(part, filter.input.schema())),

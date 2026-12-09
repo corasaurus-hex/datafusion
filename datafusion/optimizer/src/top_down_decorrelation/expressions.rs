@@ -13,8 +13,10 @@ use datafusion_common::{
 use datafusion_expr::{
     EmptyRelation, Expr, ExprSchemable, LogicalPlan, Operator as BinaryOperator,
     Subquery, binary_expr,
-    expr::{BinaryExpr, Case},
-    lit, when,
+    expr::{BinaryExpr, Case, in_subquery_tuple_values},
+    lit,
+    logical_plan::check_subquery_expr,
+    when,
 };
 
 use super::pull_up_correlated_predicates::{
@@ -297,11 +299,27 @@ impl Lowerer {
         let outer = input.inputs.remove(0);
         let body_is_total =
             matches!(demand, Demand::All) || subquery_body_is_total(body)?;
-        let probe_is_total = comparison_probe(expr).is_none_or(|probe| {
-            subquery_operand_is_total(probe, outer.schema())
-                && probe
-                    .get_type(outer.schema())
-                    .is_ok_and(|ty| inner.schema().field(0).data_type() == &ty)
+        let probes = comparison_probes(expr, &subquery.subquery)?;
+        if let Some(probes) = &probes
+            && probes.len() != inner.schema().fields().len()
+        {
+            check_subquery_expr(input.plan, &subquery.subquery, expr).map_err(
+                |error| error.context("Invalid (non-executable) plan after Analyzer"),
+            )?;
+            return plan_err!(
+                "Quantified subquery must return one column for each probe"
+            );
+        }
+        let probe_is_total = probes.as_ref().is_none_or(|probes| {
+            probes
+                .iter()
+                .zip(inner.schema().fields())
+                .all(|(probe, field)| {
+                    subquery_operand_is_total(probe, outer.schema())
+                        && probe
+                            .get_type(outer.schema())
+                            .is_ok_and(|ty| field.data_type() == &ty)
+                })
         });
         let eager =
             body_is_total && probe_is_total && !matches!(expr, Expr::ScalarSubquery(_));
@@ -331,12 +349,20 @@ impl Lowerer {
                 (
                     DependentConsumer::Exists(column),
                     if exists.negated { value.not() } else { value },
-                    field,
+                    Some(field),
                     Bindings::new(),
                 )
             }
             Expr::InSubquery(_) | Expr::SetComparison(_) => {
-                self.quantified_comparison(expr, &outer, &inner)?
+                let anti_filter = matches!(expr, Expr::InSubquery(subquery) if subquery.negated)
+                    && matches!(input.plan, LogicalPlan::Filter(filter) if &filter.predicate == expr);
+                self.quantified_comparison(
+                    expr,
+                    &outer,
+                    &inner,
+                    probes.expect("quantified expression has probes"),
+                    anti_filter,
+                )?
             }
             Expr::ScalarSubquery(_) => {
                 if subquery.subquery.schema().fields().len() != 1 {
@@ -366,13 +392,13 @@ impl Lowerer {
                         summarize,
                     }),
                     replacement,
-                    output_field,
+                    Some(output_field),
                     Bindings::new(),
                 )
             }
             _ => unreachable!("validated subquery expression"),
         };
-        let mut fields = vec![output];
+        let mut fields = output.into_iter().collect::<Vec<_>>();
         let guard = if let Some(predicate) = predicate {
             let column = self.new_result_column(outer.schema(), "guard");
             let (_, field) = predicate.to_field(outer.schema())?;
@@ -425,12 +451,16 @@ fn expression_subquery(expr: &Expr) -> Option<&Subquery> {
     }
 }
 
-fn comparison_probe(expr: &Expr) -> Option<&Expr> {
-    match expr {
-        Expr::InSubquery(predicate) => Some(&predicate.expr),
-        Expr::SetComparison(comparison) => Some(&comparison.expr),
+fn comparison_probes(expr: &Expr, subquery: &LogicalPlan) -> Result<Option<Vec<Expr>>> {
+    Ok(match expr {
+        Expr::InSubquery(predicate) => Some(
+            in_subquery_tuple_values(&predicate.expr, subquery)?
+                .map(|values| values.into_owned())
+                .unwrap_or_else(|| vec![predicate.expr.as_ref().clone()]),
+        ),
+        Expr::SetComparison(comparison) => Some(vec![comparison.expr.as_ref().clone()]),
         _ => None,
-    }
+    })
 }
 
 fn has_observable_subquery(expr: &Expr) -> Result<bool> {
