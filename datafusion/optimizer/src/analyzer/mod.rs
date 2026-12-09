@@ -172,6 +172,14 @@ impl Analyzer {
             observer(&new_plan, rule.as_ref());
         }
 
+        if matches!(
+            new_plan,
+            LogicalPlan::Dml(_) | LogicalPlan::Explain(_) | LogicalPlan::Analyze(_)
+        ) {
+            new_plan =
+                crate::top_down_decorrelation::restore_provider_subqueries(new_plan)?;
+        }
+
         // The option governs newly bound SQL. An existing binding still owns its
         // occurrence when the plan is reused under a different configuration.
         let has_sql_bindings =

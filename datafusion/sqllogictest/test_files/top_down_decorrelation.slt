@@ -22,6 +22,84 @@ SHOW datafusion.optimizer.enable_top_down_decorrelation;
 ----
 datafusion.optimizer.enable_top_down_decorrelation true
 
+# The ON predicate sees each candidate pair and preserves repeated matches.
+query III rowsort
+SELECT l.k, l.v, r.v
+FROM (VALUES (1, 10), (1, 10), (2, 20), (NULL, 40)) l(k, v)
+JOIN (VALUES (1, 100), (1, 101), (2, 200), (NULL, 400)) r(k, v)
+  ON l.k = r.k AND EXISTS (
+    SELECT 1 FROM (VALUES (10, 100), (20, 200)) i(lv, rv)
+    WHERE i.lv = l.v AND i.rv = r.v
+  );
+----
+1 10 100
+1 10 100
+2 20 200
+
+# A surrounding left join still emits unmatched rows.
+query II rowsort
+SELECT o.k, p.v
+FROM (VALUES (1), (2)) o(k)
+LEFT JOIN (
+  SELECT l.k, r.v FROM (VALUES (1), (2)) l(k)
+  JOIN (VALUES (10), (20)) r(v) ON EXISTS (
+    SELECT 1 FROM (VALUES (1, 10)) i(k, v) WHERE i.k = l.k AND i.v = r.v
+  )
+) p ON o.k = p.k;
+----
+1 10
+2 NULL
+
+# The CASE arm never evaluates the multirow scalar for the skipped pair.
+query I
+SELECT r.k
+FROM (VALUES (1)) l(k)
+JOIN (VALUES (1), (2)) r(k)
+  ON CASE WHEN l.k = r.k THEN (
+       SELECT v FROM (VALUES (1, 1), (2, 2), (2, 3)) i(k, v)
+       WHERE i.k = r.k
+     ) = 1 ELSE false END;
+----
+1
+
+statement error Scalar subquery returned more than one row
+SELECT r.k
+FROM (VALUES (2)) l(k)
+JOIN (VALUES (1), (2)) r(k)
+  ON CASE WHEN l.k = r.k THEN (
+       SELECT v FROM (VALUES (1, 1), (2, 2), (2, 3)) i(k, v)
+       WHERE i.k = r.k
+     ) = 1 ELSE false END;
+
+# Sort keys are computed per input row before applying the final slice.
+query I
+SELECT o.k
+FROM (VALUES (1), (2), (3), (4)) o(k)
+ORDER BY o.k IN (
+    SELECT i.v FROM (VALUES (1, NULL), (2, 9), (3, 3)) i(k, v)
+    WHERE i.k = o.k
+) DESC NULLS FIRST, o.k
+LIMIT 3;
+----
+1
+3
+2
+
+query II rowsort
+SELECT o.k, s.id
+FROM (VALUES (1), (2)) o(k)
+CROSS JOIN LATERAL (
+  SELECT i.id FROM (VALUES (2), (1)) i(id)
+  ORDER BY EXISTS (
+    SELECT 1 FROM (VALUES (1, 2), (2, 1)) p(a, b)
+    WHERE p.a = o.k AND p.b = i.id
+  ) DESC, i.id
+  LIMIT 1
+) s;
+----
+1 2
+2 1
+
 query R
 SELECT o.f
 FROM (VALUES (1.25), (2.5)) o(f)

@@ -237,8 +237,11 @@ async fn ddl_can_not_be_planned_by_session_state() {
     );
 }
 
-async fn merge_into_context() -> SessionContext {
-    let ctx = SessionContext::new();
+async fn merge_into_context(decorrelation_enabled: bool) -> SessionContext {
+    let ctx = SessionContext::new_with_config(SessionConfig::new().set_bool(
+        "datafusion.optimizer.enable_top_down_decorrelation",
+        decorrelation_enabled,
+    ));
     ctx.sql("CREATE TABLE target (id INT)").await.unwrap();
     ctx.sql("CREATE TABLE source (id INT)").await.unwrap();
     ctx
@@ -246,7 +249,7 @@ async fn merge_into_context() -> SessionContext {
 
 async fn merge_operation(ctx: &SessionContext, sql: &str) -> Box<MergeIntoOp> {
     let plan = ctx.state().create_logical_plan(sql).await.unwrap();
-    let LogicalPlan::Dml(dml) = plan else {
+    let LogicalPlan::Dml(dml) = ctx.state().optimize(&plan).unwrap() else {
         panic!("expected MERGE DML")
     };
     let WriteOp::MergeInto(merge_op) = dml.op else {
@@ -288,9 +291,14 @@ fn has_outer_reference_to(expr: &Expr, qualifier: &TableReference) -> bool {
     found
 }
 
+#[rstest::rstest]
+#[case(false)]
+#[case(true)]
 #[tokio::test]
-async fn merge_into_preserves_target_alias_in_correlated_subquery() {
-    let ctx = merge_into_context().await;
+async fn merge_into_preserves_target_alias_in_correlated_subquery(
+    #[case] decorrelation_enabled: bool,
+) {
+    let ctx = merge_into_context(decorrelation_enabled).await;
     let direct_exists = "MERGE INTO target AS t USING source AS s \
          ON EXISTS (SELECT 1 FROM source AS x WHERE x.id = t.id) \
          WHEN MATCHED THEN DELETE";

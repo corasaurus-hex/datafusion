@@ -6,6 +6,7 @@ mod ctes;
 mod expressions;
 mod grouping_sets;
 mod ordered;
+mod placements;
 mod protected_evaluation;
 mod pull_up_correlated_predicates;
 mod quantified;
@@ -30,7 +31,7 @@ use datafusion_expr::{
     Join, JoinConstraint, JoinType, LogicalPlan, LogicalPlanBuilder,
     MaterializedCteBuilder, MaterializedCteId, MaterializedCtePlan, MaterializedCteScan,
     Operator as BinaryOperator, OuterBinding, Subquery, SubqueryAlias, TableScan,
-    binary_expr, case,
+    WriteOp, binary_expr, case,
     expr::SetQuantifier,
     expr_rewriter::NamePreserver,
     lit,
@@ -42,6 +43,7 @@ use datafusion_expr::{
 
 use crate::analyzer::AnalyzerRule;
 use expressions::{Demand, ExpressionInput};
+pub(crate) use placements::restore_provider_subqueries;
 use protected_evaluation::EvaluationBoundary;
 
 #[derive(Debug)]
@@ -76,8 +78,22 @@ impl AnalyzerRule for DecorrelateSubqueries {
     }
 }
 
+#[cfg_attr(feature = "recursive_protection", recursive::recursive)]
 pub(crate) fn has_correlation(plan: &LogicalPlan) -> Result<bool> {
     Ok(plan.apply_with_subqueries(|plan| {
+        if let LogicalPlan::Dml(dml) = plan {
+            match &dml.op {
+                WriteOp::Delete | WriteOp::Update => return Ok(TreeNodeRecursion::Jump),
+                WriteOp::MergeInto(_) => {
+                    return Ok(if has_correlation(&dml.input)? {
+                        TreeNodeRecursion::Stop
+                    } else {
+                        TreeNodeRecursion::Jump
+                    });
+                }
+                _ => {}
+            }
+        }
         if matches!(plan, LogicalPlan::Subquery(subquery) if !subquery.outer_ref_columns.is_empty())
             || plan.contains_outer_reference()
             || CorrelationScope::from_plan(plan).is_some()
@@ -387,6 +403,18 @@ fn lower(plan: &LogicalPlan) -> Result<LoweredPlan> {
 impl Lowerer {
     #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
     fn plan(&mut self, plan: &LogicalPlan) -> Result<LoweredPlan> {
+        if let Some(plan) = self.expand_subquery_placement(plan)? {
+            return self.plan(&plan);
+        }
+        if let LogicalPlan::Dml(dml) = plan
+            && matches!(dml.op, WriteOp::Delete | WriteOp::Update)
+        {
+            return Ok(LoweredPlan {
+                node: PlanNode::Ordinary(plan.clone()),
+                free_bindings: Bindings::new(),
+                reads_work_table: false,
+            });
+        }
         if matches!(plan, LogicalPlan::Subquery(_)) {
             return not_impl_err!(
                 "top-down decorrelation of a lateral subquery outside a join's right input"
@@ -478,6 +506,7 @@ impl Lowerer {
             LogicalPlan::Filter(filter) => {
                 filter.predicate = lower_expression(filter.predicate.clone())?;
             }
+            LogicalPlan::Dml(dml) if matches!(dml.op, WriteOp::MergeInto(_)) => {}
             _ => {
                 plan.apply_expressions(|expr| {
                     lower_expression(expr.clone())?;

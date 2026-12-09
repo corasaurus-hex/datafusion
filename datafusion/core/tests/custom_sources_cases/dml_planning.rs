@@ -853,10 +853,18 @@ async fn test_delete_in_subquery_is_rejected() -> Result<()> {
 
 /// A DELETE whose WHERE clause holds a correlated EXISTS subquery must fail,
 /// for the same reason as the IN subquery.
+#[rstest::rstest]
+#[case(false)]
+#[case(true)]
 #[tokio::test]
-async fn test_delete_exists_subquery_is_rejected() -> Result<()> {
+async fn test_delete_exists_subquery_is_rejected(
+    #[case] decorrelation_enabled: bool,
+) -> Result<()> {
     let provider = Arc::new(CaptureDeleteProvider::new(test_schema()));
-    let ctx = SessionContext::new();
+    let ctx = SessionContext::new_with_config(SessionConfig::new().set_bool(
+        "datafusion.optimizer.enable_top_down_decorrelation",
+        decorrelation_enabled,
+    ));
     ctx.register_table("t", Arc::clone(&provider) as Arc<dyn TableProvider>)?;
     register_source_table(&ctx)?;
 
