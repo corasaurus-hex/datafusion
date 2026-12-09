@@ -154,7 +154,7 @@ pub trait TableSource: Any + Sync + Send {
     ///
     /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
     #[doc(hidden)]
-    fn with_cte_work_table(
+    fn rebuild_cte_work_table(
         &self,
         _name: &str,
         _schema: SchemaRef,

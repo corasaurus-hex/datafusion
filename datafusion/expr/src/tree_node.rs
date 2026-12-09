@@ -62,7 +62,7 @@ impl TreeNode for Expr {
             Expr::Column(_)
             // Treat OuterReferenceColumn as a leaf expression
             | Expr::OuterReferenceColumn(..)
-            | Expr::BoundOuterReference(..)
+            | Expr::BoundOuterReferenceColumn(..)
             | Expr::ScalarVariable(_, _)
             | Expr::Literal(_, _)
             | Expr::Exists { .. }
@@ -114,7 +114,7 @@ impl TreeNode for Expr {
             Expr::Column(_)
             | Expr::Placeholder(Placeholder { .. })
             | Expr::OuterReferenceColumn(..)
-            | Expr::BoundOuterReference(..)
+            | Expr::BoundOuterReferenceColumn(..)
             | Expr::Exists { .. }
             | Expr::ScalarSubquery(_)
             | Expr::ScalarVariable(_, _)

@@ -24,7 +24,7 @@ use datafusion_expr::Expr;
 use datafusion_expr::logical_plan::{LogicalPlan, LogicalPlanBuilder};
 pub use datafusion_expr::planner::ContextProvider;
 use datafusion_expr::utils::find_column_exprs;
-use datafusion_expr::{BindingFrameId, BoundOuterReference, OuterBinding};
+use datafusion_expr::{BindingFrameId, BoundOuterReferenceColumn, OuterBinding};
 use sqlparser::ast::{ArrayElemTypeDef, ExactNumberInfo, TimezoneInfo};
 use sqlparser::ast::{ColumnDef as SQLColumnDef, ColumnOption};
 use sqlparser::ast::{DataType as SQLDataType, Ident, ObjectName, TableAlias};
@@ -414,8 +414,8 @@ impl PlannerContext {
                         target: "datafusion::sql::bound_outer_reference",
                         "frame={frame} slot={slot} column={column}"
                     );
-                    return Ok(Expr::BoundOuterReference(Arc::new(
-                        BoundOuterReference {
+                    return Ok(Expr::BoundOuterReferenceColumn(Arc::new(
+                        BoundOuterReferenceColumn {
                             field: Arc::clone(field),
                             column,
                             binding: OuterBinding { frame, slot },

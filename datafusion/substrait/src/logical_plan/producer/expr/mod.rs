@@ -137,7 +137,7 @@ pub fn to_substrait_rex(
         Expr::OuterReferenceColumn(field, col) => {
             producer.handle_outer_reference_column(field, col, schema)
         }
-        Expr::BoundOuterReference(..) => {
+        Expr::BoundOuterReferenceColumn(..) => {
             not_impl_err!("Analyze experimental SQL bindings before producing Substrait")
         }
         Expr::Unnest(expr) => not_impl_err!("Cannot convert {expr:?} to Substrait"),

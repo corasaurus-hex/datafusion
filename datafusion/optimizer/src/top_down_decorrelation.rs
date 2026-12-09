@@ -5,10 +5,10 @@
 mod ctes;
 mod grouping_sets;
 mod ordered;
+mod pull_up_correlated_predicates;
 mod quantified;
 mod scalar;
 mod sets;
-mod simple;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Not;
@@ -35,9 +35,9 @@ use datafusion_expr::{
 use crate::analyzer::AnalyzerRule;
 
 #[derive(Debug)]
-pub(crate) struct TopDownDecorrelation;
+pub(crate) struct DecorrelateSubqueries;
 
-impl AnalyzerRule for TopDownDecorrelation {
+impl AnalyzerRule for DecorrelateSubqueries {
     fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
         let lowered = lower(&plan)?;
         if !lowered.free_bindings.is_empty() {
@@ -55,7 +55,7 @@ impl AnalyzerRule for TopDownDecorrelation {
     }
 
     fn name(&self) -> &str {
-        "top_down_decorrelation"
+        "decorrelate_subqueries"
     }
 }
 
@@ -100,7 +100,7 @@ impl<'a> OuterReference<'a> {
     fn from_expr(expr: &'a Expr) -> Option<Self> {
         let (field, column, binding) = match expr {
             Expr::OuterReferenceColumn(field, column) => (field, column, None),
-            Expr::BoundOuterReference(reference) => {
+            Expr::BoundOuterReferenceColumn(reference) => {
                 (&reference.field, &reference.column, Some(reference.binding))
             }
             _ => return None,
@@ -456,7 +456,9 @@ impl Lowerer {
                         plan.display()
                     );
                 }
-                if conditional && !simple::subquery_body_is_total(body)? {
+                if conditional
+                    && !pull_up_correlated_predicates::subquery_body_is_total(body)?
+                {
                     return not_impl_err!(
                         "top-down decorrelation of a conditionally evaluated {consumer}"
                     );
@@ -675,8 +677,10 @@ impl Lowerer {
             );
         }
         if conditional
-            && (!simple::subquery_operand_is_total(probe, outer.schema())
-                || inner.schema().field(0).data_type() != &data_type)
+            && (!pull_up_correlated_predicates::subquery_operand_is_total(
+                probe,
+                outer.schema(),
+            ) || inner.schema().field(0).data_type() != &data_type)
         {
             return not_impl_err!(
                 "top-down decorrelation of a conditionally evaluated quantified comparison"
@@ -1065,8 +1069,11 @@ impl Rewriter {
         if let (LogicalPlan::Aggregate(aggregate), Some(domain)) = (&plan, domain) {
             let [input] = inputs.try_into().expect("aggregate has one input");
             if matches!(aggregate.group_expr.as_slice(), [Expr::GroupingSet(_)]) {
-                let expressions =
-                    bind_expressions(&plan, &outer_references, Some(domain))?;
+                let expressions = replace_outer_references_in_plan_exprs(
+                    &plan,
+                    &outer_references,
+                    Some(domain),
+                )?;
                 return self.rewrite_grouping_sets(aggregate, input, expressions, domain);
             }
             return self.rewrite_aggregate(aggregate, input, &outer_references, domain);
@@ -1078,8 +1085,11 @@ impl Rewriter {
                 }
                 LogicalPlan::Window(window) => {
                     let [input] = inputs.try_into().expect("window has one input");
-                    let expressions =
-                        bind_expressions(&plan, &outer_references, Some(domain))?;
+                    let expressions = replace_outer_references_in_plan_exprs(
+                        &plan,
+                        &outer_references,
+                        Some(domain),
+                    )?;
                     return self.rewrite_window(window, input, expressions, domain);
                 }
                 LogicalPlan::Limit(limit) => {
@@ -1088,8 +1098,11 @@ impl Rewriter {
                 }
                 LogicalPlan::Sort(sort) if sort.fetch.is_some() => {
                     let [input] = inputs.try_into().expect("sort has one input");
-                    let expressions =
-                        bind_expressions(&plan, &outer_references, Some(domain))?;
+                    let expressions = replace_outer_references_in_plan_exprs(
+                        &plan,
+                        &outer_references,
+                        Some(domain),
+                    )?;
                     return self.rewrite_sort_fetch(sort, input, expressions, domain);
                 }
                 _ => {}
@@ -1111,7 +1124,8 @@ impl Rewriter {
             .into_iter()
             .map(|input| self.rewrite(input, domain))
             .collect::<Result<Vec<_>>>()?;
-        let mut expressions = bind_expressions(&plan, &outer_references, domain)?;
+        let mut expressions =
+            replace_outer_references_in_plan_exprs(&plan, &outer_references, domain)?;
         let mut output_columns = plan.schema().columns();
         let bindings = domain
             .into_iter()
@@ -1172,7 +1186,7 @@ impl Rewriter {
             .chain(&aggregate.aggr_expr)
             .zip(&columns)
             .map(|(expr, column)| {
-                bind_expression(expr.clone(), outer_references, Some(domain))
+                replace_outer_references(expr.clone(), outer_references, Some(domain))
                     .map(|expr| with_output_name(expr, column))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1481,7 +1495,7 @@ impl Rewriter {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        if let Some(plan) = self.eliminate_simple_join(
+        if let Some(plan) = self.try_decorrelate_with_predicate_pull_up(
             &left, &subquery, &left_keys, &consumer, &schema, domain,
         )? {
             return Ok(plan);
@@ -1489,7 +1503,7 @@ impl Rewriter {
 
         let (left, probe_column) =
             if let DependentConsumer::Quantified(comparison) = &consumer {
-                let probe = bind_expression(
+                let probe = replace_outer_references(
                     comparison.probe.clone(),
                     &comparison.outer_references,
                     domain,
@@ -1852,18 +1866,18 @@ fn project_aggregate_output(
     Ok(result)
 }
 
-fn bind_expressions(
+fn replace_outer_references_in_plan_exprs(
     plan: &LogicalPlan,
     outer_references: &OuterReferences,
     domain: Option<&Domain>,
 ) -> Result<Vec<Expr>> {
     plan.expressions()
         .into_iter()
-        .map(|expr| bind_expression(expr, outer_references, domain))
+        .map(|expr| replace_outer_references(expr, outer_references, domain))
         .collect()
 }
 
-fn bind_expression(
+fn replace_outer_references(
     expr: Expr,
     outer_references: &OuterReferences,
     domain: Option<&Domain>,
@@ -1907,7 +1921,8 @@ fn join_with_binding_keys(
         );
     }
     let original = LogicalPlan::Join(join.clone());
-    let expressions = bind_expressions(&original, outer_references, domain)?;
+    let expressions =
+        replace_outer_references_in_plan_exprs(&original, outer_references, domain)?;
     let LogicalPlan::Join(mut join) =
         original.with_new_exprs(expressions, vec![left, right])?
     else {

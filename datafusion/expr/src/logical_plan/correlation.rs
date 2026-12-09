@@ -47,7 +47,7 @@ impl BindingFrameId {
             plan.apply_expressions(|expr| {
                 expr.apply(|expr| {
                     Ok(match expr {
-                        Expr::BoundOuterReference(reference)
+                        Expr::BoundOuterReferenceColumn(reference)
                             if reference.binding.frame == self =>
                         {
                             TreeNodeRecursion::Stop
@@ -91,7 +91,7 @@ pub struct OuterBinding {
 /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
 #[derive(Clone, Debug, Eq, Hash, PartialEq, PartialOrd)]
 #[doc(hidden)]
-pub struct BoundOuterReference {
+pub struct BoundOuterReferenceColumn {
     /// The field observed by the binder.
     pub field: FieldRef,
     /// The canonical column used for diagnostics.

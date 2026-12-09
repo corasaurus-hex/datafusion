@@ -299,7 +299,7 @@ pub fn expr_to_columns(expr: &Expr, accum: &mut HashSet<Column>) -> Result<()> {
             | Expr::ScalarSubquery(_)
             | Expr::Placeholder(_)
             | Expr::OuterReferenceColumn(..)
-            | Expr::BoundOuterReference(..)
+            | Expr::BoundOuterReferenceColumn(..)
             | Expr::HigherOrderFunction(_)
             | Expr::Lambda(_)
             | Expr::LambdaVariable(_) => {}
@@ -835,7 +835,7 @@ pub fn find_out_reference_exprs(expr: &Expr) -> Vec<Expr> {
     find_exprs_in_expr(expr, &|nested_expr| {
         matches!(
             nested_expr,
-            Expr::OuterReferenceColumn(..) | Expr::BoundOuterReference(..)
+            Expr::OuterReferenceColumn(..) | Expr::BoundOuterReferenceColumn(..)
         )
     })
 }

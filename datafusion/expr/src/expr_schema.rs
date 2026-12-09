@@ -180,7 +180,7 @@ impl ExprSchemable for Expr {
             }
             Expr::Column(c) => Ok(schema.data_type(c)?.clone()),
             Expr::OuterReferenceColumn(field, _) => Ok(field.data_type().clone()),
-            Expr::BoundOuterReference(reference) => {
+            Expr::BoundOuterReferenceColumn(reference) => {
                 Ok(reference.field.data_type().clone())
             }
             Expr::ScalarVariable(field, _) => Ok(field.data_type().clone()),
@@ -324,7 +324,9 @@ impl ExprSchemable for Expr {
 
             Expr::Column(c) => input_schema.nullable(c),
             Expr::OuterReferenceColumn(field, _) => Ok(field.is_nullable()),
-            Expr::BoundOuterReference(reference) => Ok(reference.field.is_nullable()),
+            Expr::BoundOuterReferenceColumn(reference) => {
+                Ok(reference.field.is_nullable())
+            }
             Expr::Literal(value, _) => Ok(value.is_null()),
             Expr::Case(case) => {
                 case_nullable(case, input_schema, |i| match case.when_then_expr.get(i) {
@@ -506,7 +508,7 @@ impl ExprSchemable for Expr {
             Expr::OuterReferenceColumn(field, _) => {
                 Ok(Arc::clone(field).renamed(&schema_name))
             }
-            Expr::BoundOuterReference(reference) => {
+            Expr::BoundOuterReferenceColumn(reference) => {
                 Ok(Arc::clone(&reference.field).renamed(&schema_name))
             }
             Expr::ScalarVariable(field, _) => Ok(Arc::clone(field).renamed(&schema_name)),

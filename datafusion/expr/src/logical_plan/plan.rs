@@ -4640,7 +4640,7 @@ fn deterministic_input_indices(expr: &Expr, schema: &DFSchema) -> Option<Vec<usi
                     | Expr::InSubquery(_)
                     | Expr::SetComparison(_)
                     | Expr::OuterReferenceColumn(..)
-                    | Expr::BoundOuterReference(..)
+                    | Expr::BoundOuterReferenceColumn(..)
             ))
         })
         .unwrap_or(true);

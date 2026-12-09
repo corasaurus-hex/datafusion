@@ -54,7 +54,7 @@ the match.
 
 Prefix the same `SELECT` with `EXPLAIN VERBOSE`.
 
-- **Analyzer output.** `logical_plan after top_down_decorrelation` shows the
+- **Analyzer output.** `logical_plan after decorrelate_subqueries` shows the
   rewrite before the logical optimizer runs. Both subqueries are represented by
   joins, and their outer references are ordinary column references.
 - **Shared inputs and distinct tuples.** A `MaterializedCte` and its scans let

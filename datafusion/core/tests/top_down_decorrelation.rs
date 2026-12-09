@@ -260,7 +260,7 @@ async fn nested_exists_matches_reference() -> Result<()> {
                 assert!(!matches!(
                     expr,
                     Expr::OuterReferenceColumn(..)
-                        | Expr::BoundOuterReference(..)
+                        | Expr::BoundOuterReferenceColumn(..)
                         | Expr::Exists(_)
                 ));
                 Ok(TreeNodeRecursion::Continue)
@@ -273,7 +273,7 @@ async fn nested_exists_matches_reference() -> Result<()> {
     let analyzer_passes = explain
         .iter()
         .filter(|row| {
-            row[0] == ScalarValue::from("logical_plan after top_down_decorrelation")
+            row[0] == ScalarValue::from("logical_plan after decorrelate_subqueries")
         })
         .count();
     assert_eq!(analyzer_passes, 1);
@@ -343,7 +343,9 @@ impl AnalyzerRule for ElideOuterCapture {
             plan.map_expressions(|expr| {
                 expr.transform_up(|expr| {
                     Ok(match expr {
-                        Expr::BoundOuterReference(..) => Transformed::yes(lit(5_i64)),
+                        Expr::BoundOuterReferenceColumn(..) => {
+                            Transformed::yes(lit(5_i64))
+                        }
                         expr => Transformed::no(expr),
                     })
                 })
@@ -1425,7 +1427,7 @@ async fn sort_fetch_uses_binding_partitions() -> Result<()> {
     assert!(
         plan.display_indent()
             .to_string()
-            .contains("__df_binding_row_position() PARTITION BY [__df_exists_binding_"),
+            .contains("__df_binding_row_number() PARTITION BY [__df_exists_binding_"),
         "{plan:?}"
     );
     let physical = sort_query.clone().create_physical_plan().await?;

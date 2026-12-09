@@ -24,7 +24,7 @@ pub use builder::{
 };
 #[doc(hidden)]
 pub use correlation::{
-    BindingFrameId, BoundOuterReference, CorrelationScope, OuterBinding,
+    BindingFrameId, BoundOuterReferenceColumn, CorrelationScope, OuterBinding,
 };
 pub use ddl::{
     CreateCatalog, CreateCatalogSchema, CreateExternalCatalog, CreateExternalTable,

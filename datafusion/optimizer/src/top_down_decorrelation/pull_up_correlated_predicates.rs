@@ -24,10 +24,10 @@ use super::{
 
 struct IndependentRight {
     plan: LogicalPlan,
-    comparisons: Vec<LiftedComparison>,
+    comparisons: Vec<PulledUpComparison>,
 }
 
-struct LiftedComparison {
+struct PulledUpComparison {
     binding: BindingId,
     op: BinaryOperator,
     column: Column,
@@ -54,7 +54,7 @@ impl Rewriter {
         let Some(IndependentRight {
             plan: right,
             comparisons,
-        }) = self.lift_comparisons(input)?
+        }) = self.pull_up_correlated_comparisons(input)?
         else {
             return Ok(None);
         };
@@ -86,7 +86,7 @@ impl Rewriter {
         Ok(Some((padded, marker)))
     }
 
-    pub(super) fn eliminate_simple_join(
+    pub(super) fn try_decorrelate_with_predicate_pull_up(
         &mut self,
         left: &LogicalPlan,
         subquery: &LoweredPlan,
@@ -144,7 +144,7 @@ impl Rewriter {
         let Some(IndependentRight {
             plan: right,
             comparisons,
-        }) = self.lift_comparisons(subquery)?
+        }) = self.pull_up_correlated_comparisons(subquery)?
         else {
             return Ok(None);
         };
@@ -274,7 +274,7 @@ impl Rewriter {
     }
 
     #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
-    fn lift_comparisons(
+    fn pull_up_correlated_comparisons(
         &mut self,
         lowered: &LoweredPlan,
     ) -> Result<Option<IndependentRight>> {
@@ -306,7 +306,7 @@ impl Rewriter {
         let Some(IndependentRight {
             plan: input,
             mut comparisons,
-        }) = self.lift_comparisons(input)?
+        }) = self.pull_up_correlated_comparisons(input)?
         else {
             return Ok(None);
         };
@@ -316,9 +316,11 @@ impl Rewriter {
             LogicalPlan::Filter(filter) => {
                 let mut residual = Vec::new();
                 for part in split_conjunction(&filter.predicate) {
-                    if let Some(comparison) =
-                        lift_comparison(part, input.schema(), outer_references)
-                    {
+                    if let Some(comparison) = pull_up_correlated_comparison(
+                        part,
+                        input.schema(),
+                        outer_references,
+                    ) {
                         comparisons.push(comparison);
                     } else if total_filter(part, input.schema()) {
                         residual.push(part.clone());
@@ -337,7 +339,7 @@ impl Rewriter {
                     return Ok(None);
                 }
                 let mut exprs = projection.expr.clone();
-                for LiftedComparison { column, .. } in &mut comparisons {
+                for PulledUpComparison { column, .. } in &mut comparisons {
                     if let Some(index) = projection.expr.iter().position(|expr| {
                         matches!(without_alias(expr), Expr::Column(existing) if existing == column)
                     }) {
@@ -352,7 +354,7 @@ impl Rewriter {
                 plan.with_new_exprs(exprs, vec![input])?
             }
             LogicalPlan::SubqueryAlias(alias) => {
-                for LiftedComparison { column, .. } in &mut comparisons {
+                for PulledUpComparison { column, .. } in &mut comparisons {
                     column.relation = Some(alias.alias.clone());
                 }
                 plan.with_new_exprs(vec![], vec![input])?
@@ -366,11 +368,11 @@ impl Rewriter {
     }
 }
 
-fn lift_comparison(
+fn pull_up_correlated_comparison(
     expr: &Expr,
     schema: &DFSchema,
     outer_references: &OuterReferences,
-) -> Option<LiftedComparison> {
+) -> Option<PulledUpComparison> {
     let Expr::BinaryExpr(BinaryExpr { left, op, right }) = expr else {
         return None;
     };
@@ -390,7 +392,7 @@ fn lift_comparison(
     {
         return None;
     }
-    Some(LiftedComparison {
+    Some(PulledUpComparison {
         binding: *outer_references.get(&reference.key())?,
         op,
         column: inner.clone(),

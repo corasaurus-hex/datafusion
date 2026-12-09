@@ -251,7 +251,7 @@ fn can_evaluate_as_join_condition(predicate: &Expr) -> Result<bool> {
         | Expr::SetComparison(_)
         | Expr::ScalarSubquery(_)
         | Expr::OuterReferenceColumn(_, _)
-        | Expr::BoundOuterReference(..)
+        | Expr::BoundOuterReferenceColumn(..)
         | Expr::Unnest(_) => Ok(true),
         Expr::Column(_)
         | Expr::Literal(_, _)
@@ -1741,7 +1741,7 @@ fn reads_beyond_this_node(node: &Expr) -> bool {
         node,
         Expr::Column(_)
             | Expr::OuterReferenceColumn(..)
-            | Expr::BoundOuterReference(..)
+            | Expr::BoundOuterReferenceColumn(..)
             | Expr::ScalarSubquery(_)
             | Expr::Exists(_)
             | Expr::InSubquery(_)

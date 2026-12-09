@@ -163,9 +163,9 @@ impl Rewriter {
             return LogicalPlanBuilder::from(input).limit(0, Some(0))?.build();
         }
         let output = input.schema().columns().into_iter().map(Expr::Column);
-        let position = self.new_name("row_position");
+        let position = self.new_name("row_number");
         let mut window = WindowFunction::new(
-            Arc::new(WindowUDF::from(RowPosition {
+            Arc::new(WindowUDF::from(RowNumber {
                 signature: Signature::nullary(Volatility::Immutable),
             })),
             vec![],
@@ -208,13 +208,13 @@ fn has_sort_order(mut plan: &LogicalPlan) -> bool {
 }
 
 #[derive(Debug, Eq, PartialEq, Hash)]
-struct RowPosition {
+struct RowNumber {
     signature: Signature,
 }
 
-impl WindowUDFImpl for RowPosition {
+impl WindowUDFImpl for RowNumber {
     fn name(&self) -> &str {
-        "__df_binding_row_position"
+        "__df_binding_row_number"
     }
 
     fn signature(&self) -> &Signature {
@@ -229,16 +229,16 @@ impl WindowUDFImpl for RowPosition {
         &self,
         _: PartitionEvaluatorArgs,
     ) -> Result<Box<dyn PartitionEvaluator>> {
-        Ok(Box::<PositionEvaluator>::default())
+        Ok(Box::<RowNumberEvaluator>::default())
     }
 }
 
 #[derive(Debug, Default)]
-struct PositionEvaluator {
+struct RowNumberEvaluator {
     position: u64,
 }
 
-impl PartitionEvaluator for PositionEvaluator {
+impl PartitionEvaluator for RowNumberEvaluator {
     fn is_causal(&self) -> bool {
         true
     }

@@ -306,7 +306,7 @@ impl Rewriter {
             )
             .collect::<Vec<_>>();
         let widened = source
-            .with_cte_work_table(&name, Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())))
+            .rebuild_cte_work_table(&name, Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())))
             .ok_or_else(|| datafusion_common::not_impl_datafusion_err!(
                 "top-down decorrelation requires a recursive work table with a rebuildable schema"
             ))?;

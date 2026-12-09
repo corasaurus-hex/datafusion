@@ -73,7 +73,7 @@ impl TableSource for DefaultTableSource {
             .map(CteWorkTable::name)
     }
 
-    fn with_cte_work_table(
+    fn rebuild_cte_work_table(
         &self,
         name: &str,
         schema: SchemaRef,
@@ -137,12 +137,12 @@ impl TableSource for TableFunctionSource {
         self.source.cte_work_table_name()
     }
 
-    fn with_cte_work_table(
+    fn rebuild_cte_work_table(
         &self,
         name: &str,
         schema: SchemaRef,
     ) -> Option<Arc<dyn TableSource>> {
-        self.source.with_cte_work_table(name, schema)
+        self.source.rebuild_cte_work_table(name, schema)
     }
 
     fn get_column_default(&self, column: &str) -> Option<&Expr> {

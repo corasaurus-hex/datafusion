@@ -16,7 +16,7 @@ use crate::expr_fn::binary_expr;
 use crate::function::WindowFunctionSimplification;
 use crate::higher_order_function::{HigherOrderUDF, resolve_lambda_variables};
 use crate::logical_plan::Subquery;
-use crate::logical_plan::correlation::BoundOuterReference;
+use crate::logical_plan::correlation::BoundOuterReferenceColumn;
 use crate::type_coercion::functions::value_fields_with_higher_order_udf;
 use crate::{AggregateUDF, LambdaParametersProgress, ValueOrLambda, Volatility};
 use crate::{ExprSchemable, Operator, Signature, WindowFrame, WindowUDF};
@@ -395,7 +395,7 @@ pub enum Expr {
     ///
     /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
     #[doc(hidden)]
-    BoundOuterReference(Arc<BoundOuterReference>),
+    BoundOuterReferenceColumn(Arc<BoundOuterReferenceColumn>),
     /// Unnest expression
     Unnest(Unnest),
     /// Call a higher order function with a set of arguments.
@@ -1712,7 +1712,9 @@ impl Expr {
             Expr::Case { .. } => "Case",
             Expr::Cast { .. } => "Cast",
             Expr::Column(..) => "Column",
-            Expr::OuterReferenceColumn(..) | Expr::BoundOuterReference(..) => "Outer",
+            Expr::OuterReferenceColumn(..) | Expr::BoundOuterReferenceColumn(..) => {
+                "Outer"
+            }
             Expr::Exists { .. } => "Exists",
             Expr::GroupingSet(..) => "GroupingSet",
             Expr::InList { .. } => "InList",
@@ -2179,7 +2181,7 @@ impl Expr {
         self.exists(|expr| {
             Ok(matches!(
                 expr,
-                Expr::OuterReferenceColumn(..) | Expr::BoundOuterReference(..)
+                Expr::OuterReferenceColumn(..) | Expr::BoundOuterReferenceColumn(..)
             ))
         })
         .expect("exists closure is infallible")
@@ -2358,7 +2360,7 @@ impl Expr {
             | Expr::Not(..)
             | Expr::Negative(..)
             | Expr::OuterReferenceColumn(..)
-            | Expr::BoundOuterReference(..)
+            | Expr::BoundOuterReferenceColumn(..)
             | Expr::TryCast(..)
             | Expr::Unnest(..)
             | Expr::WindowFunction(..)
@@ -2980,7 +2982,7 @@ impl HashNode for Expr {
                 field.hash(state);
                 column.hash(state);
             }
-            Expr::BoundOuterReference(reference) => reference.hash(state),
+            Expr::BoundOuterReferenceColumn(reference) => reference.hash(state),
             Expr::Unnest(Unnest { expr: _expr, outer }) => {
                 outer.hash(state);
             }
@@ -3065,7 +3067,7 @@ impl Display for SchemaDisplay<'_> {
             | Expr::Literal(_, _)
             | Expr::ScalarVariable(..)
             | Expr::OuterReferenceColumn(..)
-            | Expr::BoundOuterReference(..)
+            | Expr::BoundOuterReferenceColumn(..)
             | Expr::Placeholder(_) => write!(f, "{}", self.0),
             Expr::AggregateFunction(AggregateFunction { func, params }) => {
                 match func.schema_name(params) {
@@ -3616,7 +3618,7 @@ impl Display for Expr {
             Expr::OuterReferenceColumn(_, c) => {
                 write!(f, "{OUTER_REFERENCE_COLUMN_PREFIX}({c})")
             }
-            Expr::BoundOuterReference(reference) => {
+            Expr::BoundOuterReferenceColumn(reference) => {
                 write!(f, "{OUTER_REFERENCE_COLUMN_PREFIX}({})", reference.column)
             }
             Expr::ScalarVariable(_, var_names) => write!(f, "{}", var_names.join(".")),

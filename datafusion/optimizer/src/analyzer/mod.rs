@@ -20,7 +20,7 @@ use datafusion_expr::{
 
 use crate::analyzer::resolve_grouping_function::ResolveGroupingFunction;
 use crate::analyzer::type_coercion::TypeCoercion;
-use crate::top_down_decorrelation::{TopDownDecorrelation, has_correlation};
+use crate::top_down_decorrelation::{DecorrelateSubqueries, has_correlation};
 use crate::utils::log_plan;
 
 use self::function_rewrite::ApplyFunctionRewrites;
@@ -179,7 +179,7 @@ impl Analyzer {
             || (config.optimizer.enable_top_down_decorrelation
                 && has_correlation(&new_plan)?)
         {
-            let rule = TopDownDecorrelation;
+            let rule = DecorrelateSubqueries;
             if has_sql_bindings {
                 new_plan = prune_inactive_sql_scopes(new_plan)?;
             }
@@ -220,7 +220,7 @@ fn has_sql_binding_metadata(plan: &LogicalPlan) -> Result<bool> {
 }
 
 fn is_bound_outer_ref(expr: &Expr) -> bool {
-    matches!(expr, Expr::BoundOuterReference(..))
+    matches!(expr, Expr::BoundOuterReferenceColumn(..))
 }
 
 fn prune_inactive_sql_scopes(plan: LogicalPlan) -> Result<LogicalPlan> {

@@ -1126,7 +1126,7 @@ impl TreeNodeRewriter for TypeCoercionRewriter<'_> {
             | Expr::GroupingSet(_)
             | Expr::Placeholder(_)
             | Expr::OuterReferenceColumn(_, _)
-            | Expr::BoundOuterReference(..)
+            | Expr::BoundOuterReferenceColumn(..)
             | Expr::Lambda(_)
             | Expr::LambdaVariable(_) => Ok(Transformed::no(expr)),
         }
