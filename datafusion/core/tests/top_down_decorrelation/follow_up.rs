@@ -9,7 +9,9 @@ use datafusion::arrow::array::{Float64Array, Int32Array, RecordBatch};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::error::ArrowError;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
+use datafusion::execution::SessionStateBuilder;
 use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
+use datafusion::optimizer::replace_distinct_aggregate::ReplaceDistinctWithAggregate;
 use datafusion::prelude::{SessionConfig, SessionContext};
 
 use super::{Row, assert_row_bag, compare_row_bags, dataframe_rows, query_rows};
@@ -348,9 +350,33 @@ async fn guarded_scalar_demand_preserves_results_and_runtime_errors() -> Result<
     assert_eq!(failure_kind(&error), Some(FailureKind::Cast), "{error}");
     let guarded_cast =
         guarded.replace("i.v FROM scalar_rows", "CAST(i.v AS INT) FROM text_rows");
-    assert_unsupported(
-        &query_rows(&ctx, &guarded_cast, &[]).await.unwrap_err(),
-        "conditionally evaluated scalar",
+    assert_row_bag(query_rows(&ctx, &guarded_cast, &[]).await?, &expected);
+    let demanded_cast = guarded_cast.replace("WHEN o.needed", "WHEN o.k = 99");
+    let error = query_rows(&ctx, &demanded_cast, &[]).await.unwrap_err();
+    assert_eq!(failure_kind(&error), Some(FailureKind::Cast), "{error}");
+    let unused = format!("SELECT id FROM ({demanded_cast}) q");
+    assert_row_bag(
+        query_rows(&ctx, &unused, &[]).await?,
+        &query_rows(&ctx, "SELECT id FROM demands", &[]).await?,
+    );
+    let constant_error = "SELECT CASE WHEN o.needed THEN (
+        SELECT 1::INT / 0::INT FROM text_rows i WHERE i.k = o.k
+    ) ELSE 99::INT END FROM demands o";
+    let skipped =
+        constant_error.replace("FROM demands o", "FROM demands o WHERE o.id = 2");
+    assert_row_bag(
+        query_rows(&ctx, &skipped, &[]).await?,
+        &[vec![99_i32.into()]],
+    );
+    let demanded =
+        constant_error.replace("FROM demands o", "FROM demands o WHERE o.id = 1");
+    let error = query_rows(&ctx, &demanded, &[]).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("divide by zero"),
+        "{error}"
     );
     let wrong_kind =
         DataFusionError::Plan("Scalar subquery returned more than one row".into());
@@ -414,7 +440,7 @@ async fn guarded_exists_only_evaluates_the_bound_cast() -> Result<()> {
             expected.push(vec![row[0].clone()]);
         }
     }
-    assert_row_bag(expected, &[vec![1_i32.into()], vec![6_i32.into()]]);
+    assert_row_bag(expected.clone(), &[vec![1_i32.into()], vec![6_i32.into()]]);
     let error = query_rows(&ctx, inner, &[99_i32.into()]).await.unwrap_err();
     assert_eq!(failure_kind(&error), Some(FailureKind::Cast), "{error}");
 
@@ -422,10 +448,66 @@ async fn guarded_exists_only_evaluates_the_bound_cast() -> Result<()> {
         "SELECT o.id FROM demands o WHERE CASE WHEN o.needed THEN EXISTS ({}) ELSE false END",
         inner.replace("$1", "o.k")
     );
-    assert_unsupported(
-        &query_rows(&ctx, &query, &[]).await.unwrap_err(),
-        "conditionally evaluated EXISTS",
+    let split = format!(
+        "SELECT o.id FROM (SELECT * FROM demands WHERE needed IS TRUE) o WHERE EXISTS ({})",
+        inner.replace("$1", "o.k")
     );
+    let split_control = split.replace(
+        "i.k = o.k AND CAST(i.v AS INT) > 0",
+        "CASE WHEN i.k = o.k THEN CAST(i.v AS INT) > 0 ELSE false END",
+    );
+    assert_row_bag(query_rows(&ctx, &split_control, &[]).await?, &expected);
+    let plans = query_rows(&ctx, &format!("EXPLAIN VERBOSE {query}"), &[]).await?;
+    let optimized = plans
+        .iter()
+        .find_map(|row| {
+            let plan = row[1].to_string();
+            (row[0] == ScalarValue::from("logical_plan after push_down_filter")
+                && plan.contains("MaterializedCte:"))
+            .then_some(plan)
+        })
+        .expect("the push-down phase includes the protected subquery");
+    let (_, matched) = optimized
+        .split_once("MaterializedCte: name=__df_exists_matched")
+        .expect("the binding join has a materialized result");
+    let (producer, residual) = matched
+        .split_once("Filter: CAST(i.v AS Int32)")
+        .expect("the cast is in the residual filter");
+    assert!(
+        producer.contains("Inner Join: i.k")
+            && !producer.contains("CAST(i.v")
+            && residual.contains("MaterializedCteScan: name=__df_exists_matched"),
+        "{optimized}"
+    );
+    let physical = plans
+        .iter()
+        .find(|row| row[0] == ScalarValue::from("physical_plan"))
+        .expect("the protected subquery has a physical plan")[1]
+        .to_string();
+    assert!(
+        physical.lines().collect::<Vec<_>>().windows(2).any(|pair| {
+            pair[0].contains("FilterExec: CAST(")
+                && pair[1].contains("MaterializedCteScanExec: name=__df_exists_matched")
+        }),
+        "{physical}"
+    );
+    let reduced = SessionContext::new_with_state(
+        SessionStateBuilder::new_from_existing(ctx.state())
+            .with_optimizer_rules(vec![Arc::new(ReplaceDistinctWithAggregate::new())])
+            .build(),
+    );
+    for ctx in [&ctx, &reduced] {
+        assert!(
+            ctx.state()
+                .config_options()
+                .optimizer
+                .enable_top_down_decorrelation
+        );
+        assert_row_bag(query_rows(ctx, &query, &[]).await?, &expected);
+        let demanded = query.replace("WHEN o.needed", "WHEN o.k = 99");
+        let error = query_rows(ctx, &demanded, &[]).await.unwrap_err();
+        assert_eq!(failure_kind(&error), Some(FailureKind::Cast), "{error}");
+    }
     Ok(())
 }
 

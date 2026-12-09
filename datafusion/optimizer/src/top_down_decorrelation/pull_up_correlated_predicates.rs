@@ -283,6 +283,7 @@ impl Rewriter {
             plan,
             inputs,
             outer_references,
+            ..
         } = match &lowered.node {
             PlanNode::Ordinary(plan) if ordinary_input_is_total(plan)? => {
                 return Ok(Some(IndependentRight {
@@ -290,7 +291,12 @@ impl Rewriter {
                     comparisons: vec![],
                 }));
             }
-            PlanNode::Operator(operator) => operator,
+            PlanNode::Operator(
+                operator @ Operator {
+                    evaluation_boundary: None,
+                    ..
+                },
+            ) => operator,
             _ => return Ok(None),
         };
         if !matches!(
@@ -367,6 +373,14 @@ impl Rewriter {
             comparisons,
         }))
     }
+}
+
+pub(super) fn is_binding_comparison(
+    expr: &Expr,
+    schema: &DFSchema,
+    outer_references: &OuterReferences,
+) -> bool {
+    pull_up_correlated_comparison(expr, schema, outer_references).is_some()
 }
 
 fn pull_up_correlated_comparison(
@@ -473,7 +487,7 @@ pub(super) fn case_guard_is_total(expr: &Expr, schema: &DFSchema) -> Result<bool
 }
 
 #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
-fn subquery_expr_is_total(expr: &Expr, schema: &DFSchema) -> bool {
+pub(super) fn subquery_expr_is_total(expr: &Expr, schema: &DFSchema) -> bool {
     match without_alias(expr) {
         Expr::BinaryExpr(BinaryExpr { left, op, right }) => match op {
             BinaryOperator::And | BinaryOperator::Or => {

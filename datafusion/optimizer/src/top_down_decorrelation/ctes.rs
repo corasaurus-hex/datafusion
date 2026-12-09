@@ -93,6 +93,7 @@ impl Lowerer {
                 plan: plan.clone(),
                 inputs: vec![body, continuation],
                 outer_references: BTreeMap::new(),
+                evaluation_boundary: None,
             }),
             free_bindings,
         })

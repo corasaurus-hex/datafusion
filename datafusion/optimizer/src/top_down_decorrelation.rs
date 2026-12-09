@@ -5,6 +5,7 @@
 mod ctes;
 mod grouping_sets;
 mod ordered;
+mod protected_evaluation;
 mod pull_up_correlated_predicates;
 mod quantified;
 mod scalar;
@@ -33,6 +34,7 @@ use datafusion_expr::{
 };
 
 use crate::analyzer::AnalyzerRule;
+use protected_evaluation::EvaluationBoundary;
 
 #[derive(Debug)]
 pub(crate) struct DecorrelateSubqueries;
@@ -143,6 +145,7 @@ struct Operator {
     plan: LogicalPlan,
     inputs: Vec<LoweredPlan>,
     outer_references: OuterReferences,
+    evaluation_boundary: Option<EvaluationBoundary>,
 }
 
 #[derive(Debug)]
@@ -151,6 +154,7 @@ struct DependentJoin {
     subquery: Box<LoweredPlan>,
     scope: ScopeId,
     consumer: DependentConsumer,
+    guard: Option<Box<SubqueryGuard>>,
     schema: DFSchemaRef,
 }
 
@@ -170,11 +174,10 @@ struct ScalarConsumer {
     output: Column,
     cardinality: ScalarCardinality,
     summarize: bool,
-    guard: Option<Box<ScalarGuard>>,
 }
 
 #[derive(Debug)]
-struct ScalarGuard {
+struct SubqueryGuard {
     predicate: Expr,
     column: Column,
     outer_references: OuterReferences,
@@ -268,24 +271,6 @@ impl LoweredPlan {
         }
     }
 
-    fn exists_join(
-        outer: Self,
-        subquery: Self,
-        scope: ScopeId,
-        mark: Column,
-    ) -> Result<Self> {
-        let schema =
-            outer.with_outputs([Field::new(&mark.name, DataType::Boolean, false)])?;
-        Ok(Self::dependent_join(
-            outer,
-            subquery,
-            scope,
-            DependentConsumer::Exists(mark),
-            schema,
-            Bindings::new(),
-        ))
-    }
-
     fn with_outputs(
         &self,
         fields: impl IntoIterator<Item = Field>,
@@ -305,6 +290,7 @@ impl LoweredPlan {
         subquery: Self,
         scope: ScopeId,
         consumer: DependentConsumer,
+        guard: Option<Box<SubqueryGuard>>,
         schema: DFSchemaRef,
         mut free_bindings: Bindings,
     ) -> Self {
@@ -321,6 +307,7 @@ impl LoweredPlan {
                 subquery: Box::new(subquery),
                 scope,
                 consumer,
+                guard,
                 schema,
             }),
             free_bindings,
@@ -429,8 +416,16 @@ impl Lowerer {
                 let guarded_arm = if conditional {
                     None
                 } else {
-                    guarded_scalar_arm(&expr)
+                    guarded_subquery_arm(&expr)
                 };
+                // A total EXISTS can still use the direct mark-join path.
+                if let Some((_, Expr::Exists(exists))) = guarded_arm
+                    && pull_up_correlated_predicates::subquery_body_is_total(
+                        &exists.subquery.subquery,
+                    )?
+                {
+                    return Ok(Transformed::no(expr));
+                }
                 let subquery_expr = guarded_arm.map_or(&expr, |(_, scalar)| scalar);
                 let subquery = match subquery_expr {
                     Expr::Exists(exists) => &exists.subquery,
@@ -457,7 +452,7 @@ impl Lowerer {
                 });
                 let inner = self.plan(body);
                 self.outer_scopes.pop();
-                let inner = inner?;
+                let mut inner = inner?;
                 if inner.is_ordinary() {
                     if !subquery.outer_ref_columns.is_empty() {
                         return plan_err!(
@@ -484,6 +479,9 @@ impl Lowerer {
                 }
                 if (conditional || guarded_arm.is_some())
                     && !pull_up_correlated_predicates::subquery_body_is_total(body)?
+                    && (guarded_arm.is_none()
+                        || inner.free_bindings.is_empty()
+                        || !inner.protect_fallible_evaluation()?)
                 {
                     return not_impl_err!(
                         "top-down decorrelation of a conditionally evaluated {consumer}"
@@ -491,20 +489,28 @@ impl Lowerer {
                 }
                 self.check_dependent_body(body, consumer, true)?;
                 let outer = inputs.remove(0);
-                let (join, replacement) = match subquery_expr {
+                let (dependent_consumer, replacement, output_field) = match subquery_expr
+                {
                     Expr::Exists(exists) => {
                         let mark = self.new_result_column(outer.schema(), "exists");
-                        let join = LoweredPlan::exists_join(
+                        let field = Field::new(&mark.name, DataType::Boolean, false);
+                        let value = Expr::Column(mark.clone());
+                        (
+                            DependentConsumer::Exists(mark),
+                            if exists.negated { value.not() } else { value },
+                            field,
+                        )
+                    }
+                    Expr::InSubquery(_) | Expr::SetComparison(_) => {
+                        let (join, replacement) = self.quantified_join(
+                            &expr,
                             outer,
                             inner,
                             scope.id,
-                            mark.clone(),
+                            conditional,
                         )?;
-                        let mark = Expr::Column(mark);
-                        (join, if exists.negated { mark.not() } else { mark })
-                    }
-                    Expr::InSubquery(_) | Expr::SetComparison(_) => {
-                        self.quantified_join(&expr, outer, inner, scope.id, conditional)?
+                        inputs.push(join);
+                        return Ok(Transformed::yes(replacement));
                     }
                     Expr::ScalarSubquery(_) => {
                         if subquery.subquery.schema().fields().len() != 1 {
@@ -531,95 +537,95 @@ impl Lowerer {
                         } else {
                             output_expr
                         };
-                        let mut guard_field = None;
-                        let mut guard_bindings = Bindings::new();
-                        let guard = if let Some((predicate, _)) = guarded_arm {
-                            if !pull_up_correlated_predicates::case_guard_is_total(
-                                predicate,
-                                outer.schema(),
-                            )? {
-                                return not_impl_err!(
-                                    "top-down decorrelation of a conditionally evaluated scalar subquery"
-                                );
-                            }
-                            let column = self.new_result_column(outer.schema(), "guard");
-                            let Expr::Case(case) = &expr else {
-                                unreachable!("guarded scalar is a CASE arm")
-                            };
-                            let then = &case.when_then_expr[0].1;
-                            let predicate = if then.nullable(outer.schema())?
-                                && !expr.nullable(outer.schema())?
-                            {
-                                // The predicate cannot observe the scalar. A
-                                // nullable arm in a non-null CASE is unreachable.
-                                lit(false)
-                            } else {
-                                predicate.clone()
-                            };
-                            let (_, field) = predicate.to_field(outer.schema())?;
-                            guard_field =
-                                Some(field.as_ref().clone().with_name(&column.name));
-                            let mut references = OuterReferences::new();
-                            predicate.apply(|expr| {
-                                if let Some(reference) = OuterReference::from_expr(expr) {
-                                    let (id, owner_field) = self.resolve(&reference)?;
-                                    guard_bindings.insert(id, owner_field);
-                                    references.insert(reference.key(), id);
-                                }
-                                Ok(TreeNodeRecursion::Continue)
-                            })?;
-                            Some(Box::new(ScalarGuard {
-                                predicate,
-                                column,
-                                outer_references: references,
-                            }))
-                        } else {
-                            None
-                        };
-                        let schema = outer.with_outputs(
-                            guard_field.into_iter().chain([output_field]),
-                        )?;
-                        let replacement = if let Some(guard) = &guard {
-                            let Expr::Case(mut case) = expr else {
-                                unreachable!("guarded scalar is a CASE arm")
-                            };
-                            let (when, then) = &mut case.when_then_expr[0];
-                            // CASE uses literal WHEN predicates to infer nullability.
-                            **when = if matches!(guard.predicate, Expr::Literal(..)) {
-                                guard.predicate.clone()
-                            } else {
-                                Expr::Column(guard.column.clone())
-                            };
-                            **then = std::mem::take(then.as_mut())
-                                .transform_down(|expr| {
-                                    Ok(if matches!(expr, Expr::ScalarSubquery(_)) {
-                                        Transformed::yes(replacement.clone())
-                                    } else {
-                                        Transformed::no(expr)
-                                    })
-                                })?
-                                .data;
-                            Expr::Case(case)
-                        } else {
-                            replacement
-                        };
-                        let join = LoweredPlan::dependent_join(
-                            outer,
-                            inner,
-                            scope.id,
+                        (
                             DependentConsumer::Scalar(ScalarConsumer {
                                 output,
                                 cardinality,
                                 summarize,
-                                guard,
                             }),
-                            schema,
-                            guard_bindings,
-                        );
-                        (join, replacement)
+                            replacement,
+                            output_field,
+                        )
                     }
                     _ => unreachable!("validated subquery consumer"),
                 };
+                let mut fields = vec![output_field];
+                let mut guard_bindings = Bindings::new();
+                let (guard, replacement) = if let Some((predicate, _)) = guarded_arm {
+                    if !pull_up_correlated_predicates::case_guard_is_total(
+                        predicate,
+                        outer.schema(),
+                    )? {
+                        return not_impl_err!(
+                            "top-down decorrelation of a conditionally evaluated {consumer}"
+                        );
+                    }
+                    let column = self.new_result_column(outer.schema(), "guard");
+                    let Expr::Case(mut arm) = expr.clone() else {
+                        unreachable!("a guarded subquery is a CASE arm")
+                    };
+                    let (when, then) = &mut arm.when_then_expr[0];
+                    let predicate = if then.nullable(outer.schema())?
+                        && !expr.nullable(outer.schema())?
+                    {
+                        // A nullable arm in a non-null CASE is unreachable when
+                        // the guard cannot refer to the subquery.
+                        lit(false)
+                    } else {
+                        predicate.clone()
+                    };
+                    let (_, field) = predicate.to_field(outer.schema())?;
+                    fields.insert(0, field.as_ref().clone().with_name(&column.name));
+                    let mut references = OuterReferences::new();
+                    predicate.apply(|expr| {
+                        if let Some(reference) = OuterReference::from_expr(expr) {
+                            let (id, owner_field) = self.resolve(&reference)?;
+                            guard_bindings.insert(id, owner_field);
+                            references.insert(reference.key(), id);
+                        }
+                        Ok(TreeNodeRecursion::Continue)
+                    })?;
+                    // CASE uses literal WHEN predicates to infer nullability.
+                    **when = if matches!(predicate, Expr::Literal(..)) {
+                        predicate.clone()
+                    } else {
+                        Expr::Column(column.clone())
+                    };
+                    **then = std::mem::take(then.as_mut())
+                        .transform_down(|expr| {
+                            Ok(
+                                if matches!(
+                                    expr,
+                                    Expr::ScalarSubquery(_) | Expr::Exists(_)
+                                ) {
+                                    Transformed::yes(replacement.clone())
+                                } else {
+                                    Transformed::no(expr)
+                                },
+                            )
+                        })?
+                        .data;
+                    (
+                        Some(Box::new(SubqueryGuard {
+                            predicate,
+                            column,
+                            outer_references: references,
+                        })),
+                        Expr::Case(arm),
+                    )
+                } else {
+                    (None, replacement)
+                };
+                let schema = outer.with_outputs(fields)?;
+                let join = LoweredPlan::dependent_join(
+                    outer,
+                    inner,
+                    scope.id,
+                    dependent_consumer,
+                    guard,
+                    schema,
+                    guard_bindings,
+                );
                 inputs.push(join);
                 Ok(Transformed::yes(replacement))
             })
@@ -670,6 +676,7 @@ impl Lowerer {
                     join: Box::new(join.clone()),
                     outer_references,
                 },
+                None,
                 Arc::clone(&join.schema),
                 used_bindings,
             ));
@@ -706,6 +713,7 @@ impl Lowerer {
                 plan: prepared,
                 inputs,
                 outer_references,
+                evaluation_boundary: None,
             }),
             free_bindings: used_bindings,
         })
@@ -808,6 +816,7 @@ impl Lowerer {
             inner,
             scope,
             DependentConsumer::Quantified(Box::new(comparison)),
+            None,
             schema,
             bindings,
         );
@@ -1020,7 +1029,7 @@ fn lateral_body(plan: &LogicalPlan) -> Option<(LogicalPlan, Option<&CorrelationS
     }
 }
 
-fn guarded_scalar_arm(expr: &Expr) -> Option<(&Expr, &Expr)> {
+fn guarded_subquery_arm(expr: &Expr) -> Option<(&Expr, &Expr)> {
     let Expr::Case(Case {
         expr: None,
         when_then_expr,
@@ -1037,7 +1046,7 @@ fn guarded_scalar_arm(expr: &Expr) -> Option<(&Expr, &Expr)> {
         scalar = match scalar {
             Expr::Cast(cast) => cast.expr.as_ref(),
             Expr::TryCast(cast) => cast.expr.as_ref(),
-            Expr::ScalarSubquery(_) => return Some((when, scalar)),
+            Expr::ScalarSubquery(_) | Expr::Exists(_) => return Some((when, scalar)),
             _ => return None,
         };
     }
@@ -1158,6 +1167,7 @@ impl Rewriter {
             plan,
             inputs,
             outer_references,
+            evaluation_boundary,
         } = operator;
         if matches!(
             plan,
@@ -1247,17 +1257,22 @@ impl Rewriter {
         {
             return not_impl_err!("top-down decorrelation through {}", plan.display());
         }
-        let inputs = inputs
+        let mut inputs = inputs
             .into_iter()
             .map(|input| self.rewrite(input, domain))
             .collect::<Result<Vec<_>>>()?;
         let mut expressions =
             replace_outer_references_in_plan_exprs(&plan, &outer_references, domain)?;
+        let matched_rows = evaluation_boundary
+            .map(|boundary| {
+                self.materialize_matched_rows(boundary, &mut inputs, &mut expressions)
+            })
+            .transpose()?;
         let mut output_columns = plan.schema().columns();
         let bindings = domain
             .into_iter()
             .flat_map(|domain| domain.columns.values());
-        match &plan {
+        let rewritten = match &plan {
             LogicalPlan::Projection(_) => {
                 for (expr, column) in expressions.iter_mut().zip(&output_columns) {
                     if expr.qualified_name()
@@ -1275,11 +1290,12 @@ impl Rewriter {
                 output_columns.extend(bindings.cloned());
                 let filter = plan.with_new_exprs(expressions, inputs)?;
                 if filter.schema().columns() == output_columns {
-                    return Ok(filter);
+                    Ok(filter)
+                } else {
+                    LogicalPlanBuilder::from(filter)
+                        .project(output_columns.into_iter().map(Expr::Column))?
+                        .build()
                 }
-                LogicalPlanBuilder::from(filter)
-                    .project(output_columns.into_iter().map(Expr::Column))?
-                    .build()
             }
             LogicalPlan::SubqueryAlias(alias) => {
                 let aliased = plan.with_new_exprs(expressions, inputs)?;
@@ -1295,6 +1311,10 @@ impl Rewriter {
                     .build()
             }
             _ => plan.with_new_exprs(expressions, inputs),
+        }?;
+        match matched_rows {
+            Some(matched_rows) => Ok(matched_rows.build(rewritten)?.into()),
+            None => Ok(rewritten),
         }
     }
 
@@ -1593,6 +1613,7 @@ impl Rewriter {
             subquery,
             scope,
             consumer,
+            guard,
             schema,
         } = join;
         let local_columns = outer.schema().columns();
@@ -1616,9 +1637,11 @@ impl Rewriter {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        if let Some(plan) = self.try_decorrelate_with_predicate_pull_up(
-            &left, &subquery, &left_keys, &consumer, &schema, domain,
-        )? {
+        if guard.is_none()
+            && let Some(plan) = self.try_decorrelate_with_predicate_pull_up(
+                &left, &subquery, &left_keys, &consumer, &schema, domain,
+            )?
+        {
             return Ok(plan);
         }
 
@@ -1631,10 +1654,8 @@ impl Rewriter {
             }
         }
 
-        let (left, guard_column) = match &consumer {
-            DependentConsumer::Scalar(ScalarConsumer {
-                guard: Some(guard), ..
-            }) => {
+        let (left, guard_column) = match guard {
+            Some(guard) => {
                 let predicate = replace_outer_references(
                     guard.predicate.clone(),
                     &guard.outer_references,
@@ -1644,9 +1665,9 @@ impl Rewriter {
                 let left = LogicalPlanBuilder::from(left)
                     .project(visible.chain([predicate.alias(&guard.column.name)]))?
                     .build()?;
-                (left, Some(guard.column.clone()))
+                (left, Some(guard.column))
             }
-            _ => (left, None),
+            None => (left, None),
         };
         let (left, probe_column) =
             if let DependentConsumer::Quantified(comparison) = &consumer {
@@ -1694,9 +1715,14 @@ impl Rewriter {
 
         let right = self.rewrite(*subquery, right_domain.as_ref())?;
         let continuation = match consumer {
-            DependentConsumer::Exists(mark) => {
-                self.attach_exists(left, right, left_keys, right_domain.as_ref(), mark)?
-            }
+            DependentConsumer::Exists(mark) => self.attach_exists(
+                left,
+                right,
+                left_keys,
+                right_domain.as_ref(),
+                mark,
+                guard_column,
+            )?,
             DependentConsumer::Quantified(comparison) => self.attach_quantified(
                 left,
                 right,
@@ -1707,9 +1733,14 @@ impl Rewriter {
                     .expect("quantified comparison has a materialized probe"),
                 *comparison,
             )?,
-            DependentConsumer::Scalar(scalar) => {
-                attach_scalar(left, right, left_keys, right_domain.as_ref(), scalar)?
-            }
+            DependentConsumer::Scalar(scalar) => attach_scalar(
+                left,
+                right,
+                left_keys,
+                right_domain.as_ref(),
+                scalar,
+                guard_column,
+            )?,
             DependentConsumer::Lateral {
                 join,
                 outer_references,
@@ -1753,6 +1784,7 @@ impl Rewriter {
         left_keys: Vec<Column>,
         right_domain: Option<&Domain>,
         mark: Column,
+        guard: Option<Column>,
     ) -> Result<LogicalPlan> {
         let right_alias = TableReference::bare(self.new_name("right"));
         let right_keys = right_domain
@@ -1770,9 +1802,12 @@ impl Rewriter {
         let right_keys = right_keys
             .map(|column| Column::new(Some(right_alias.clone()), &column.name))
             .collect::<Vec<_>>();
-        let filter = right_keys
+        let matched = right_keys
             .is_empty()
             .then(|| Expr::Column(Column::new(Some(right_alias.clone()), "matched")));
+        let guard = guard.map(|column| Expr::Column(column).is_true());
+        let filter =
+            datafusion_expr::utils::conjunction(matched.into_iter().chain(guard));
         let outer_columns = left.schema().columns();
         let joined = LogicalPlanBuilder::from(left).join_detailed(
             right,
@@ -1906,12 +1941,12 @@ fn attach_scalar(
     left_keys: Vec<Column>,
     right_domain: Option<&Domain>,
     scalar: ScalarConsumer,
+    guard: Option<Column>,
 ) -> Result<LogicalPlan> {
     let ScalarConsumer {
         output,
         cardinality,
         summarize,
-        guard,
     } = scalar;
     let right_keys = right_domain
         .into_iter()
@@ -1942,7 +1977,7 @@ fn attach_scalar(
             right,
             join_type,
             (left_keys, right_keys),
-            guard.map(|guard| Expr::Column(guard.column).is_true()),
+            guard.map(|guard| Expr::Column(guard).is_true()),
             NullEquality::NullEqualsNull,
         )?
         .build()

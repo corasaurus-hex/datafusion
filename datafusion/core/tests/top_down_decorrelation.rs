@@ -795,7 +795,9 @@ async fn unsupported_correlation_fails_with_skip_failed_rules() -> Result<()> {
     let error = query_rows(
         &ctx,
         "SELECT CASE WHEN o.g = 999
-                     THEN (SELECT 1 / (i.p - i.p) FROM leaf_rows i WHERE i.g = o.g)
+                     THEN CASE WHEN o.g > 0 THEN (
+                         SELECT i.p FROM leaf_rows i WHERE i.g = o.g
+                     ) END
                 END FROM outer_rows o",
         &[],
     )

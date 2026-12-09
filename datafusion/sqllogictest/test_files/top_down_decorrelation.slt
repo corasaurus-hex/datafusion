@@ -114,12 +114,14 @@ query error top-down decorrelation of a volatile EXISTS subquery
 SELECT o.g FROM outer_rows o
 WHERE EXISTS (SELECT 1 FROM leaf_rows i WHERE i.g = o.g AND random() > 0.5);
 
-query error top-down decorrelation of a conditionally evaluated EXISTS
+query B
 SELECT CASE WHEN false THEN EXISTS (
     SELECT 1 FROM (VALUES (1)) i(k)
     WHERE i.k = o.k AND 1 / (o.k - o.k) > 0
 ) ELSE false END AS result
 FROM (VALUES (1)) o(k);
+----
+false
 
 query error top-down decorrelation of a conditionally evaluated EXISTS
 SELECT false AND EXISTS (
@@ -937,9 +939,61 @@ SELECT CASE WHEN o.k < 4 THEN CASE WHEN o.k > 0 THEN (
     SELECT i.v FROM scalar_rows i WHERE i.k = o.k
 ) END END FROM scalar_keys o;
 
-query error top-down decorrelation of a conditionally evaluated scalar subquery
+query I
 SELECT CASE WHEN o.k = 0 THEN (SELECT 1 / (i.v - i.v) FROM scalar_rows i WHERE i.k = o.k) END
 FROM (SELECT k FROM scalar_keys WHERE k = 1) o;
+----
+NULL
+NULL
+
+statement ok
+CREATE TABLE protected_text_rows(g INT, p INT, v VARCHAR) AS
+VALUES (1, 10, '11'), (2, 10, '22'), (3, 10, 'bad');
+
+query III rowsort
+SELECT o.g, x.p, x.v FROM scalar_ancestors o CROSS JOIN LATERAL (
+    SELECT m.p, CASE WHEN o.g < 3 AND m.p = 10 THEN (
+        SELECT CAST(i.v AS INT)
+        FROM protected_text_rows i
+        WHERE i.g = o.g AND i.p = m.p
+    ) ELSE 99 END AS v
+    FROM scalar_parents m
+) x;
+----
+1 10 11
+1 20 99
+2 10 22
+2 20 99
+3 10 99
+3 20 99
+
+query IB rowsort
+SELECT o.k, CASE WHEN o.k < 3 THEN EXISTS (
+    SELECT 1 FROM protected_text_rows i
+    WHERE i.g = o.k AND CAST(i.v AS INT) > 0
+) ELSE false END
+FROM scalar_keys o WHERE o.k IS NOT NULL;
+----
+1 true
+1 true
+2 true
+3 false
+4 false
+5 false
+
+query error top-down decorrelation of a conditionally evaluated EXISTS
+SELECT CASE WHEN o.k = 1 THEN EXISTS (
+    SELECT 1 FROM protected_text_rows i
+    WHERE o.k IS NOT NULL AND CAST(i.v AS INT) > 0 AND i.g = o.k
+) ELSE false END
+FROM scalar_keys o;
+
+query error top-down decorrelation of a conditionally evaluated scalar subquery
+SELECT CASE WHEN o.k = 1 THEN (
+    SELECT CAST(i.v AS INT) FROM protected_text_rows i
+    WHERE EXISTS (SELECT 1 FROM scalar_rows s WHERE s.k = i.g)
+) END
+FROM scalar_keys o;
 
 statement ok
 CREATE TABLE quantified_probes(id INT NOT NULL, k INT, cohort INT NOT NULL, v INT NOT NULL);
