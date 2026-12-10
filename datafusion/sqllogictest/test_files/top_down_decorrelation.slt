@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+# Ordinary correlation equality never matches NULL keys. Each matching outer
+# occurrence survives, regardless of the matching inner multiplicity.
+query II rowsort
+SELECT o.k, o.payload
+FROM (VALUES (1, 10), (1, 10), (1, 20), (2, 30), (NULL, 40)) AS o(k, payload)
+WHERE EXISTS (SELECT 1 FROM (VALUES (1), (1), (NULL)) AS i(k) WHERE i.k = o.k);
+----
+1 10
+1 10
+1 20
+
+# An empty correlated static aggregate returns COUNT zero and SUM NULL.
+query III rowsort
+SELECT o.k,
+       (SELECT COUNT(*) FROM (VALUES (1, 5), (1, 5), (NULL, 9)) AS i(k, v) WHERE i.k = o.k),
+       (SELECT SUM(i.v) FROM (VALUES (1, 5), (1, 5), (NULL, 9)) AS i(k, v) WHERE i.k = o.k)
+FROM (VALUES (1), (1), (2), (NULL)) AS o(k);
+----
+1 2 10
+1 2 10
+2 0 NULL
+NULL 0 NULL
+
+# Generated seed 5 shrinks to this witness when INTERSECT ALL caps a
+# matching row's multiplicity at one.
+query I rowsort
+SELECT c0 FROM (VALUES (CAST(1 AS BIGINT)), (CAST(1 AS BIGINT))) AS l(c0)
+INTERSECT ALL
+SELECT c0 FROM (VALUES (CAST(1 AS BIGINT)), (CAST(1 AS BIGINT))) AS r(c0);
+----
+1
+1
