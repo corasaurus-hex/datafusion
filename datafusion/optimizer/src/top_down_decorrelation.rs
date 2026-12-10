@@ -55,12 +55,14 @@ impl AnalyzerRule for ObserveBindings {
         "top_down_decorrelation_analysis"
     }
 
-    fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
+    fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
         let pruned = consumer::prune_unused_exists_payloads(plan.clone())?;
         let analysis = BindingIndex::build_with_sql(&pruned, &plan)?;
         log::debug!("{analysis:?}");
-        let result =
-            demand::lower_guarded_dependents(frontier::rewrite(pruned, &analysis)?)?;
+        let time_zone = config.execution.time_zone.as_ref().map(|tz| tz.as_str());
+        let result = demand::lower_guarded_dependents(frontier::rewrite(
+            pruned, &analysis, time_zone,
+        )?)?;
         OutputMap::checked(
             plan.schema(),
             result.schema(),

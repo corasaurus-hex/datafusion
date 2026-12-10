@@ -64,6 +64,10 @@ pub mod planner;
 #[cfg(feature = "proto")]
 mod proto;
 pub mod registry;
+#[doc(hidden)]
+pub mod row_number;
+#[doc(hidden)]
+pub mod set_operation;
 pub mod simplify;
 pub mod sort_properties {
     pub use datafusion_expr_common::sort_properties::*;

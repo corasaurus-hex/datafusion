@@ -14,6 +14,8 @@ mod frontier;
 mod live_inner;
 #[path = "top_down_decorrelation/oracle.rs"]
 mod oracle;
+#[path = "top_down_decorrelation/sets.rs"]
+mod sets;
 
 use arrow::array::{Array, BooleanArray, Int64Array};
 use arrow::datatypes::DataType;

@@ -4317,3 +4317,66 @@ async fn roundtrip_range_partitioning_desc_nulls_last() -> Result<()> {
     assert_eq!(format!("{plan:?}"), format!("{logical_round_trip:?}"));
     Ok(())
 }
+
+#[tokio::test]
+async fn set_all_preserves_raw_intent_and_optimized_comparison_keys() -> Result<()> {
+    use datafusion::arrow::array::Float64Array;
+    use datafusion::dataframe::DataFrame;
+
+    let a = f64::from_bits(0x7ff8_0000_0000_0001);
+    let b = f64::from_bits(0x7ff8_0000_0000_0002);
+    let values = |rows: Vec<Option<f64>>| {
+        LogicalPlanBuilder::values(
+            rows.into_iter()
+                .map(|value| vec![Expr::Literal(ScalarValue::Float64(value), None)])
+                .collect(),
+        )?
+        .build()
+    };
+    let ctx = SessionContext::new();
+    let left = values(vec![
+        Some(-0.0),
+        Some(-0.0),
+        Some(a),
+        Some(a),
+        Some(b),
+        None,
+        None,
+    ])?;
+    let right = values(vec![Some(0.0), Some(a), None])?;
+    for (raw, mut expected) in [
+        (
+            LogicalPlanBuilder::intersect(left.clone(), right.clone(), true)?,
+            vec![Some((-0.0_f64).to_bits()), Some(a.to_bits()), None],
+        ),
+        (
+            LogicalPlanBuilder::except(left, right, true)?,
+            vec![
+                Some((-0.0_f64).to_bits()),
+                Some(a.to_bits()),
+                Some(b.to_bits()),
+                None,
+            ],
+        ),
+    ] {
+        let optimized = ctx.state().optimize(&raw)?;
+        expected.sort();
+        for plan in [raw, optimized] {
+            let bytes = logical_plan_to_bytes(&plan)?;
+            let restored = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+            assert_eq!(restored.schema(), plan.schema());
+            let mut actual = Vec::new();
+            for batch in DataFrame::new(ctx.state(), restored).collect().await? {
+                let array = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap();
+                actual.extend(array.iter().map(|value| value.map(f64::to_bits)));
+            }
+            actual.sort();
+            assert_eq!(actual, expected);
+        }
+    }
+    Ok(())
+}

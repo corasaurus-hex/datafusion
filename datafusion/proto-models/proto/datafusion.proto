@@ -53,7 +53,21 @@ message LogicalPlanNode {
     MaterializedCteNode materialized_cte = 36;
     MaterializedCteScanNode materialized_cte_scan = 37;
     ScalarOccurrenceNode scalar_occurrence = 38;
+    SetOperationNode set_operation = 39;
   }
+}
+
+message SetOperationNode {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    INTERSECT_ALL = 1;
+    INTERSECT_ALL_WITH_REQUIRED_FIELDS = 2;
+    EXCEPT_ALL = 3;
+  }
+
+  LogicalPlanNode left = 1;
+  LogicalPlanNode right = 2;
+  Kind kind = 3;
 }
 
 message LogicalExtensionNode {

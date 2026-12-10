@@ -493,6 +493,29 @@ ORDER BY o.k, g.is_total;
 RESET datafusion.optimizer.enable_top_down_decorrelation;
 ```
 
+A correlated set operation compares rows within each outer binding. Here,
+`EXCEPT ALL` removes one left row for each right row with the same value.
+The two outer rows with key `1` each receive a remaining copy of `7`.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.id, s.v
+FROM (VALUES (10, 1), (20, 1), (30, 2)) AS o(id, k)
+CROSS JOIN LATERAL (
+  SELECT l.v
+  FROM (VALUES (1, 7), (1, 7), (2, 9), (2, 9)) AS l(k, v)
+  WHERE l.k = o.k
+  EXCEPT ALL
+  SELECT r.v
+  FROM (VALUES (1, 7), (2, 9)) AS r(k, v)
+  WHERE r.k = o.k
+) AS s
+ORDER BY o.id;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
 ### Non-correlated subqueries
 
 In a **non-correlated** subquery, the inner query _doesn't_ depend on the outer

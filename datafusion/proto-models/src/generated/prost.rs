@@ -5,7 +5,7 @@
 pub struct LogicalPlanNode {
     #[prost(
         oneof = "logical_plan_node::LogicalPlanType",
-        tags = "1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38"
+        tags = "1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39"
     )]
     pub logical_plan_type: ::core::option::Option<logical_plan_node::LogicalPlanType>,
 }
@@ -87,6 +87,66 @@ pub mod logical_plan_node {
         MaterializedCteScan(super::MaterializedCteScanNode),
         #[prost(message, tag = "38")]
         ScalarOccurrence(::prost::alloc::boxed::Box<super::ScalarOccurrenceNode>),
+        #[prost(message, tag = "39")]
+        SetOperation(::prost::alloc::boxed::Box<super::SetOperationNode>),
+    }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SetOperationNode {
+    #[prost(message, optional, boxed, tag = "1")]
+    pub left: ::core::option::Option<::prost::alloc::boxed::Box<LogicalPlanNode>>,
+    #[prost(message, optional, boxed, tag = "2")]
+    pub right: ::core::option::Option<::prost::alloc::boxed::Box<LogicalPlanNode>>,
+    #[prost(enumeration = "set_operation_node::Kind", tag = "3")]
+    pub kind: i32,
+}
+/// Nested message and enum types in `SetOperationNode`.
+pub mod set_operation_node {
+    #[derive(
+        Clone,
+        Copy,
+        Debug,
+        PartialEq,
+        Eq,
+        Hash,
+        PartialOrd,
+        Ord,
+        ::prost::Enumeration
+    )]
+    #[repr(i32)]
+    pub enum Kind {
+        Unspecified = 0,
+        IntersectAll = 1,
+        IntersectAllWithRequiredFields = 2,
+        ExceptAll = 3,
+    }
+    impl Kind {
+        /// String value of the enum field names used in the ProtoBuf definition.
+        ///
+        /// The values are not transformed in any way and thus are considered stable
+        /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+        pub fn as_str_name(&self) -> &'static str {
+            match self {
+                Self::Unspecified => "KIND_UNSPECIFIED",
+                Self::IntersectAll => "INTERSECT_ALL",
+                Self::IntersectAllWithRequiredFields => {
+                    "INTERSECT_ALL_WITH_REQUIRED_FIELDS"
+                }
+                Self::ExceptAll => "EXCEPT_ALL",
+            }
+        }
+        /// Creates an enum from field names used in the ProtoBuf definition.
+        pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+            match value {
+                "KIND_UNSPECIFIED" => Some(Self::Unspecified),
+                "INTERSECT_ALL" => Some(Self::IntersectAll),
+                "INTERSECT_ALL_WITH_REQUIRED_FIELDS" => {
+                    Some(Self::IntersectAllWithRequiredFields)
+                }
+                "EXCEPT_ALL" => Some(Self::ExceptAll),
+                _ => None,
+            }
+        }
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]

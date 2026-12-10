@@ -815,6 +815,12 @@ FROM table2
 the left input that do not appear in the right input. Both support `ALL` and
 `DISTINCT`.
 
+For each row value, `INTERSECT ALL` returns the smaller of its two input
+counts. `EXCEPT ALL` subtracts its right input count from its left input count,
+with a minimum of zero. If a row appears twice on the left and once on the
+right, each of these operations returns it once. Matching rows can contain
+`NULL` in the same positions.
+
 ```sql
 SELECT a FROM table1
 INTERSECT

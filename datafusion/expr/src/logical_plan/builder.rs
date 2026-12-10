@@ -1653,6 +1653,16 @@ impl LogicalPlanBuilder {
         join_type: JoinType,
         is_all: bool,
     ) -> Result<LogicalPlan> {
+        if is_all {
+            use crate::set_operation::{SetOperation, SetOperationKind};
+
+            let kind = if join_type == JoinType::LeftSemi {
+                SetOperationKind::IntersectAll
+            } else {
+                SetOperationKind::ExceptAll
+            };
+            return SetOperation::plan(left_plan, right_plan, kind);
+        }
         let left_len = left_plan.schema().fields().len();
         let right_len = right_plan.schema().fields().len();
 
@@ -1671,23 +1681,9 @@ impl LogicalPlanBuilder {
         let left_plan = left_builder.build()?;
         let right_plan = right_builder.build()?;
 
-        let join_keys = left_plan
-            .schema()
-            .fields()
-            .iter()
-            .zip(right_plan.schema().fields().iter())
-            .map(|(left_field, right_field)| {
-                (
-                    (Column::from_name(left_field.name())),
-                    (Column::from_name(right_field.name())),
-                )
-            })
-            .unzip();
-        let mut left_builder = LogicalPlanBuilder::from(left_plan);
-        if !is_all {
-            left_builder = left_builder.distinct()?;
-        }
-        left_builder
+        let join_keys = (left_plan.schema().columns(), right_plan.schema().columns());
+        LogicalPlanBuilder::from(left_plan)
+            .distinct()?
             .join_detailed(
                 right_plan,
                 join_type,

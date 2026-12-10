@@ -4,6 +4,7 @@
 
 //! Serde code to convert from protocol buffers to Rust data structures.
 
+use datafusion_expr::set_operation::{NORMALIZE_SET_KEY, normalize_set_key_udf};
 use std::sync::Arc;
 
 use arrow::array::RecordBatch;
@@ -245,6 +246,7 @@ pub fn parse_physical_expr_with_converter(
                 return_field_metadata,
             } = e;
             let udf = match fun_definition {
+                None if name == NORMALIZE_SET_KEY => normalize_set_key_udf(),
                 Some(buf) => ctx.codec().try_decode_udf(name, buf)?,
                 None => ctx
                     .task_ctx()

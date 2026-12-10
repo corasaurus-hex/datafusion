@@ -2022,43 +2022,81 @@ async fn self_referential_except() -> Result<()> {
 }
 
 #[tokio::test]
-async fn self_referential_intersect_all() -> Result<()> {
-    // Test INTERSECT ALL with the same table on both sides
-    // INTERSECT ALL preserves duplicates and does not include DISTINCT
-    // Uses **LeftSemi** join (returns rows from left that exist in right)
-    // The requalification ensures no duplicate field name errors
-    assert_expected_plan(
-        "SELECT a FROM data WHERE a > 0 INTERSECT ALL SELECT a FROM data WHERE a < 5",
-        "LeftSemi Join: left.a = right.a\
-        \n  SubqueryAlias: left\
-        \n    Filter: data.a > Int64(0)\
-        \n      TableScan: data projection=[a], partial_filters=[data.a > Int64(0)]\
-        \n  SubqueryAlias: right\
-        \n    Filter: data.a < Int64(5)\
-        \n      TableScan: data projection=[a], partial_filters=[data.a < Int64(5)]",
-        true,
-    )
-    .await
-}
+async fn self_referential_set_all_keeps_multiplicities_in_raw_and_optimized_plans()
+-> Result<()> {
+    use datafusion::arrow::array::{Float64Array, RecordBatch};
 
-#[tokio::test]
-async fn self_referential_except_all() -> Result<()> {
-    // Test EXCEPT ALL with the same table on both sides
-    // EXCEPT ALL preserves duplicates and does not include DISTINCT
-    // Uses **LeftAnti** join (returns rows from left that don't exist in right)
-    // The requalification ensures no duplicate field name errors
-    assert_expected_plan(
-        "SELECT a FROM data WHERE a > 0 EXCEPT ALL SELECT a FROM data WHERE a < 5",
-        "LeftAnti Join: left.a = right.a\
-        \n  SubqueryAlias: left\
-        \n    Filter: data.a > Int64(0)\
-        \n      TableScan: data projection=[a], partial_filters=[data.a > Int64(0)]\
-        \n  SubqueryAlias: right\
-        \n    Filter: data.a < Int64(5)\
-        \n      TableScan: data projection=[a], partial_filters=[data.a < Int64(5)]",
-        true,
-    )
-    .await
+    let ctx = SessionContext::new();
+    let a = f64::from_bits(0x7ff8_0000_0000_0001);
+    let b = f64::from_bits(0x7ff8_0000_0000_0002);
+    let rows = Float64Array::from(vec![
+        Some(-0.0),
+        Some(-0.0),
+        Some(0.0),
+        Some(a),
+        Some(a),
+        Some(b),
+        None,
+        None,
+    ]);
+    let is_right = datafusion::arrow::array::BooleanArray::from(vec![
+        false, false, true, false, true, false, false, true,
+    ]);
+    let batch = RecordBatch::try_from_iter([
+        ("v", Arc::new(rows) as ArrayRef),
+        ("is_right", Arc::new(is_right) as ArrayRef),
+    ])?;
+    ctx.register_batch("data", batch)?;
+    for (op, expected_op, expected) in [
+        (
+            "INTERSECT ALL",
+            substrait::proto::set_rel::SetOp::IntersectionMultisetAll,
+            vec![Some((-0.0_f64).to_bits()), Some(a.to_bits()), None],
+        ),
+        (
+            "EXCEPT ALL",
+            substrait::proto::set_rel::SetOp::MinusPrimaryAll,
+            vec![Some((-0.0_f64).to_bits()), Some(b.to_bits())],
+        ),
+    ] {
+        let sql = format!(
+            "SELECT v FROM data WHERE NOT is_right {op} SELECT v FROM data WHERE is_right"
+        );
+        let frame = ctx.sql(&sql).await?;
+        for (raw, plan) in [
+            (true, frame.clone().into_unoptimized_plan()),
+            (false, frame.into_optimized_plan()?),
+        ] {
+            let encoded = to_substrait_plan(&plan, &ctx.state())?;
+            if raw {
+                let [root] = encoded.relations.as_slice() else {
+                    panic!("expected one relation")
+                };
+                let Some(plan_rel::RelType::Root(root)) = &root.rel_type else {
+                    panic!("expected a root relation")
+                };
+                assert!(
+                    matches!(root.input.as_ref().and_then(|input| input.rel_type.as_ref()),
+                    Some(RelType::Set(set)) if set.op() == expected_op)
+                );
+            }
+            let parsed = from_substrait_plan(&ctx.state(), &encoded).await?;
+            let mut actual = Vec::new();
+            for batch in DataFrame::new(ctx.state(), parsed).collect().await? {
+                let array = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap();
+                actual.extend(array.iter().map(|value| value.map(f64::to_bits)));
+            }
+            let mut expected = expected.clone();
+            actual.sort();
+            expected.sort();
+            assert_eq!(actual, expected, "{op}, raw={raw}");
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]

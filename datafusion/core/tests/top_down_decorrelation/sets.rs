@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+use super::*;
+use arrow::array::{ArrayRef, Float64Array, RecordBatch, StringArray};
+
+#[tokio::test]
+async fn dataframe_set_all_uses_float_equality_and_keeps_left_payload() -> DFResult<()> {
+    let a = f64::from_bits(0x7ff8_0000_0000_0001);
+    let b = f64::from_bits(0x7ff8_0000_0000_0002);
+    let batch = |name: &str, values: Vec<Option<f64>>, groups: Vec<&str>| {
+        RecordBatch::try_from_iter([
+            (name, Arc::new(Float64Array::from(values)) as ArrayRef),
+            ("g", Arc::new(StringArray::from(groups)) as ArrayRef),
+        ])
+    };
+
+    for enabled in [false, true] {
+        let mut config = SessionConfig::new().with_target_partitions(4);
+        config.options_mut().optimizer.enable_top_down_decorrelation = enabled;
+        let ctx = SessionContext::new_with_config(config);
+        let left = ctx.read_batch(batch(
+            "v",
+            vec![
+                Some(-0.0),
+                Some(-0.0),
+                Some(0.0),
+                Some(a),
+                Some(a),
+                Some(b),
+                None,
+                None,
+                Some(0.0),
+            ],
+            vec!["x", "x", "y", "x", "x", "x", "x", "x", "z"],
+        )?)?;
+        let right = ctx.read_batch(batch(
+            "w",
+            vec![Some(0.0), Some(a), Some(b), None, Some(-0.0), Some(-0.0)],
+            vec!["x", "x", "y", "x", "y", "y"],
+        )?)?;
+        for (df, mut expected) in [
+            (
+                left.clone().intersect(right.clone())?,
+                vec![
+                    (Some((-0.0_f64).to_bits()), "x"),
+                    (Some(0), "y"),
+                    (Some(a.to_bits()), "x"),
+                    (None, "x"),
+                ],
+            ),
+            (
+                left.except(right)?,
+                vec![
+                    (Some((-0.0_f64).to_bits()), "x"),
+                    (Some(a.to_bits()), "x"),
+                    (Some(b.to_bits()), "x"),
+                    (None, "x"),
+                    (Some(0), "z"),
+                ],
+            ),
+        ] {
+            assert_eq!(df.schema().field(0).name(), "v");
+            let mut actual = Vec::new();
+            for batch in df.collect().await? {
+                let floats = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap();
+                let groups = batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                actual.extend(floats.iter().zip(groups.iter()).map(|(value, group)| {
+                    (value.map(f64::to_bits), group.unwrap().to_owned())
+                }));
+            }
+            actual.sort();
+            expected.sort();
+            assert_eq!(
+                actual,
+                expected
+                    .into_iter()
+                    .map(|(v, g)| (v, g.to_owned()))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn lateral_distinct_keeps_one_row_per_binding_from_bounded_tables() -> DFResult<()>
+{
+    let mut config = SessionConfig::new();
+    config.options_mut().optimizer.enable_top_down_decorrelation = true;
+    let ctx = SessionContext::new_with_config(config);
+    for ddl in [
+        "CREATE TABLE po (k INT)",
+        "INSERT INTO po VALUES (0), (5)",
+        "CREATE TABLE pb (x INT, y INT)",
+        "INSERT INTO pb VALUES (1, 1), (1, 2), (2, 3)",
+    ] {
+        ctx.sql(ddl).await?.collect().await?;
+    }
+    let frame = ctx
+        .sql(
+            "SELECT po.k, s.x FROM po, LATERAL
+         (SELECT DISTINCT pb.x FROM pb WHERE pb.y > po.k) AS s
+         ORDER BY po.k, s.x",
+        )
+        .await?;
+    let raw = frame.logical_plan();
+    let state = ctx.state();
+    let analyzed = state.analyzer().execute_and_check(
+        raw.clone(),
+        state.config_options(),
+        |_, _| {},
+    )?;
+    assert!(analyzed.exists(|plan| Ok(matches!(plan, LogicalPlan::MaterializedCte(_))))?);
+    datafusion::assert_batches_eq!(
+        &[
+            "+---+---+",
+            "| k | x |",
+            "+---+---+",
+            "| 0 | 1 |",
+            "| 0 | 2 |",
+            "+---+---+",
+        ],
+        &frame.collect().await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn set_all_keeps_correlated_membership_consumers_in_both_modes() -> DFResult<()> {
+    for enabled in [false, true] {
+        let mut config = SessionConfig::new();
+        config.options_mut().optimizer.enable_top_down_decorrelation = enabled;
+        let ctx = SessionContext::new_with_config(config);
+        let subquery = |op| {
+            let left = if op == "INTERSECT" {
+                "(1), (1), (2)"
+            } else {
+                "(1), (2)"
+            };
+            format!(
+                "SELECT i.k FROM (VALUES {left}) i(k) WHERE i.k = o.k {op} ALL SELECT 1"
+            )
+        };
+        let outer = "(VALUES (1), (2)) o(k)";
+        for (query, expected) in [
+            (
+                format!(
+                    "SELECT k FROM {outer} WHERE EXISTS ({})",
+                    subquery("INTERSECT")
+                ),
+                "1",
+            ),
+            (
+                format!(
+                    "SELECT k FROM {outer} WHERE EXISTS ({})",
+                    subquery("EXCEPT")
+                ),
+                "2",
+            ),
+            (
+                format!(
+                    "SELECT k FROM {outer} WHERE k IN ({})",
+                    subquery("INTERSECT")
+                ),
+                "1",
+            ),
+        ] {
+            let batches = ctx.sql(&query).await?.collect().await?;
+            datafusion::assert_batches_eq!(
+                &[
+                    "+---+",
+                    "| k |",
+                    "+---+",
+                    &format!("| {expected} |"),
+                    "+---+"
+                ],
+                &batches
+            );
+        }
+        let batches = ctx.sql(&format!(
+            "SELECT k, (SELECT 1 WHERE o.k = 1 INTERSECT ALL SELECT 1) AS x FROM {outer} ORDER BY k"
+        )).await?.collect().await?;
+        datafusion::assert_batches_eq!(
+            &[
+                "+---+---+",
+                "| k | x |",
+                "+---+---+",
+                "| 1 | 1 |",
+                "| 2 |   |",
+                "+---+---+"
+            ],
+            &batches
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn set_all_uniqueness_follows_only_the_compared_output_slots() -> DFResult<()> {
+    for enabled in [false, true] {
+        let mut config = SessionConfig::new();
+        config.options_mut().optimizer.enable_top_down_decorrelation = enabled;
+        let ctx = SessionContext::new_with_config(config);
+        for (keys, exclude) in [("i.k", "1"), ("i.p, i.k", "10, 1")] {
+            let batches = ctx
+                .sql(&format!(
+                    "SELECT o.k FROM (VALUES (1), (2)) o(k) WHERE EXISTS (
+                    SELECT {keys} FROM (VALUES (1, 10), (2, 20)) i(k, p) WHERE i.k = o.k
+                    EXCEPT ALL SELECT {exclude}
+                )"
+                ))
+                .await?
+                .collect()
+                .await?;
+            datafusion::assert_batches_eq!(
+                &["+---+", "| k |", "+---+", "| 2 |", "+---+"],
+                &batches
+            );
+        }
+        let result = ctx
+            .sql(
+                "SELECT o.k FROM (VALUES (1), (2)) o(k) WHERE EXISTS (
+                SELECT i.k FROM (VALUES (1, 10), (1, 20), (2, 30)) i(k, p) WHERE i.k = o.k
+                EXCEPT ALL SELECT 1
+            ) ORDER BY o.k",
+            )
+            .await?
+            .collect()
+            .await;
+        if enabled {
+            datafusion::assert_batches_eq!(
+                &["+---+", "| k |", "+---+", "| 1 |", "| 2 |", "+---+"],
+                &result?
+            );
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("requires per-binding set planning"),
+                "{error}"
+            );
+        }
+    }
+    Ok(())
+}

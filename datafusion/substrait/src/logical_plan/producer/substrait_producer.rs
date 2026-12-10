@@ -25,6 +25,7 @@ use datafusion::logical_expr::expr::{
     Alias, Exists, InList, InSubquery, Lambda, LambdaVariable, Placeholder,
     SetComparison, WindowFunction,
 };
+use datafusion::logical_expr::set_operation::SetOperation;
 use datafusion::logical_expr::{
     Aggregate, Between, BinaryExpr, Case, Cast, Distinct, EmptyRelation, Expr, Extension,
     Filter, Join, Like, Limit, LogicalPlan, Projection, Repartition, Sort, SubqueryAlias,
@@ -518,6 +519,7 @@ pub trait SubstraitProducer: Send + Sync + Sized {
 pub struct DefaultSubstraitProducer<'a> {
     extensions: Extensions,
     serializer_registry: &'a dyn SerializerRegistry,
+    time_zone: Option<&'a str>,
     lambda_producer: DefaultSubstraitLambdaProducer,
     outer_schemas: Vec<DFSchemaRef>,
 }
@@ -527,6 +529,12 @@ impl<'a> DefaultSubstraitProducer<'a> {
         DefaultSubstraitProducer {
             extensions: Extensions::default(),
             serializer_registry: state.serializer_registry().as_ref(),
+            time_zone: state
+                .config_options()
+                .execution
+                .time_zone
+                .as_ref()
+                .map(|tz| tz.as_str()),
             lambda_producer: DefaultSubstraitLambdaProducer::new(),
             outer_schemas: Vec::new(),
         }
@@ -550,6 +558,9 @@ impl SubstraitProducer for DefaultSubstraitProducer<'_> {
         &mut self,
         plan: &Extension,
     ) -> datafusion::common::Result<Box<Rel>> {
+        if let Some(set) = plan.node.as_any().downcast_ref::<SetOperation>() {
+            return super::rel::from_set_operation(self, set, self.time_zone);
+        }
         let extension_bytes = self
             .serializer_registry
             .serialize_logical_plan(plan.node.as_ref())?;

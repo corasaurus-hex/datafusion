@@ -13,6 +13,7 @@ use datafusion::common::{
     DFSchema, DataFusionError, ScalarValue, not_impl_err, plan_err, substrait_err,
 };
 use datafusion::execution::FunctionRegistry;
+use datafusion::logical_expr::set_operation::{NORMALIZE_SET_KEY, normalize_set_key_udf};
 use datafusion::logical_expr::{
     Between, BinaryExpr, Expr, ExprSchemable, Like, Operator, expr,
 };
@@ -39,6 +40,13 @@ pub async fn from_scalar_function(
     let fn_name = substrait_fun_name(fn_signature);
     let mut args =
         from_substrait_func_args(consumer, &f.arguments, input_schema, context).await?;
+
+    if fn_name == NORMALIZE_SET_KEY {
+        if args.len() != 1 {
+            return substrait_err!("Expected one argument for the set comparison key");
+        }
+        return Ok(normalize_set_key_udf().call(args));
+    }
 
     let higher_order_func = consumer
         .get_function_registry()

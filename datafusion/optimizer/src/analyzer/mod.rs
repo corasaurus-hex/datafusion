@@ -12,8 +12,12 @@ use log::debug;
 use datafusion_common::Result;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::instant::Instant;
+use datafusion_common::tree_node::{
+    Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
+};
 use datafusion_expr::expr_rewriter::FunctionRewrite;
-use datafusion_expr::{InvariantLevel, LogicalPlan};
+use datafusion_expr::set_operation::SetOperation;
+use datafusion_expr::{Expr, InvariantLevel, LogicalPlan};
 
 use crate::analyzer::resolve_grouping_function::ResolveGroupingFunction;
 use crate::analyzer::type_coercion::TypeCoercion;
@@ -33,7 +37,7 @@ pub mod type_coercion;
 /// which must preserve the semantics of the `LogicalPlan`, while computing
 /// results in a more optimal way.
 ///
-/// For example, an `AnalyzerRule` may resolve [`Expr`](datafusion_expr::Expr)s into more specific
+/// For example, an `AnalyzerRule` may resolve [`Expr`]s into more specific
 /// forms such as a subquery reference, or do type coercion to ensure the types
 /// of operands are correct.
 ///
@@ -164,6 +168,9 @@ impl Analyzer {
             observer(&new_plan, &ObserveBindings);
         }
 
+        let time_zone = config.execution.time_zone.as_ref().map(|tz| tz.as_str());
+        new_plan = lower_set_operations(new_plan, time_zone)?;
+
         // verify at the end, after the last LP analyzer pass, that the plan is executable.
         new_plan
             .check_invariants(InvariantLevel::Executable)
@@ -172,6 +179,69 @@ impl Analyzer {
         log_plan("Final analyzed plan", &new_plan);
         debug!("Analyzer took {} ms", start_time.elapsed().as_millis());
         Ok(new_plan)
+    }
+}
+
+fn lower_set_operations(
+    plan: LogicalPlan,
+    time_zone: Option<&str>,
+) -> Result<LogicalPlan> {
+    let mut has_sets = false;
+    plan.apply_with_subqueries(|plan| {
+        has_sets = set_operation(plan).is_some();
+        Ok(if has_sets {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    })?;
+    if !has_sets {
+        return Ok(plan);
+    }
+    plan.transform_down_with_subqueries(|plan| {
+        plan.map_expressions(|expr| {
+            expr.transform_up(|mut expr| {
+                let subquery = match &mut expr {
+                    Expr::Exists(exists) => &mut exists.subquery,
+                    Expr::InSubquery(in_subquery) => &mut in_subquery.subquery,
+                    _ => return Ok(Transformed::no(expr)),
+                };
+                if let Some(set) = set_operation(&subquery.subquery)
+                    && subquery
+                        .subquery
+                        .exists(|node| Ok(node.contains_outer_reference()))?
+                    && let Some(membership) = set.lower_for_membership(time_zone)?
+                {
+                    subquery.subquery = Arc::new(membership);
+                    return Ok(Transformed::yes(expr));
+                }
+                Ok(Transformed::no(expr))
+            })
+        })
+    })?
+    .data
+    .transform_up_with_subqueries(|plan| {
+        let Some(set) = set_operation(&plan) else {
+            return Ok(Transformed::no(plan));
+        };
+        if plan.exists(|node| Ok(node.contains_outer_reference()))? {
+            if let Some(membership) = set.lower_unique_left(time_zone)? {
+                return Ok(Transformed::yes(membership));
+            }
+            return datafusion_common::not_impl_err!(
+                "correlated INTERSECT ALL / EXCEPT ALL requires per-binding set planning"
+            );
+        }
+        Ok(Transformed::yes(set.lower(time_zone)?))
+    })
+    .data()
+}
+
+fn set_operation(plan: &LogicalPlan) -> Option<&SetOperation> {
+    if let LogicalPlan::Extension(extension) = plan {
+        extension.node.as_any().downcast_ref()
+    } else {
+        None
     }
 }
 

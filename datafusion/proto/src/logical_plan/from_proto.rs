@@ -21,6 +21,7 @@ use datafusion_expr::expr::{
     Alias, Lambda, LambdaVariable, NullTreatment, Placeholder, Sort,
 };
 use datafusion_expr::logical_plan::Subquery;
+use datafusion_expr::set_operation::{NORMALIZE_SET_KEY, normalize_set_key_udf};
 use datafusion_expr::{
     Between, BinaryExpr, Case, Cast, Expr, GroupingSet,
     GroupingSet::GroupingSets,
@@ -493,6 +494,7 @@ pub fn parse_expr(
             fun_definition,
         }) => {
             let scalar_fn = match fun_definition {
+                None if fun_name == NORMALIZE_SET_KEY => normalize_set_key_udf(),
                 Some(buf) => codec.try_decode_udf(fun_name, buf)?,
                 None => ctx
                     .udf(fun_name.as_str())

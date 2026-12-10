@@ -22,8 +22,13 @@ use super::*;
 pub(super) mod aggregate;
 mod consumers;
 mod equality;
+mod sets;
 
-pub(super) fn rewrite(plan: LogicalPlan, index: &BindingIndex) -> Result<LogicalPlan> {
+pub(super) fn rewrite(
+    plan: LogicalPlan,
+    index: &BindingIndex,
+    time_zone: Option<&str>,
+) -> Result<LogicalPlan> {
     if index.dependencies.is_empty() || !index.unresolved.is_empty() {
         return Ok(plan);
     }
@@ -32,9 +37,10 @@ pub(super) fn rewrite(plan: LogicalPlan, index: &BindingIndex) -> Result<Logical
     let mut admissible = true;
     for dep in &index.dependencies {
         let aggregate = !dep.accesses.is_empty() && has_aggregate(&dep.right.plan)?;
-        memory_scans |= aggregate;
+        let set = !dep.accesses.is_empty() && sets::has_set(&dep.right.plan)?;
+        memory_scans |= aggregate || set;
         admissible &= match &dep.consumer {
-            Consumer::Exists { negated } => !negated || aggregate,
+            Consumer::Exists { negated } => !negated || aggregate || set,
             Consumer::Single { at_most_one } => {
                 *at_most_one && !dep.accesses.is_empty() && dep.usage.guards.is_empty()
             }
@@ -59,7 +65,7 @@ pub(super) fn rewrite(plan: LogicalPlan, index: &BindingIndex) -> Result<Logical
 
     let result = match admission {
         Admission::Bounded => {
-            let mut frontier = Frontier::new(index, &plan)?;
+            let mut frontier = Frontier::new(index, &plan, time_zone)?;
             let result = frontier.rewrite(&plan, InputEdge::Root, None)?;
             if frontier.processed.len() != index.dependencies.len() {
                 return internal_err!(
@@ -165,6 +171,7 @@ pub(super) fn total(expr: &Expr, schema: &DFSchema, outer: bool) -> Result<bool>
             let target = cast.field.data_type();
             (total(&cast.expr, schema, outer)?
                 && (&source == target
+                    || matches!(cast.expr.as_ref(), Expr::Literal(value, _) if value.cast_to(target).is_ok())
                     || source == DataType::Null
                     || matches!((&source, target), (DataType::Int32, DataType::Int64))
                     // Every timezone-free i64 microsecond or nanosecond timestamp
@@ -217,7 +224,13 @@ fn finite(
                 }
             }
         }
-        LogicalPlan::EmptyRelation(_) | LogicalPlan::SubqueryAlias(_) => {}
+        LogicalPlan::EmptyRelation(_)
+        | LogicalPlan::SubqueryAlias(_)
+        | LogicalPlan::Distinct(Distinct::All(_))
+        | LogicalPlan::Union(_) => {}
+        LogicalPlan::Extension(extension)
+            if sets::operation(extension).is_some_and(sets::total_set_comparisons) => {}
+        LogicalPlan::Join(join) if sets::distinct_set_keys(join)? => {}
         LogicalPlan::TableScan(scan)
             if aggregate_admission.memory_scans
                 && scan.filters.is_empty()
@@ -466,6 +479,7 @@ struct Domain {
 
 struct Frontier<'a> {
     index: &'a BindingIndex,
+    time_zone: Option<&'a str>,
     operators: BTreeMap<InputEdge, OperatorId>,
     owners: BTreeMap<OperatorId, Vec<usize>>,
     accesses: BTreeMap<Binding, Vec<OperatorId>>,
@@ -475,7 +489,11 @@ struct Frontier<'a> {
 }
 
 impl<'a> Frontier<'a> {
-    fn new(index: &'a BindingIndex, plan: &LogicalPlan) -> Result<Self> {
+    fn new(
+        index: &'a BindingIndex,
+        plan: &LogicalPlan,
+        time_zone: Option<&'a str>,
+    ) -> Result<Self> {
         let operators = index
             .operators
             .iter()
@@ -511,6 +529,7 @@ impl<'a> Frontier<'a> {
         })?;
         Ok(Self {
             index,
+            time_zone,
             operators,
             owners,
             accesses,
@@ -638,6 +657,31 @@ impl<'a> Frontier<'a> {
                     }
                 }
                 project(plan, expressions, &result)
+            }
+            LogicalPlan::Distinct(Distinct::All(input)) => {
+                let result = child(self, input, 0)?;
+                self.distinct(plan, &result)
+            }
+            LogicalPlan::Union(union) => {
+                let inputs = union
+                    .inputs
+                    .iter()
+                    .enumerate()
+                    .map(|(ordinal, input)| child(self, input, ordinal))
+                    .collect::<Result<Vec<_>>>()?;
+                self.union(plan, union, &inputs)
+            }
+            LogicalPlan::Extension(extension) if sets::operation(extension).is_some() => {
+                let set = sets::operation(extension).expect("admitted set operation");
+                let (left, right) = set.sides();
+                let left_result = child(self, left, 0)?;
+                let right_result = child(self, right, 1)?;
+                self.set_all(plan, set, &left_result, &right_result)
+            }
+            LogicalPlan::Join(join) if sets::distinct_set_keys(join)? => {
+                let left = child(self, &join.left, 0)?;
+                let right = child(self, &join.right, 1)?;
+                self.set_distinct(plan, join, &left, &right)
             }
             LogicalPlan::Join(join) => {
                 let left = child(self, &join.left, 0)?;

@@ -46,6 +46,7 @@ use datafusion_datasource_json::file_format::{
 #[cfg(feature = "parquet")]
 use datafusion_datasource_parquet::file_format::{ParquetFormat, ParquetFormatFactory};
 use datafusion_expr::dml::InsertOp;
+use datafusion_expr::set_operation::{SetOperation, SetOperationKind};
 use datafusion_expr::{
     AggregateUDF, DmlStatement, FetchType, HigherOrderUDF, MaterializedCte,
     MaterializedCtePlan, MaterializedCteScan, Operator, RangePartitioning,
@@ -1274,6 +1275,38 @@ impl AsLogicalPlan for LogicalPlanNode {
 
                 LogicalPlanBuilder::from(left).cross_join(right)?.build()
             }
+            LogicalPlanType::SetOperation(node) => {
+                use protobuf::set_operation_node::Kind;
+                let kind = match Kind::try_from(node.kind) {
+                    Ok(Kind::IntersectAll) => SetOperationKind::IntersectAll,
+                    Ok(Kind::IntersectAllWithRequiredFields) => {
+                        SetOperationKind::IntersectAllWithRequiredFields
+                    }
+                    Ok(Kind::ExceptAll) => SetOperationKind::ExceptAll,
+                    _ => {
+                        return plan_err!("Invalid protobuf set operation {}", node.kind);
+                    }
+                };
+                let left = node
+                    .left
+                    .as_ref()
+                    .ok_or_else(|| {
+                        internal_datafusion_err!(
+                            "SetOperationNode is missing its left input"
+                        )
+                    })?
+                    .try_into_logical_plan(ctx, extension_codec)?;
+                let right = node
+                    .right
+                    .as_ref()
+                    .ok_or_else(|| {
+                        internal_datafusion_err!(
+                            "SetOperationNode is missing its right input"
+                        )
+                    })?
+                    .try_into_logical_plan(ctx, extension_codec)?;
+                SetOperation::plan(left, right, kind)
+            }
             LogicalPlanType::Extension(LogicalExtensionNode { node, inputs }) => {
                 let input_plans: Vec<LogicalPlan> = inputs
                     .iter()
@@ -2369,6 +2402,28 @@ impl AsLogicalPlan for LogicalPlanNode {
                 })
             }
             LogicalPlan::Extension(extension) => {
+                if let Some(set) = extension.node.as_any().downcast_ref::<SetOperation>() {
+                    use protobuf::set_operation_node::Kind;
+                    let kind = match set.kind() {
+                        SetOperationKind::IntersectAll => Kind::IntersectAll,
+                        SetOperationKind::IntersectAllWithRequiredFields => {
+                            Kind::IntersectAllWithRequiredFields
+                        }
+                        SetOperationKind::ExceptAll => Kind::ExceptAll,
+                    };
+                    let (left, right) = set.sides();
+                    let left = Self::try_from_logical_plan(left, extension_codec)?;
+                    let right = Self::try_from_logical_plan(right, extension_codec)?;
+                    return Ok(LogicalPlanNode {
+                        logical_plan_type: Some(LogicalPlanType::SetOperation(Box::new(
+                            protobuf::SetOperationNode {
+                                left: Some(Box::new(left)),
+                                right: Some(Box::new(right)),
+                                kind: kind as i32,
+                            },
+                        ))),
+                    });
+                }
                 let mut buf: Vec<u8> = vec![];
                 extension_codec.try_encode(extension, &mut buf)?;
 
