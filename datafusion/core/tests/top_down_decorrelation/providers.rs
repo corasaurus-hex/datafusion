@@ -358,3 +358,252 @@ async fn guarded_snapshot_checks_cardinality_at_the_probe() -> DFResult<()> {
     );
     Ok(())
 }
+
+fn scalar_lookup_metrics(
+    plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+) -> DFResult<(usize, usize)> {
+    let mut counts = (0, 0);
+    plan.apply(|node| {
+        if let Some(metrics) = node.metrics() {
+            counts.0 += metrics
+                .sum_by_name("scalar_lookup_builds")
+                .map_or(0, |m| m.as_usize());
+            counts.1 += metrics
+                .sum_by_name("scalar_lookup_probes")
+                .map_or(0, |m| m.as_usize());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(counts)
+}
+
+#[tokio::test]
+async fn guarded_scalar_lookup_keeps_payload_null_and_cardinality_separate()
+-> DFResult<()> {
+    use datafusion::physical_plan::collect;
+
+    let ctx = enabled()?;
+    for inner in [
+        "(VALUES (1::INT, NULL::BIGINT), (2::INT, 21), (7::INT, NULL), (7::INT, NULL),
+            (NULL::INT, 70)) i(k, v)",
+        "lookup_rows i",
+    ] {
+        if inner == "lookup_rows i" {
+            ctx.sql(
+                "CREATE TABLE lookup_rows AS SELECT * FROM (VALUES
+                (1::INT, NULL::BIGINT), (2::INT, 21), (7::INT, NULL), (7::INT, NULL),
+                (NULL::INT, 70)) t(k, v)",
+            )
+            .await?
+            .collect()
+            .await?;
+        }
+        let run = |active| {
+            format!(
+                "SELECT o.k, CASE WHEN o.active THEN (SELECT i.v FROM {inner} WHERE i.k = o.k)
+                   ELSE -1 END AS v
+                 FROM (VALUES (1::BIGINT, true), (2, true), (7, {active}), (8, true),
+                    (NULL, true)) o(k, active)"
+            )
+        };
+        let plan = ctx.sql(&run(false)).await?.create_physical_plan().await?;
+        let rows = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+        let plan_text = displayable(plan.as_ref()).indent(false).to_string();
+        assert!(plan_text.contains("ScalarLookupExec"), "{plan_text}");
+        assert_eq!(scalar_lookup_metrics(&plan)?, (1, 4), "{plan_text}");
+        datafusion::assert_batches_sorted_eq!(
+            [
+                "+---+----+",
+                "| k | v  |",
+                "+---+----+",
+                "|   |    |",
+                "| 1 |    |",
+                "| 2 | 21 |",
+                "| 7 | -1 |",
+                "| 8 |    |",
+                "+---+----+",
+            ],
+            &rows
+        );
+
+        let plan = ctx.sql(&run(true)).await?.create_physical_plan().await?;
+        let err = collect(Arc::clone(&plan), ctx.task_ctx())
+            .await
+            .unwrap_err();
+        datafusion::common::assert_contains!(
+            err.to_string(),
+            "Scalar subquery returned more than one row"
+        );
+        assert_eq!(scalar_lookup_metrics(&plan)?.0, 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn guarded_scalar_lookup_releases_partial_build_on_memory_limit() -> DFResult<()> {
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::physical_plan::collect;
+
+    let pool = Arc::new(GreedyMemoryPool::new(2048));
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(pool.clone())
+        .build_arc()?;
+    let mut config = SessionConfig::new().with_target_partitions(1);
+    config.options_mut().set(DECORRELATION_OPTION, "true")?;
+    let ctx = SessionContext::new_with_config_rt(config, runtime);
+    let payload = "value".repeat(512);
+    ctx.sql(&format!(
+        "CREATE TABLE lookup_rows AS VALUES (1, 'small'), (2, '{payload}')"
+    ))
+    .await?
+    .collect()
+    .await?;
+
+    let plan = ctx.sql(
+        "SELECT CASE WHEN o.active THEN (SELECT i.column2 FROM lookup_rows i WHERE i.column1 = o.k)
+          ELSE '' END AS v FROM (VALUES (1, true), (2, true)) o(k, active)"
+    ).await?.create_physical_plan().await?;
+    let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+    let actual = batches
+        .iter()
+        .flat_map(|batch| {
+            (0..batch.num_rows()).map(|row| {
+                ScalarValue::try_from_array(batch.column(0), row)
+                    .unwrap()
+                    .to_string()
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(actual, ["small", &payload]);
+    assert_eq!(scalar_lookup_metrics(&plan)?, (1, 0));
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn guarded_scalar_lookup_promotes_late_and_shares_until_reset() -> DFResult<()> {
+    use datafusion::physical_plan::ExecutionPlanProperties;
+    use datafusion::physical_plan::execution_plan::reset_plan_states;
+    use futures::TryStreamExt;
+
+    let mut config = SessionConfig::new().with_target_partitions(2);
+    config.options_mut().set(DECORRELATION_OPTION, "true")?;
+    let ctx = SessionContext::new_with_config(config);
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let batch = |keys| {
+        RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(keys))])
+    };
+    let outer = MemTable::try_new(
+        Arc::clone(&schema),
+        vec![
+            vec![batch(vec![1])?, batch(vec![-1])?, batch(vec![2, 3])?],
+            vec![batch(vec![3, 4])?],
+        ],
+    )?;
+    ctx.register_table("probe_rows", Arc::new(outer))?;
+    let plan = ctx
+        .sql(
+            "SELECT CASE WHEN o.k > 0 THEN
+        (SELECT v FROM (VALUES (1::BIGINT, 10::BIGINT), (2, 20), (3, 30), (4, 40)) i(k, v)
+         WHERE i.k = o.k)
+        ELSE -1 END AS v FROM probe_rows o",
+        )
+        .await?
+        .create_physical_plan()
+        .await?;
+    assert_eq!(plan.output_partitioning().partition_count(), 2);
+    let mut first = plan.execute(0, ctx.task_ctx())?;
+    assert_eq!(first_column(&[first.try_next().await?.unwrap()])?, [10]);
+    assert_eq!(first_column(&[first.try_next().await?.unwrap()])?, [-1]);
+    assert_eq!(scalar_lookup_metrics(&plan)?, (0, 0));
+    let mut second = plan.execute(1, ctx.task_ctx())?;
+    let (first_batch, second_batch) =
+        futures::try_join!(first.try_next(), second.try_next())?;
+    assert_eq!(first_column(&[first_batch.unwrap()])?, [20, 30]);
+    assert_eq!(first_column(&[second_batch.unwrap()])?, [30, 40]);
+    assert_eq!(scalar_lookup_metrics(&plan)?, (1, 4));
+    drop((first, second));
+
+    let plan = reset_plan_states(plan)?;
+    let batches =
+        datafusion::physical_plan::collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+    let mut values = first_column(&batches)?;
+    values.sort_unstable();
+    assert_eq!(values, [-1, 10, 20, 30, 30, 40]);
+    assert_eq!(scalar_lookup_metrics(&plan)?.0, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn guarded_scalar_lookup_excludes_unobserved_fallible_payloads() -> DFResult<()> {
+    use datafusion::physical_plan::collect;
+
+    let ctx = enabled()?;
+    ctx.sql("CREATE TABLE lookup_rows AS VALUES (1, '10'), (2, '20'), (3, 'invalid')")
+        .await?
+        .collect()
+        .await?;
+    let sql = "SELECT CASE WHEN o.active THEN
+        (SELECT CAST(i.column2 AS BIGINT) FROM lookup_rows i WHERE i.column1 = o.k)
+        ELSE -1 END AS v FROM (VALUES (1, true), (2, true), (3, false)) o(k, active)";
+    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    let plan_text = displayable(plan.as_ref()).indent(false).to_string();
+    assert!(!plan_text.contains("ScalarLookupExec"), "{plan_text}");
+    assert_eq!(
+        first_column(&collect(plan, ctx.task_ctx()).await?)?,
+        [10, 20, -1]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn guarded_scalar_lookup_uses_the_coerced_key_type() -> DFResult<()> {
+    use datafusion::physical_plan::collect;
+
+    let ctx = enabled()?;
+    for (inner, outer) in [
+        (
+            "(1::BIGINT, 10::BIGINT), (2, 20), (4294967297, 40)",
+            "(1::INT, true), (2::INT, true)",
+        ),
+        (
+            "('042', 10::BIGINT), ('42', 20)",
+            "('042', true), ('42', true)",
+        ),
+    ] {
+        let plan = ctx
+            .sql(&format!(
+                "SELECT CASE WHEN o.active THEN
+             (SELECT i.v FROM (VALUES {inner}) i(k, v) WHERE i.k = o.k)
+             ELSE -1 END AS v FROM (VALUES {outer}) o(k, active)"
+            ))
+            .await?
+            .create_physical_plan()
+            .await?;
+        assert_eq!(
+            first_column(&collect(Arc::clone(&plan), ctx.task_ctx()).await?)?,
+            [10, 20]
+        );
+        assert_eq!(scalar_lookup_metrics(&plan)?, (1, 2), "{inner}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn guarded_aggregate_ignores_unrequested_fallible_groups() -> DFResult<()> {
+    let ctx = enabled()?;
+    ctx.sql("CREATE TABLE lookup_rows AS VALUES (1, '10'), (1, '15'), (2, '20'), (3, 'invalid')")
+        .await?.collect().await?;
+    let rows = ctx
+        .sql(
+            "SELECT CASE WHEN o.active THEN
+        (SELECT SUM(CAST(i.column2 AS BIGINT)) FROM lookup_rows i WHERE i.column1 = o.k)
+        ELSE -1 END AS v FROM (VALUES (1, true), (2, true), (3, false)) o(k, active)",
+        )
+        .await?
+        .collect()
+        .await?;
+    assert_eq!(first_column(&rows)?, [25, 20, -1]);
+    Ok(())
+}

@@ -23,6 +23,7 @@ use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_expr::scalar_subquery::ScalarSubqueryExpr;
 
 mod demand;
+mod lookup;
 #[cfg(not(feature = "proto"))]
 use demand::ScalarDemandExec;
 #[cfg(feature = "proto")]
@@ -30,6 +31,7 @@ use demand::ScalarDemandExec;
 pub use demand::ScalarDemandExec;
 use demand::{DemandCache, with_scope};
 pub use demand::{active_scalar_capture, schedule_scalar_demands};
+pub use lookup::ScalarLookupExec;
 
 use crate::execution_plan::{CardinalityEffect, ExecutionPlan, PlanProperties};
 use crate::statistics::{ChildStats, StatisticsArgs};

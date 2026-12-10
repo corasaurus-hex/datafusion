@@ -99,25 +99,38 @@ impl UserDefinedLogicalNodeCore for ScalarCapture {
 pub struct DependentScalar {
     signature: Signature,
     name: String,
-    repeatable: bool,
+    memoize: bool,
+    allow_lookup: bool,
 }
 
 impl DependentScalar {
     /// Creates the logical demand expression with the original output name.
     #[doc(hidden)]
-    pub fn expression(name: String, repeatable: bool, args: Vec<Expr>) -> Expr {
+    pub fn expression(
+        name: String,
+        memoize: bool,
+        allow_lookup: bool,
+        args: Vec<Expr>,
+    ) -> Expr {
         ScalarUDF::from(Self {
             signature: Signature::variadic_any(Volatility::Volatile),
             name,
-            repeatable,
+            memoize,
+            allow_lookup,
         })
         .call(args)
     }
 
-    /// Whether the RHS has a proof that equal exact bindings can share work.
+    /// Whether execution can memoize results of the bound template.
     #[doc(hidden)]
-    pub fn repeatable(&self) -> bool {
-        self.repeatable
+    pub fn memoize(&self) -> bool {
+        self.memoize
+    }
+
+    /// Whether a finite lookup may scan the RHS independently of each binding.
+    #[doc(hidden)]
+    pub fn allows_lookup(&self) -> bool {
+        self.allow_lookup
     }
 }
 

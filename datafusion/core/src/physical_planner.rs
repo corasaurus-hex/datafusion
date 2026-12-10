@@ -69,6 +69,7 @@ use datafusion_common::{
 };
 use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::memory::MemorySourceConfig;
+use datafusion_expr::dependent_scalar::DependentScalar;
 use datafusion_expr::dml::{CopyTo, InsertOp};
 use datafusion_expr::expr::{
     Alias, GroupingSet, NullTreatment, WindowFunction, WindowFunctionParams,
@@ -120,7 +121,7 @@ use async_trait::async_trait;
 use datafusion_physical_plan::async_func::{AsyncFuncExec, AsyncMapper};
 use futures::future::BoxFuture;
 use futures::{StreamExt, TryStreamExt};
-use indexmap::IndexSet;
+use indexmap::IndexMap;
 use itertools::{Itertools, multiunzip};
 use log::debug;
 use tokio::sync::Mutex;
@@ -462,15 +463,28 @@ impl DefaultPhysicalPlanner {
     /// Collect uncorrelated scalar subqueries. We don't descend into nested
     /// subqueries here: each call to `create_initial_plan` handles subqueries
     /// at its level and then recurses in order to handle nested subqueries.
-    fn collect_scalar_subqueries(plan: &LogicalPlan) -> Vec<Subquery> {
-        let mut subqueries = IndexSet::new();
+    fn collect_scalar_subqueries(plan: &LogicalPlan) -> IndexMap<Subquery, bool> {
+        let mut subqueries = IndexMap::new();
         plan.apply(|node| {
             for expr in node.expressions() {
                 expr.apply(|e| {
                     if let Expr::ScalarSubquery(sq) = e
                         && sq.outer_ref_columns.is_empty()
                     {
-                        subqueries.insert(sq.clone());
+                        subqueries.entry(sq.clone()).or_insert(false);
+                    }
+                    // Use the existing demand proof without modifying the
+                    // SQL-visible plan or the scalar's occurrence identity.
+                    if let Expr::ScalarFunction(call) = e
+                        && call
+                            .func
+                            .inner()
+                            .downcast_ref::<DependentScalar>()
+                            .is_some_and(DependentScalar::allows_lookup)
+                        && let [Expr::ScalarSubquery(sq), _] = call.args.as_slice()
+                        && sq.outer_ref_columns.is_empty()
+                    {
+                        subqueries.insert(sq.clone(), true);
                     }
                     Ok(TreeNodeRecursion::Continue)
                 })
@@ -479,7 +493,7 @@ impl DefaultPhysicalPlanner {
             Ok(TreeNodeRecursion::Continue)
         })
         .expect("infallible");
-        subqueries.into_iter().collect()
+        subqueries
     }
 
     /// Create a physical plan from a logical plan.
@@ -520,7 +534,7 @@ impl DefaultPhysicalPlanner {
             {
                 Self::collect_scalar_subqueries(logical_plan)
             } else {
-                Vec::new()
+                IndexMap::new()
             };
             let (links, index_map) = self
                 .plan_scalar_subqueries(all_subqueries, session_state)
@@ -3572,19 +3586,24 @@ impl DefaultPhysicalPlanner {
     /// `Subquery` to its index.
     async fn plan_scalar_subqueries(
         &self,
-        subqueries: Vec<Subquery>,
+        subqueries: IndexMap<Subquery, bool>,
         session_state: &dyn Session,
     ) -> Result<(Vec<ScalarSubqueryLink>, DFHashMap<Subquery, SubqueryIndex>)> {
         let mut links = Vec::with_capacity(subqueries.len());
         let mut index_map = DFHashMap::with_capacity(subqueries.len());
-        for sq in subqueries {
-            // Callers deduplicate, but guard against accidental double-planning.
-            if index_map.contains_key(&sq) {
-                continue;
-            }
-            let physical_plan = self
+        for (sq, allow_lookup) in subqueries {
+            let fallback = self
                 .create_initial_plan(&sq.subquery, session_state)
                 .await?;
+            let physical_plan = if allow_lookup {
+                demand::plan_scalar_lookup(
+                    &sq.subquery,
+                    fallback,
+                    session_state.execution_props(),
+                )?
+            } else {
+                fallback
+            };
             let index = SubqueryIndex::new(links.len());
             links.push(ScalarSubqueryLink {
                 plan: physical_plan,

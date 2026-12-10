@@ -7,29 +7,174 @@ use std::{fmt, sync::Arc};
 
 use crate::datasource::source_as_provider;
 use arrow::array::{Array, BooleanArray, RecordBatch};
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::datatypes::{DataType, Field, FieldRef, Schema};
 use datafusion_catalog::streaming::StreamingTable;
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
-use datafusion_common::{DFSchema, DFSchemaRef, Result, Spans, internal_err};
+use datafusion_common::{Column, DFSchema, DFSchemaRef, Result, Spans, internal_err};
+use datafusion_datasource::memory::MemorySourceConfig;
+use datafusion_datasource::source::DataSourceExec;
 use datafusion_execution::TaskContext;
 use datafusion_expr::dependent_scalar::ScalarCapture;
+use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_expr::expr::{BinaryExpr, SetQuantifier};
 use datafusion_expr::logical_plan::{Extension, UserDefinedLogicalNodeCore};
-use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, Subquery};
-use datafusion_physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
+use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
+use datafusion_expr::{Expr, LogicalPlan, LogicalPlanBuilder, Operator, Subquery};
+use datafusion_physical_expr::{
+    EquivalenceProperties, Partitioning, PhysicalExpr, create_physical_expr,
+};
 use datafusion_physical_plan::execution_plan::{
     Boundedness, EmissionType, PlanProperties,
 };
 use datafusion_physical_plan::filter::FilterExec;
-use datafusion_physical_plan::scalar_subquery::active_scalar_capture;
+use datafusion_physical_plan::projection::{ProjectionExec, ProjectionExpr};
+use datafusion_physical_plan::scalar_subquery::{
+    ScalarLookupExec, active_scalar_capture,
+};
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion_physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, SendableRecordBatchStream,
     execute_stream,
 };
 use futures::TryStreamExt;
+
+fn strip_aliases(mut plan: &LogicalPlan) -> &LogicalPlan {
+    while let LogicalPlan::SubqueryAlias(alias) = plan {
+        plan = &alias.input;
+    }
+    plan
+}
+
+/// Attaches a lookup only to an independent native snapshot with one exact
+/// equality. The optimizer has already proved that all expressions are total.
+pub(super) fn plan_scalar_lookup(
+    body: &LogicalPlan,
+    fallback: Arc<dyn ExecutionPlan>,
+    props: &ExecutionProps,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let LogicalPlan::Projection(projection) = strip_aliases(body) else {
+        return Ok(fallback);
+    };
+    let [payload] = projection.expr.as_slice() else {
+        return Ok(fallback);
+    };
+    let LogicalPlan::Filter(filter) = projection.input.as_ref() else {
+        return Ok(fallback);
+    };
+    let Expr::BinaryExpr(BinaryExpr {
+        left,
+        op: Operator::Eq,
+        right,
+    }) = &filter.predicate
+    else {
+        return Ok(fallback);
+    };
+    let (key, probe, field) = if let Some((probe, field)) = lookup_probe(left) {
+        (right, probe, field)
+    } else if let Some((probe, field)) = lookup_probe(right) {
+        (left, probe, field)
+    } else {
+        return Ok(fallback);
+    };
+    if key.contains_scalar_subquery() || payload.contains_scalar_subquery() {
+        return Ok(fallback);
+    }
+
+    match strip_aliases(&filter.input) {
+        LogicalPlan::Values(_) => {}
+        LogicalPlan::TableScan(scan)
+            if scan.filters.is_empty()
+                && scan.fetch.is_none()
+                && scan.skip.is_none()
+                && source_as_provider(&scan.source).is_ok_and(|provider| {
+                    provider.is::<datafusion_catalog::MemTable>()
+                }) => {}
+        _ => return Ok(fallback),
+    }
+
+    // Reuse the scan planned for the bound template. Planning a second scan of
+    // a MemTable could observe writes made after the first scan took its snapshot.
+    let schema = filter.input.schema();
+    let mut snapshots = Vec::new();
+    fallback.apply(|node| {
+        if node
+            .downcast_ref::<DataSourceExec>()
+            .is_some_and(|scan| scan.data_source().is::<MemorySourceConfig>())
+        {
+            snapshots.push(Arc::clone(node));
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    let [snapshot] = snapshots.as_slice() else {
+        return Ok(fallback);
+    };
+    if snapshot.schema().fields() != schema.as_arrow().fields() {
+        return Ok(fallback);
+    }
+    let bindings = Arc::new(DFSchema::from_unqualified_fields(
+        vec![field].into(),
+        arrow::datatypes::Metadata::default(),
+    )?);
+    let context = PhysicalPlanningContext::default();
+    let probe = create_physical_expr(&probe, &bindings, props, &context)?;
+    let key = create_physical_expr(key, schema, props, &context)?;
+    let key_type = key.data_type(&snapshot.schema())?;
+    if key_type != probe.data_type(bindings.as_arrow())?
+        || !(key_type.is_integer()
+            || key_type.is_string()
+            || matches!(
+                key_type,
+                DataType::Boolean
+                    | DataType::Date32
+                    | DataType::Date64
+                    | DataType::Decimal128(20, 0)
+            ))
+    {
+        return Ok(fallback);
+    }
+    let payload = create_physical_expr(payload, schema, props, &context)?;
+    let build = ProjectionExec::try_new(
+        [
+            ProjectionExpr::new(key, "__scalar_lookup_key"),
+            ProjectionExpr::new(payload, "__scalar_lookup_value"),
+        ],
+        Arc::clone(snapshot),
+    )?;
+    if build.schema().field(1).data_type() != fallback.schema().field(0).data_type() {
+        return Ok(fallback);
+    }
+    Ok(Arc::new(ScalarLookupExec::new(
+        fallback,
+        Arc::new(build),
+        probe,
+        Arc::clone(bindings.inner()),
+    )))
+}
+
+fn lookup_probe(expr: &Expr) -> Option<(Expr, FieldRef)> {
+    match expr {
+        Expr::ScalarSubquery(scalar) => {
+            let LogicalPlan::Extension(capture) = strip_aliases(&scalar.subquery) else {
+                return None;
+            };
+            let capture = capture.node.as_any().downcast_ref::<ScalarCapture>()?;
+            if capture.slot() != 0 {
+                return None;
+            }
+            let field = Arc::clone(scalar.subquery.schema().field(0));
+            Some((Expr::Column(Column::from_name(field.name())), field))
+        }
+        Expr::Cast(cast) => {
+            let (probe, field) = lookup_probe(&cast.expr)?;
+            let mut cast = cast.clone();
+            cast.expr = Box::new(probe);
+            Some((Expr::Cast(cast), field))
+        }
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Hash)]
 enum PrefixTest {

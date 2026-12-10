@@ -10,8 +10,8 @@ use std::sync::{Arc, LazyLock};
 use arrow::datatypes::{DataType, FieldRef};
 use datafusion_common::float_semantics::has_float_leaf;
 use datafusion_common::{
-    Column, DFSchema, DFSchemaRef, HashSet, JoinType, NullEquality, Result, internal_err,
-    plan_err,
+    Column, DFSchema, DFSchemaRef, Dependency, HashSet, JoinType, NullEquality, Result,
+    internal_err, plan_err,
 };
 use datafusion_expr_common::type_coercion::binary::BinaryTypeCoercer;
 
@@ -396,6 +396,29 @@ impl UserDefinedLogicalNodeCore for SetOperation {
 #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
 fn known_unique_rows(plan: &LogicalPlan, slots: &[usize]) -> bool {
     match plan {
+        LogicalPlan::TableScan(scan) => {
+            let schema = &scan.projected_schema;
+            let constrained = schema.functional_dependencies().iter().any(|dependency| {
+                dependency.mode == Dependency::Single
+                    && !dependency.source_indices.is_empty()
+                    && dependency
+                        .source_indices
+                        .iter()
+                        .all(|slot| slots.contains(slot))
+                    && dependency.is_valid_across_nulls(schema)
+            });
+            constrained
+                || match &scan.projection {
+                    Some(projection) => {
+                        let columns = slots
+                            .iter()
+                            .map(|slot| projection[*slot])
+                            .collect::<Vec<_>>();
+                        scan.source.scan_has_unique_rows(&columns)
+                    }
+                    None => scan.source.scan_has_unique_rows(slots),
+                }
+        }
         LogicalPlan::Values(values) => {
             let mut seen = HashSet::new();
             values.values.iter().all(|row| {

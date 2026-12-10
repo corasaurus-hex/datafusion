@@ -338,9 +338,10 @@ async fn unreachable_case_arms_keep_existing_results() -> DFResult<()> {
 }
 
 #[tokio::test]
-async fn conditional_exists_can_read_a_bounded_snapshot() -> DFResult<()> {
+async fn conditional_exists_accepts_duplicate_matches_in_a_bounded_snapshot()
+-> DFResult<()> {
     let ctx = enabled()?;
-    run(&ctx, "CREATE TABLE inner_snapshot AS VALUES (2)").await?;
+    run(&ctx, "CREATE TABLE inner_snapshot AS VALUES (2), (2)").await?;
     let sql = "SELECT o.k, CASE WHEN o.k = 1 THEN 1 WHEN EXISTS (
         SELECT 1 FROM inner_snapshot i WHERE i.column1 = o.k
     ) THEN 2 ELSE 3 END AS result FROM (VALUES (1), (2), (3)) o(k) ORDER BY o.k";

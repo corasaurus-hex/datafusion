@@ -1231,12 +1231,25 @@ async fn roundtrip_nested_capture_with_shadow_and_reordered_slots() -> Result<()
         .set_bool("datafusion.optimizer.enable_top_down_decorrelation", true);
     let sender = SessionContext::new_with_config(config.clone());
     let receiver = SessionContext::new_with_config(config);
+    let disabled = SessionContext::new_with_config(
+        SessionConfig::new()
+            .set_bool("datafusion.optimizer.enable_top_down_decorrelation", false),
+    );
+    // A field from the same provider can have the same Arrow identity in
+    // both scopes. The wire depth and slot still identify different bindings.
+    for context in [&sender, &receiver, &disabled] {
+        context
+            .sql("CREATE TABLE shared_capture(k BIGINT, id BIGINT) AS VALUES (1,100), (2,200)")
+            .await?
+            .collect()
+            .await?;
+    }
     let plan = sender
         .sql(
             "SELECT t.k, EXISTS (
-            SELECT 1 FROM (SELECT id,k FROM (VALUES (200,2)) p(id,k)) t
+            SELECT 1 FROM (SELECT id,k FROM shared_capture WHERE id = 200) t
             WHERE EXISTS (SELECT 1 FROM (VALUES (1)) n(v) WHERE n.v = t.k)
-         ) AS seen FROM (SELECT k,id FROM (VALUES (100,1)) p(id,k)) t",
+         ) AS seen FROM (SELECT k,id FROM shared_capture WHERE id = 100) t",
         )
         .await?
         .into_unoptimized_plan();
@@ -1296,11 +1309,7 @@ async fn roundtrip_nested_capture_with_shadow_and_reordered_slots() -> Result<()
 
     let wire = to_substrait_plan(&plan, &sender.state())?;
     assert_eq!(outer_references(&wire), vec![(2, 0)]);
-    let legacy = SessionContext::new_with_config(
-        SessionConfig::new()
-            .set_bool("datafusion.optimizer.enable_top_down_decorrelation", false),
-    );
-    let err = from_substrait_plan(&legacy.state(), &wire)
+    let err = from_substrait_plan(&disabled.state(), &wire)
         .await
         .unwrap_err();
     datafusion::common::assert_contains!(

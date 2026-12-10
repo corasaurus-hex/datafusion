@@ -320,3 +320,31 @@ async fn runtime_empty_outer_never_opens_an_independent_live_scalar() -> DFResul
     assert_eq!(counts.starts.load(Ordering::SeqCst), 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn skipped_correlated_scalar_keeps_an_unbounded_input_unopened() -> DFResult<()> {
+    let (ctx, _feed, counts) = live_fixture(true)?;
+    let frame = ctx
+        .sql(
+            "SELECT CASE WHEN o.active THEN (SELECT k FROM live WHERE k = o.k)
+         ELSE 7 END AS v FROM (VALUES (false, 1), (false, 2)) o(active, k)",
+        )
+        .await?;
+    let task = Arc::new(frame.task_ctx());
+    let plan = frame.create_physical_plan().await?;
+    let explanation = displayable(plan.as_ref()).indent(false).to_string();
+    assert!(explanation.contains("ScalarDemandExec"), "{explanation}");
+    assert!(!explanation.contains("ScalarLookupExec"), "{explanation}");
+    let mut stream = execute_stream(plan, task)?;
+    let row = tokio::time::timeout(DEADLINE, stream.next())
+        .await
+        .unwrap()
+        .unwrap()?;
+    assert_eq!(row.num_rows(), 2);
+    assert_eq!(
+        ScalarValue::try_from_array(row.column(0), 0)?,
+        ScalarValue::Int64(Some(7))
+    );
+    assert_eq!(counts.starts.load(Ordering::SeqCst), 0);
+    Ok(())
+}

@@ -736,6 +736,13 @@ impl TableProvider for GenerateSeriesTable {
         Arc::clone(&self.schema)
     }
 
+    fn scan_has_unique_rows(&self, columns: &[usize]) -> bool {
+        // A nonzero integer step emits strictly monotone values and stops on overflow.
+        columns.contains(&0)
+            && matches!(self.args, GenSeriesArgs::Int64Args { step, .. } if step != 0)
+            && matches!(self.schema.fields().as_ref(), [field] if field.data_type() == &DataType::Int64)
+    }
+
     fn table_type(&self) -> TableType {
         TableType::Base
     }

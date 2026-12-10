@@ -353,6 +353,7 @@ impl Frontier<'_> {
             let empty = datafusion_expr::dependent_scalar::DependentScalar::expression(
                 name.clone(),
                 true,
+                false,
                 vec![Expr::ScalarSubquery(scalar)],
             );
             let real = column_at(

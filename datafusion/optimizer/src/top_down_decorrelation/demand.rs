@@ -251,13 +251,19 @@ fn dependent(
         spans: query.spans.clone(),
     }
     .with_scalar_occurrence()?;
+    let memoize = repeatable
+        && (snapshot_scan || bound.is_some_and(|rows| rows <= MAX_CACHED_BINDINGS));
+    let allow_lookup = matches!(output, ScalarOutput::Value)
+        && repeatable
+        && !has_aggregate
+        && slots.len() == 1;
     let args = std::iter::once(Expr::ScalarSubquery(scalar))
         .chain(slots.into_iter().map(|(_, argument)| argument))
         .collect();
     Ok(Some(DependentScalar::expression(
         expr.schema_name().to_string(),
-        repeatable
-            && (snapshot_scan || bound.is_some_and(|rows| rows <= MAX_CACHED_BINDINGS)),
+        memoize,
+        allow_lookup,
         args,
     )))
 }

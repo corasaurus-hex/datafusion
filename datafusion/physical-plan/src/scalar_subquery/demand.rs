@@ -5,7 +5,7 @@
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch, new_null_array};
+use arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch, Scalar, new_null_array};
 use arrow::compute::kernels::zip::zip;
 use arrow::compute::{and, and_kleene, filter_record_batch, is_not_null, not, or_kleene};
 use arrow::datatypes::Schema;
@@ -27,6 +27,7 @@ use datafusion_physical_expr_common::utils::scatter;
 use futures::TryStreamExt;
 use futures::future::{BoxFuture, FutureExt, Shared, WeakShared};
 
+use super::lookup::{ScalarLookup, ScalarLookupExec};
 use super::{ScalarSubqueryLink, execute_scalar_subquery};
 use crate::execution_plan::{
     CardinalityEffect, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
@@ -50,6 +51,7 @@ struct SlotState {
 pub(super) struct DemandCache {
     slots: Vec<Arc<Mutex<SlotState>>>,
     dependent: Vec<BoundCache>,
+    lookups: Vec<tokio::sync::OnceCell<Option<ScalarLookup>>>,
 }
 
 impl DemandCache {
@@ -57,6 +59,7 @@ impl DemandCache {
         Self {
             slots: (0..size).map(|_| Arc::default()).collect(),
             dependent: (0..size).map(|_| BoundCache::default()).collect(),
+            lookups: (0..size).map(|_| tokio::sync::OnceCell::new()).collect(),
         }
     }
 
@@ -104,14 +107,98 @@ impl DemandCache {
     async fn get_bound(
         &self,
         link: &ScalarSubqueryLink,
+        args: &[ArrayRef],
+        rows: usize,
+        memoize: bool,
+        context: &Arc<TaskContext>,
+    ) -> Result<ArrayRef> {
+        let index = link.index.as_usize();
+        let mut template = &link.plan;
+        if let Some(lookup) = template.downcast_ref::<ScalarLookupExec>() {
+            let cached = &self.lookups[index];
+            template = lookup.fallback();
+            if let Some(Some(built)) = cached.get() {
+                let keys = lookup.keys(&args[0])?;
+                return lookup.probe(built, keys.as_ref());
+            }
+            if cached.get().is_none() {
+                let keys = lookup.keys(&args[0])?;
+                let first = keys
+                    .nulls()
+                    .map_or(Some(0), |nulls| nulls.valid_indices().next());
+                let data_type = template.schema().field(0).data_type().clone();
+                let Some(first) = first else {
+                    return Ok(new_null_array(&data_type, rows));
+                };
+                let first_key = Scalar::new(keys.slice(first, 1));
+                if !arrow::compute::kernels::cmp::neq(&keys, &first_key)?.has_true() {
+                    let binding = vec![ScalarValue::try_from_array(&args[0], first)?];
+                    let value = self
+                        .get_bound_value(template, index, binding, memoize, context)
+                        .await?;
+                    return if keys.null_count() == 0 {
+                        value.to_array_of_size(rows)
+                    } else {
+                        let valid = is_not_null(keys.as_ref())?;
+                        zip(
+                            &valid,
+                            &value.to_scalar()?,
+                            &new_null_array(&data_type, rows),
+                        )
+                        .map_err(Into::into)
+                    };
+                }
+                let built = cached
+                    .get_or_try_init(|| async {
+                        match lookup.build(Arc::clone(context)).await {
+                            Err(err)
+                                if matches!(
+                                    err.find_root(),
+                                    DataFusionError::ResourcesExhausted(_)
+                                ) =>
+                            {
+                                Ok(None)
+                            }
+                            result => result,
+                        }
+                    })
+                    .await?;
+                if let Some(built) = built {
+                    return lookup.probe(built, keys.as_ref());
+                }
+            }
+        }
+
+        let mut values = Vec::with_capacity(rows);
+        for row in 0..rows {
+            let binding = args
+                .iter()
+                .map(|array| ScalarValue::try_from_array(array, row))
+                .collect::<Result<Vec<_>>>()?;
+            values.push(
+                self.get_bound_value(template, index, binding, memoize, context)
+                    .await?,
+            );
+        }
+        ScalarValue::iter_to_array(values)
+    }
+
+    async fn get_bound_value(
+        &self,
+        template: &Arc<dyn ExecutionPlan>,
+        index: usize,
         binding: Vec<ScalarValue>,
-        repeatable: bool,
+        memoize: bool,
         context: &TaskContext,
     ) -> Result<ScalarValue> {
         // Reset mutates the native scalar result slots in this RHS template.
         // Serialize uses of the template even when upstream partitions overlap.
-        let mut cache = self.dependent[link.index.as_usize()].lock().await;
-        if repeatable && let Some(value) = cache.get(&binding) {
+        let mut cache = self.dependent[index].lock().await;
+        let lookup_rejected = || matches!(self.lookups[index].get(), Some(None));
+        if lookup_rejected() && !cache.is_empty() {
+            *cache = HashMap::default();
+        }
+        if memoize && let Some(value) = cache.get(&binding) {
             return value.clone().map_err(DataFusionError::Shared);
         }
         let context = Arc::new(
@@ -122,12 +209,13 @@ impl DemandCache {
                     .with_extension(Arc::new(ActiveBinding(binding.clone()))),
             ),
         );
-        let plan = reset_plan_states(Arc::clone(&link.plan))?;
+        let plan = reset_plan_states(Arc::clone(template))?;
         let result = execute_scalar_subquery(plan, context)
             .await
             .map_err(Arc::new);
-        // A bounded snapshot can be probed by an unbounded outer input.
-        if repeatable && cache.len() < 4096 {
+        // A bounded snapshot can be probed by an unbounded outer input. A
+        // rejected lookup also disables memoization of potentially large values.
+        if memoize && cache.len() < 4096 && !lookup_rejected() {
             cache.insert(binding, result.clone());
         }
         result.map_err(DataFusionError::Shared)
@@ -493,19 +581,11 @@ fn evaluate<'a>(
                         .into_array(batch.num_rows())?,
                 );
             }
-            let mut values = Vec::with_capacity(batch.num_rows());
-            for row in 0..batch.num_rows() {
-                let binding = args
-                    .iter()
-                    .map(|array| ScalarValue::try_from_array(array, row))
-                    .collect::<Result<Vec<_>>>()?;
-                let value = scope
-                    .cache
-                    .get_bound(link, binding, dependent.repeatable(), context)
-                    .await?;
-                values.push(value);
-            }
-            return Ok(ColumnarValue::Array(ScalarValue::iter_to_array(values)?));
+            return scope
+                .cache
+                .get_bound(link, &args, batch.num_rows(), dependent.memoize(), context)
+                .await
+                .map(ColumnarValue::Array);
         }
         if let Some(function) = expr.downcast_ref::<ScalarFunctionExpr>()
             && function.fun().evaluates_until_non_null()

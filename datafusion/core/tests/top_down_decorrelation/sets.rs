@@ -206,6 +206,73 @@ async fn set_all_keeps_correlated_membership_consumers_in_both_modes() -> DFResu
 }
 
 #[tokio::test]
+async fn set_all_uses_provider_uniqueness_only_for_compared_keys() -> DFResult<()> {
+    use datafusion::common::{Constraint, Constraints};
+    use datafusion::datasource::MemTable;
+
+    let mut config = SessionConfig::new();
+    config.options_mut().optimizer.enable_top_down_decorrelation = true;
+    let ctx = SessionContext::new_with_config(config);
+    let batch = RecordBatch::try_from_iter([(
+        "k",
+        Arc::new(Int64Array::from(vec![None, None, Some(1)])) as ArrayRef,
+    )])?;
+    let table = MemTable::try_new(batch.schema(), vec![vec![batch]])?.with_constraints(
+        Constraints::new_unverified(vec![Constraint::Unique(vec![0])]),
+    );
+    ctx.register_table("nullable_keys", Arc::new(table))?;
+    for (sql, expected, needs_occurrences) in [
+        (
+            "SELECT k FROM (
+                SELECT value AS k FROM generate_series(1, 3)
+                INTERSECT ALL SELECT * FROM (VALUES (2), (2), (3)) r(k)
+            ) s ORDER BY k",
+            vec![Some(2), Some(3)],
+            false,
+        ),
+        (
+            "SELECT k FROM (
+                SELECT value % 2 AS k FROM generate_series(1, 4) EXCEPT ALL SELECT 0
+            ) s ORDER BY k",
+            vec![Some(0), Some(1), Some(1)],
+            true,
+        ),
+        (
+            "SELECT k FROM (SELECT k FROM nullable_keys
+                EXCEPT ALL SELECT CAST(NULL AS BIGINT)
+            ) s ORDER BY k NULLS FIRST",
+            vec![None, Some(1)],
+            true,
+        ),
+    ] {
+        let frame = ctx.sql(sql).await?;
+        let plan = frame.clone().into_optimized_plan()?;
+        assert_eq!(
+            plan.exists(|node| Ok(matches!(node, LogicalPlan::Window(_))))?,
+            needs_occurrences,
+            "{}",
+            plan.display_indent(),
+        );
+        let batches = frame.collect().await?;
+        let actual = batches
+            .iter()
+            .flat_map(|batch| {
+                (0..batch.num_rows())
+                    .map(|row| ScalarValue::try_from_array(batch.column(0), row))
+            })
+            .collect::<DFResult<Vec<_>>>()?;
+        assert_eq!(
+            actual,
+            expected
+                .into_iter()
+                .map(ScalarValue::Int64)
+                .collect::<Vec<_>>()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn set_all_uniqueness_follows_only_the_compared_output_slots() -> DFResult<()> {
     for enabled in [false, true] {
         let mut config = SessionConfig::new();
