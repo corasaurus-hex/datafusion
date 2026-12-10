@@ -5,13 +5,17 @@
 use std::sync::Arc;
 
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
+use datafusion_common::tree_node::{
+    Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
+};
 
 use datafusion_common::{Constraints, DFSchema, Result, not_impl_err};
-use datafusion_expr::expr::{Sort, WildcardOptions};
+use datafusion_expr::expr::{Sort, SqlBindingAnnotations, WildcardOptions};
 
 use datafusion_expr::select_expr::SelectExpr;
 use datafusion_expr::{
     CreateMemoryTable, DdlStatement, Distinct, Expr, LogicalPlan, LogicalPlanBuilder,
+    Projection,
 };
 use sqlparser::ast::{
     Expr as SQLExpr, ExprWithAliasAndOrderBy, LimitClause, ObjectName, Offset,
@@ -29,6 +33,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         // Each query has its own planner context, including CTEs that are visible within that query.
         // It also inherits the CTEs from the outer query by cloning the outer planner context.
         let mut query_plan_context = outer_planner_context.clone();
+        query_plan_context.sql_bindings = Arc::default();
         let planner_context = &mut query_plan_context;
 
         let Query {
@@ -85,6 +90,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         }?;
 
         let plan = self.pipe_operators(plan, pipe_operators, planner_context)?;
+        let plan = attach_sql_bindings(plan, &mut planner_context.sql_bindings)?;
         if !materialized_ctes.is_empty() && matches!(plan, LogicalPlan::Ddl(_)) {
             return not_impl_err!("MATERIALIZED CTEs are not supported with SELECT INTO");
         }
@@ -385,6 +391,44 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             _ => Ok(plan),
         }
     }
+}
+
+// Binding annotations live on a projection so Arrow schemas and plan codecs
+// keep their upstream representation.
+pub(crate) fn attach_sql_bindings(
+    plan: LogicalPlan,
+    pending: &mut Arc<SqlBindingAnnotations>,
+) -> Result<LogicalPlan> {
+    if pending.is_empty() {
+        return Ok(plan);
+    }
+    let mut pending = Some(Arc::unwrap_or_clone(std::mem::take(pending)));
+    let plan = plan
+        .transform_down(|node| {
+            if let LogicalPlan::Projection(mut projection) = node {
+                if projection.sql_bindings().is_none() {
+                    projection.set_sql_bindings(
+                        pending.take().expect("attachment is visited once"),
+                    );
+                    return Ok(Transformed::new(
+                        LogicalPlan::Projection(projection),
+                        true,
+                        TreeNodeRecursion::Stop,
+                    ));
+                }
+                return Ok(Transformed::no(LogicalPlan::Projection(projection)));
+            }
+            Ok(Transformed::no(node))
+        })
+        .data()?;
+    if let Some(pending) = pending {
+        // VALUES can bind outer variables without introducing a projection.
+        let schema = Arc::clone(plan.schema());
+        let mut projection = Projection::new_from_schema(Arc::new(plan), schema);
+        projection.set_sql_bindings(pending);
+        return Ok(LogicalPlan::Projection(projection));
+    }
+    Ok(plan)
 }
 
 /// Returns the order by expressions from the query.

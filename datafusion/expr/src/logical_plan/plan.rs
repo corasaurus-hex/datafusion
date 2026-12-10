@@ -18,7 +18,8 @@ use super::invariants::{
 use super::{DdlStatement, information_schema};
 use crate::builder::{unique_field_aliases, unnest_with_options};
 use crate::expr::{
-    Alias, Placeholder, Sort as SortExpr, WindowFunction, WindowFunctionParams,
+    Alias, Placeholder, Sort as SortExpr, SqlBindingAnnotations, WindowFunction,
+    WindowFunctionParams,
 };
 use crate::expr_rewriter::{
     NamePreserver, create_col_from_scalar_expr, normalize_cols, normalize_sorts,
@@ -719,7 +720,11 @@ impl LogicalPlan {
                 expr,
                 input,
                 schema: _,
-            }) => Projection::try_new(expr, input).map(LogicalPlan::Projection),
+                sql_bindings,
+            }) => Projection::try_new(expr, input).map(|mut projection| {
+                projection.sql_bindings = sql_bindings;
+                LogicalPlan::Projection(projection)
+            }),
             LogicalPlan::Dml(_) => Ok(self),
             LogicalPlan::Copy(_) => Ok(self),
             LogicalPlan::Values(Values { schema, values }) => {
@@ -913,9 +918,12 @@ impl LogicalPlan {
         match self {
             // Since expr may be different than the previous expr, schema of the projection
             // may change. We need to use try_new method instead of try_new_with_schema method.
-            LogicalPlan::Projection(Projection { .. }) => {
+            LogicalPlan::Projection(Projection { sql_bindings, .. }) => {
                 let input = self.only_input(inputs)?;
-                Projection::try_new(expr, Arc::new(input)).map(LogicalPlan::Projection)
+                Projection::try_new(expr, Arc::new(input)).map(|mut projection| {
+                    projection.sql_bindings.clone_from(sql_bindings);
+                    LogicalPlan::Projection(projection)
+                })
             }
             LogicalPlan::Dml(DmlStatement {
                 table_name,
@@ -2769,7 +2777,7 @@ impl PartialOrd for Values {
 
 /// Evaluates an arbitrary list of expressions (essentially a
 /// SELECT with an expression list) on its input.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone)]
 // mark non_exhaustive to encourage use of try_new/new()
 #[non_exhaustive]
 pub struct Projection {
@@ -2779,6 +2787,36 @@ pub struct Projection {
     pub input: Arc<LogicalPlan>,
     /// The schema description of the output
     pub schema: DFSchemaRef,
+    pub(crate) sql_bindings: Option<Arc<SqlBindingAnnotations>>,
+}
+
+impl Debug for Projection {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Projection")
+            .field("expr", &self.expr)
+            .field("input", &self.input)
+            .field("schema", &self.schema)
+            .finish()
+    }
+}
+
+// SQL binding observations are consumed before the ordinary optimizer rules.
+impl PartialEq for Projection {
+    fn eq(&self, other: &Self) -> bool {
+        self.expr == other.expr
+            && self.input == other.input
+            && self.schema == other.schema
+    }
+}
+
+impl Eq for Projection {}
+
+impl Hash for Projection {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.expr.hash(state);
+        self.input.hash(state);
+        self.schema.hash(state);
+    }
 }
 
 // Manual implementation needed because of `schema` field. Comparison excludes this field.
@@ -2794,6 +2832,29 @@ impl PartialOrd for Projection {
 }
 
 impl Projection {
+    /// Returns the original SQL binding observations if this projection carries them.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn sql_bindings(&self) -> Option<&Arc<SqlBindingAnnotations>> {
+        self.sql_bindings.as_ref()
+    }
+
+    /// Stores SQL binding observations without affecting the projection schema.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn set_sql_bindings(&mut self, bindings: SqlBindingAnnotations) {
+        debug_assert!(self.sql_bindings.is_none());
+        self.sql_bindings = (!bindings.is_empty()).then(|| Arc::new(bindings));
+    }
+
     /// Create a new Projection
     pub fn try_new(expr: Vec<Expr>, input: Arc<LogicalPlan>) -> Result<Self> {
         let projection_schema = projection_schema(&input, &expr)?;
@@ -2817,6 +2878,7 @@ impl Projection {
             expr,
             input,
             schema,
+            sql_bindings: None,
         })
     }
 
@@ -2827,6 +2889,7 @@ impl Projection {
             expr,
             input,
             schema,
+            sql_bindings: None,
         }
     }
 }

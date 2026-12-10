@@ -4,6 +4,8 @@
 
 use std::sync::Arc;
 
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
 
 use arrow::datatypes::{DataType, FieldRef};
@@ -908,9 +910,20 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     order_by,
                     null_treatment,
                 };
+                let levels_out = aggregate_owner(
+                    aggregate_expr
+                        .args
+                        .iter()
+                        .chain(aggregate_expr.order_by.iter().map(|sort| &sort.expr))
+                        .chain(aggregate_expr.filter.as_deref()),
+                    planner_context,
+                )?;
                 for planner in self.context_provider.get_expr_planners().iter() {
                     match planner.plan_aggregate(aggregate_expr)? {
-                        PlannerResult::Planned(expr) => return Ok(with_star_name(expr)),
+                        PlannerResult::Planned(expr) => {
+                            return Ok(planner_context
+                                .record_aggregate(with_star_name(expr), levels_out));
+                        }
                         PlannerResult::Original(expr) => aggregate_expr = expr,
                     }
                 }
@@ -940,7 +953,8 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 );
 
                 if name.eq_ignore_ascii_case(inner.func.name()) {
-                    return Ok(Expr::AggregateFunction(inner));
+                    return Ok(planner_context
+                        .record_aggregate(Expr::AggregateFunction(inner), levels_out));
                 } else {
                     // If the function is called by an alias, a verbose string representation is created
                     // (e.g., "my_alias(arg1, arg2)") and the expression is wrapped in an `Alias`
@@ -954,7 +968,10 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                         .join(",");
                     let verbose_alias = format!("{name}({arg_names})");
 
-                    return Ok(Expr::AggregateFunction(inner).alias(verbose_alias));
+                    return Ok(planner_context.record_aggregate(
+                        Expr::AggregateFunction(inner).alias(verbose_alias),
+                        levels_out,
+                    ));
                 }
             }
         }
@@ -1263,6 +1280,37 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             _ => Ok((args, None)),
         }
     }
+}
+
+fn aggregate_owner<'a>(
+    operands: impl Iterator<Item = &'a Expr>,
+    planner_context: &PlannerContext,
+) -> Result<usize> {
+    if planner_context.sql_bindings.references.is_empty() {
+        return Ok(0);
+    }
+    let mut closest = None;
+    for operand in operands {
+        operand.apply(|node| {
+            let levels_out = match node {
+                Expr::Column(_) => Some(0),
+                Expr::OuterReferenceColumn(field, _) => planner_context
+                    .sql_bindings
+                    .references
+                    .iter()
+                    .find(|reference| Arc::ptr_eq(&reference.reference, field))
+                    .map(|reference| reference.levels_out),
+                _ => None,
+            };
+            if let Some(levels_out) = levels_out {
+                closest = Some(
+                    closest.map_or(levels_out, |current: usize| current.min(levels_out)),
+                );
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+    }
+    Ok(closest.unwrap_or(0))
 }
 
 /// After normalization with [normalize_ident], check whether all params are unique

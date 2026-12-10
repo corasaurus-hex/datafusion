@@ -69,11 +69,13 @@ impl TreeNode for LogicalPlan {
                 expr,
                 input,
                 schema,
+                sql_bindings,
             }) => input.map_elements(f)?.update_data(|input| {
                 LogicalPlan::Projection(Projection {
                     expr,
                     input,
                     schema,
+                    sql_bindings,
                 })
             }),
             LogicalPlan::Filter(Filter { predicate, input }) => input
@@ -554,6 +556,7 @@ impl LogicalPlan {
                 expr,
                 input,
                 schema,
+                sql_bindings,
             }) => {
                 let expr = expr.map_elements(f)?;
                 if expr.transformed {
@@ -561,7 +564,10 @@ impl LogicalPlan {
                     // expressions, so rewritten expressions need a freshly
                     // derived schema.
                     expr.map_data(|expr| {
-                        Projection::try_new(expr, input).map(LogicalPlan::Projection)
+                        Projection::try_new(expr, input).map(|mut projection| {
+                            projection.sql_bindings = sql_bindings;
+                            LogicalPlan::Projection(projection)
+                        })
                     })?
                 } else {
                     expr.update_data(|expr| {
@@ -569,6 +575,7 @@ impl LogicalPlan {
                             expr,
                             input,
                             schema,
+                            sql_bindings,
                         })
                     })
                 }

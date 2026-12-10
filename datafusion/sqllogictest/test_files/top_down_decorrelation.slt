@@ -34,3 +34,11 @@ SELECT c0 FROM (VALUES (CAST(1 AS BIGINT)), (CAST(1 AS BIGINT))) AS r(c0);
 ----
 1
 1
+
+# The projection reorders the input and keeps the two qualified k fields.
+query III rowsort
+SELECT o.payload, o.k, j.k
+FROM (VALUES (1, 10), (2, 20)) o(k, payload) CROSS JOIN (VALUES (3)) j(k)
+WHERE EXISTS (SELECT 1 FROM (VALUES (1), (4)) i(k) WHERE i.k = o.k);
+----
+10 1 3

@@ -9,8 +9,15 @@ mod oracle;
 
 use arrow::array::{Array, BooleanArray, Int64Array};
 use arrow::datatypes::DataType;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::{Column, Result as DFResult, ScalarValue};
 use datafusion::error::DataFusionError;
+use datafusion::logical_expr::expr::SqlExpressionClause;
+use datafusion::logical_expr::{
+    ColumnarValue, Expr as LogicalExpr, LogicalPlan, Volatility, col, create_udf, exists,
+};
 use datafusion::prelude::{SessionConfig, SessionContext};
+use std::sync::Arc;
 
 use cases::{Inputs, SEEDS, Shape, select, values};
 use oracle::{Expr, Output, Query, SqlError, Truth, Value};
@@ -33,7 +40,8 @@ impl NativeOutcome {
                 Self::Unsupported(message.clone())
             }
             DataFusionError::Execution(message)
-                if message == "Scalar subquery returned more than one row" =>
+                if message.split(DataFusionError::BACK_TRACE_SEP).next()
+                    == Some("Scalar subquery returned more than one row") =>
             {
                 Self::SqlError(SqlError::ScalarCardinality)
             }
@@ -151,4 +159,209 @@ async fn native_scalar_cardinality_matches_dependent_oracle() {
     let actual = native_sql(&SessionContext::new(), &query).await;
     assert_eq!(query.evaluate().result, Err(SqlError::ScalarCardinality));
     assert_eq!(actual, NativeOutcome::SqlError(SqlError::ScalarCardinality));
+}
+
+const DECORRELATION_OPTION: &str = "datafusion.optimizer.enable_top_down_decorrelation";
+
+#[tokio::test]
+async fn bound_scalar_occurrences_survive_sql_slot_collection() -> DFResult<()> {
+    let ctx = SessionContext::new();
+    ctx.register_udf(create_udf(
+        "ticket",
+        vec![],
+        DataType::Int64,
+        Volatility::Volatile,
+        Arc::new(|_| Ok(ColumnarValue::Scalar(ScalarValue::Int64(Some(1))))),
+    ));
+    for (sql, expected_slots) in [
+        (
+            "SELECT MAX((SELECT ticket())) + 1 AS a, MAX((SELECT ticket())) + 2 AS b FROM (VALUES (1)) t(c)",
+            &[0, 1][..],
+        ),
+        (
+            "SELECT MAX((SELECT ticket())) OVER () AS a, MAX((SELECT ticket())) OVER () AS b FROM (VALUES (1)) t(c)",
+            &[0, 1],
+        ),
+        (
+            "SELECT MAX((SELECT ticket())) AS a FROM (VALUES (1)) t(c) ORDER BY a",
+            &[0],
+        ),
+        (
+            "SELECT MAX((SELECT ticket())) OVER () AS a FROM (VALUES (1)) t(c) ORDER BY a",
+            &[0],
+        ),
+    ] {
+        let plan = ctx.state().create_logical_plan(sql).await?;
+        let mut annotations = None;
+        plan.apply(|node| {
+            if let LogicalPlan::Projection(projection) = node
+                && let Some(bindings) = projection.sql_bindings()
+            {
+                annotations = Some(Arc::clone(bindings));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        let bindings = annotations.unwrap_or_else(|| panic!("no bound slots for {sql}"));
+        assert_eq!(bindings.slots.len(), expected_slots.len(), "{sql}");
+        let selected = bindings
+            .uses
+            .iter()
+            .filter(|entry| entry.clause == SqlExpressionClause::Select)
+            .collect::<Vec<_>>();
+        for (position, (&slot, entry)) in expected_slots.iter().zip(&selected).enumerate()
+        {
+            assert_eq!(
+                (entry.position, entry.slots.as_slice()),
+                (position, &[slot][..]),
+                "{sql}"
+            );
+        }
+        assert_eq!(selected.len(), expected_slots.len(), "{sql}");
+        if sql.contains("ORDER BY a") {
+            let sort = bindings
+                .uses
+                .iter()
+                .find(|entry| entry.clause == SqlExpressionClause::OrderBy)
+                .expect("ORDER BY uses the selected slot");
+            assert_eq!(sort.slots, [0], "{sql}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sql_aggregate_owner_is_available_after_type_coercion() -> DFResult<()> {
+    for (sql, expected_outer_owners) in [
+        (
+            "SELECT (SELECT COUNT(o.k)) FROM (VALUES (1)) o(k)",
+            &[1][..],
+        ),
+        ("SELECT (SELECT COUNT(*)) FROM (VALUES (1)) o(k)", &[]),
+        (
+            "SELECT (SELECT COUNT(i.k) FILTER (WHERE o.k > 0) FROM (VALUES (2)) i(k)) FROM (VALUES (1)) o(k)",
+            &[],
+        ),
+        (
+            "SELECT (SELECT COUNT(*) FILTER (WHERE o.k > 0)) FROM (VALUES (1)) o(k)",
+            &[1],
+        ),
+        (
+            "SELECT (SELECT ARRAY_AGG(1 ORDER BY o.k)) FROM (VALUES (1)) o(k)",
+            &[1],
+        ),
+    ] {
+        let mut config = SessionConfig::new();
+        config.options_mut().set(DECORRELATION_OPTION, "true")?;
+        let state = SessionContext::new_with_config(config).state();
+        let plan = state.create_logical_plan(sql).await?;
+        let mut observed = None;
+        state.analyzer().execute_and_check(
+            plan,
+            state.config_options(),
+            |plan, rule| {
+                if rule.name() != "top_down_decorrelation_analysis" {
+                    return;
+                }
+                let mut depths = Vec::new();
+                plan.apply_with_subqueries(|node| {
+                    if let LogicalPlan::Projection(projection) = node
+                        && let Some(bindings) = projection.sql_bindings()
+                    {
+                        depths.extend(
+                            bindings
+                                .aggregates
+                                .iter()
+                                .map(|aggregate| aggregate.levels_out),
+                        );
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })
+                .unwrap();
+                observed = Some(depths);
+            },
+        )?;
+        assert_eq!(observed.as_deref(), Some(expected_outer_owners), "{sql}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn existing_sql_plan_reuses_lexical_bindings_across_settings() -> DFResult<()> {
+    const SQL: &str = "SELECT o.payload, o.k FROM (VALUES (1, 10), (2, 20)) o(k, payload)
+        WHERE EXISTS (SELECT 1 FROM (VALUES (1), (3)) i(k) WHERE i.k = o.k)";
+    let mut on_config = SessionConfig::new();
+    on_config.options_mut().set(DECORRELATION_OPTION, "true")?;
+    let mut off_config = SessionConfig::new();
+    off_config
+        .options_mut()
+        .set(DECORRELATION_OPTION, "false")?;
+    let on = SessionContext::new_with_config(on_config);
+    let off = SessionContext::new_with_config(off_config);
+    let on_plan = on.state().create_logical_plan(SQL).await?;
+    let off_plan = off.state().create_logical_plan(SQL).await?;
+    assert_eq!(on_plan.schema(), off_plan.schema());
+    assert_eq!(on_plan.schema().field_names(), ["o.payload", "o.k"]);
+
+    for ctx in [&on, &off] {
+        for plan in [&on_plan, &off_plan] {
+            let df = ctx.execute_logical_plan(plan.clone()).await?;
+            let batches = df.collect().await?;
+            datafusion::assert_batches_eq!(
+                [
+                    "+---------+---+",
+                    "| payload | k |",
+                    "+---------+---+",
+                    "| 10      | 1 |",
+                    "+---------+---+"
+                ],
+                &batches
+            );
+        }
+    }
+
+    for (ctx, expected) in [(&on, true), (&off, false)] {
+        let state = ctx.state();
+        let mut observed = false;
+        let _ = state.analyzer().execute_and_check(
+            on_plan.clone(),
+            state.config_options(),
+            |_, rule| observed |= rule.name() == "top_down_decorrelation_analysis",
+        )?;
+        assert_eq!(observed, expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn raw_dataframe_exists_keeps_its_public_projection() -> DFResult<()> {
+    let mut config = SessionConfig::new();
+    config.options_mut().set(DECORRELATION_OPTION, "true")?;
+    let ctx = SessionContext::new_with_config(config);
+    let outer = ctx
+        .sql("SELECT * FROM (VALUES (1, 10), (2, 20)) o(k, payload)")
+        .await?;
+    let inner = ctx.sql("SELECT * FROM (VALUES (2), (2), (3)) i(k)").await?;
+    let captured = LogicalExpr::OuterReferenceColumn(
+        Arc::clone(outer.schema().field(0)),
+        Column::from_qualified_name("o.k"),
+    );
+    let right = inner
+        .filter(col("i.k").eq(captured))?
+        .into_unoptimized_plan();
+    let rows = outer
+        .filter(exists(Arc::new(right)))?
+        .select(vec![col("o.payload"), col("o.k")])?
+        .collect()
+        .await?;
+    datafusion::assert_batches_eq!(
+        [
+            "+---------+---+",
+            "| payload | k |",
+            "+---------+---+",
+            "| 20      | 2 |",
+            "+---------+---+"
+        ],
+        &rows
+    );
+    Ok(())
 }

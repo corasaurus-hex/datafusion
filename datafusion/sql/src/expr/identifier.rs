@@ -8,7 +8,7 @@ use datafusion_common::{
     Column, DFSchema, Result, Span, TableReference, assert_or_internal_err,
     exec_datafusion_err, internal_err, not_impl_err, plan_datafusion_err, plan_err,
 };
-use datafusion_expr::expr::LambdaVariable;
+use datafusion_expr::expr::{LambdaVariable, SqlOuterReference};
 use datafusion_expr::planner::PlannerResult;
 use datafusion_expr::{Case, Expr};
 use sqlparser::ast::{CaseWhen, Expr as SQLExpr, Ident};
@@ -77,14 +77,21 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             }
 
             // Check the outer query schema
-            for outer in planner_context.outer_schemas_iter() {
+            let frame_count = planner_context.outer_queries_schemas().len();
+            for index in (0..frame_count).rev() {
+                let outer = &planner_context.outer_queries_schemas()[index];
                 if let Ok((qualifier, field)) =
                     outer.qualified_field_with_unqualified_name(normalize_ident.as_str())
                 {
-                    // Found an exact match on a qualified name in the outer plan schema, so this is an outer reference column
-                    return Ok(Expr::OuterReferenceColumn(
-                        Arc::clone(field),
-                        Column::from((qualifier, field)),
+                    let column = Column::from((qualifier, field));
+                    let slot = outer.index_of_column(&column)?;
+                    let source = Arc::clone(field);
+                    return Ok(bound_outer_reference(
+                        planner_context,
+                        source,
+                        column,
+                        frame_count - index,
+                        slot,
                     ));
                 }
             }
@@ -174,7 +181,9 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                         not_impl_err!("compound identifier: {ids:?}")
                     } else {
                         // Check the outer_query_schema and try to find a match
-                        for outer in planner_context.outer_schemas_iter() {
+                        let frame_count = planner_context.outer_queries_schemas().len();
+                        for index in (0..frame_count).rev() {
+                            let outer = &planner_context.outer_queries_schemas()[index];
                             let search_result = search_dfschema(&ids, outer);
                             let result = match search_result {
                                 // Found matching field with spare identifier(s) for nested field(s) in structure
@@ -190,10 +199,15 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                                 }
                                 // Found matching field with no spare identifier(s)
                                 Some((field, qualifier, _nested_names)) => {
-                                    // Found an exact match on a qualified name in the outer plan schema, so this is an outer reference column
-                                    Ok(Expr::OuterReferenceColumn(
-                                        Arc::clone(field),
-                                        Column::from((qualifier, field)),
+                                    let column = Column::from((qualifier, field));
+                                    let slot = outer.index_of_column(&column)?;
+                                    let source = Arc::clone(field);
+                                    Ok(bound_outer_reference(
+                                        planner_context,
+                                        source,
+                                        column,
+                                        frame_count - index,
+                                        slot,
                                     ))
                                 }
                                 // Found no matching field, will return a default
@@ -263,6 +277,25 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
 
         Ok(Expr::Case(Case::new(expr, when_then_expr, else_expr)))
     }
+}
+
+fn bound_outer_reference(
+    planner_context: &mut PlannerContext,
+    source: FieldRef,
+    column: Column,
+    levels_out: usize,
+    slot: usize,
+) -> Expr {
+    let reference = Arc::new(source.as_ref().clone());
+    Arc::make_mut(&mut planner_context.sql_bindings)
+        .references
+        .push(SqlOuterReference {
+            reference: Arc::clone(&reference),
+            source,
+            slot,
+            levels_out,
+        });
+    Expr::OuterReferenceColumn(reference, column)
 }
 
 // (relation, column name)

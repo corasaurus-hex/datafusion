@@ -852,6 +852,7 @@ impl LogicalPlanBuilder {
                 input,
                 mut expr,
                 schema: _,
+                sql_bindings,
             }) if missing_cols.iter().all(|c| input.schema().has_column(c)) => {
                 let mut missing_exprs = missing_cols
                     .iter()
@@ -866,7 +867,11 @@ impl LogicalPlanBuilder {
                     Self::ambiguous_distinct_check(&missing_exprs, missing_cols, &expr)?;
                 }
                 expr.extend(missing_exprs);
-                project(Arc::unwrap_or_clone(input), expr)
+                let mut plan = project(Arc::unwrap_or_clone(input), expr)?;
+                if let LogicalPlan::Projection(projection) = &mut plan {
+                    projection.sql_bindings = sql_bindings;
+                }
+                Ok(plan)
             }
             _ => {
                 let is_distinct =

@@ -21,6 +21,7 @@ use datafusion_common::{
     plan_datafusion_err,
 };
 use datafusion_expr::Expr;
+use datafusion_expr::expr::{SqlAggregateBinding, SqlBindingAnnotations};
 use datafusion_expr::logical_plan::{LogicalPlan, LogicalPlanBuilder};
 pub use datafusion_expr::planner::ContextProvider;
 use datafusion_expr::utils::find_column_exprs;
@@ -264,6 +265,7 @@ pub struct PlannerContext {
     set_expr_left_schema: Option<DFSchemaRef>,
     /// The parameters of all lambdas seen so far
     lambda_parameters: HashMap<String, FieldRef>,
+    pub(crate) sql_bindings: Arc<SqlBindingAnnotations>,
 }
 
 impl Default for PlannerContext {
@@ -273,6 +275,22 @@ impl Default for PlannerContext {
 }
 
 impl PlannerContext {
+    pub(crate) fn record_aggregate(
+        &mut self,
+        expression: Expr,
+        levels_out: usize,
+    ) -> Expr {
+        if levels_out != 0 {
+            Arc::make_mut(&mut self.sql_bindings)
+                .aggregates
+                .push(SqlAggregateBinding {
+                    expression: expression.clone(),
+                    levels_out,
+                });
+        }
+        expression
+    }
+
     /// Create an empty PlannerContext
     pub fn new() -> Self {
         Self {
@@ -283,6 +301,7 @@ impl PlannerContext {
             create_table_schema: None,
             set_expr_left_schema: None,
             lambda_parameters: HashMap::new(),
+            sql_bindings: Arc::default(),
         }
     }
 
