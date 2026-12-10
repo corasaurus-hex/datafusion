@@ -470,6 +470,29 @@ current row being processed.
 improve performance. In general correlated subqueries are **less performant**
 than non-correlated subqueries.
 
+With top-down decorrelation enabled, the grouping sets in a correlated
+subquery operate on the rows for the current outer binding. In this example
+`ROLLUP` produces a grouped row and a total for key `1`. Key `2` has no
+matching rows, so its empty grouping set produces a total with count `0`.
+`GROUPING(i.k)` identifies the total rows, and their visible grouping key is
+`NULL`.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.k, g.k AS grouped_key, g.is_total, g.n
+FROM (VALUES (1), (2)) AS o(k)
+CROSS JOIN LATERAL (
+  SELECT i.k, GROUPING(i.k) AS is_total, count(*) AS n
+  FROM (VALUES (1), (1)) AS i(k)
+  WHERE i.k = o.k
+  GROUP BY ROLLUP(i.k)
+) AS g
+ORDER BY o.k, g.is_total;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
 ### Non-correlated subqueries
 
 In a **non-correlated** subquery, the inner query _doesn't_ depend on the outer

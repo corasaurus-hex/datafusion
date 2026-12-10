@@ -119,6 +119,7 @@ fn at_most_one(plan: &LogicalPlan) -> bool {
         LogicalPlan::Projection(projection) => at_most_one(&projection.input),
         LogicalPlan::Filter(filter) => at_most_one(&filter.input),
         LogicalPlan::SubqueryAlias(alias) => at_most_one(&alias.input),
+        LogicalPlan::Aggregate(aggregate) => aggregate.group_expr.is_empty(),
         _ => false,
     }
 }

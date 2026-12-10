@@ -15,16 +15,19 @@ use datafusion_common::TableReference;
 use datafusion_common::config::SqlParserOptions;
 use datafusion_common::datatype::{DataTypeExt, FieldExt};
 use datafusion_common::error::add_possible_columns_to_diag;
-use datafusion_common::{DFSchema, DataFusionError, Result, not_impl_err, plan_err};
+use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion_common::{
+    Column, DFSchema, DataFusionError, Result, not_impl_err, plan_err,
+};
 use datafusion_common::{
     DFSchemaRef, Diagnostic, SchemaError, field_not_found, internal_err,
     plan_datafusion_err,
 };
-use datafusion_expr::Expr;
 use datafusion_expr::expr::{SqlAggregateBinding, SqlBindingAnnotations};
 use datafusion_expr::logical_plan::{LogicalPlan, LogicalPlanBuilder};
 pub use datafusion_expr::planner::ContextProvider;
 use datafusion_expr::utils::find_column_exprs;
+use datafusion_expr::{Expr, ExprSchemable};
 use sqlparser::ast::{ArrayElemTypeDef, ExactNumberInfo, TimezoneInfo};
 use sqlparser::ast::{ColumnDef as SQLColumnDef, ColumnOption};
 use sqlparser::ast::{DataType as SQLDataType, Ident, ObjectName, TableAlias};
@@ -266,7 +269,11 @@ pub struct PlannerContext {
     /// The parameters of all lambdas seen so far
     lambda_parameters: HashMap<String, FieldRef>,
     pub(crate) sql_bindings: Arc<SqlBindingAnnotations>,
+    owned_aggregates: Option<AggregateScope>,
+    outer_aggregate_scopes: Vec<Option<AggregateScope>>,
 }
+
+type AggregateScope = Arc<Mutex<Vec<Expr>>>;
 
 impl Default for PlannerContext {
     fn default() -> Self {
@@ -279,16 +286,76 @@ impl PlannerContext {
         &mut self,
         expression: Expr,
         levels_out: usize,
-    ) -> Expr {
-        if levels_out != 0 {
-            Arc::make_mut(&mut self.sql_bindings)
-                .aggregates
-                .push(SqlAggregateBinding {
-                    expression: expression.clone(),
-                    levels_out,
-                });
+        move_to_owner: bool,
+    ) -> Result<Expr> {
+        if levels_out == 0 {
+            return Ok(expression);
         }
-        expression
+        Arc::make_mut(&mut self.sql_bindings)
+            .aggregates
+            .push(SqlAggregateBinding {
+                expression: expression.clone(),
+                levels_out,
+            });
+        if !move_to_owner {
+            return Ok(expression);
+        }
+        let index = self.outer_queries_schemas_stack.len() - levels_out;
+        let Some(owner) = &self.outer_aggregate_scopes[index] else {
+            return plan_err!(
+                "An outer-owned aggregate must be used after the owning query's FROM and WHERE clauses"
+            );
+        };
+        let owner_schema = &self.outer_queries_schemas_stack[index];
+        let local = expression
+            .clone()
+            .transform_up(|expr| match &expr {
+                Expr::OuterReferenceColumn(field, column) => {
+                    let reference = self.sql_bindings.references.iter().find(|reference| Arc::ptr_eq(&reference.reference, field));
+                    if reference.is_some_and(|reference| reference.levels_out == levels_out) {
+                        Ok(Transformed::yes(Expr::Column(column.clone())))
+                    } else {
+                        not_impl_err!("An outer-owned aggregate with operands from multiple outer query levels is not supported")
+                    }
+                }
+                _ => Ok(Transformed::no(expr)),
+            })
+            .data()?;
+        let relation = TableReference::bare("__datafusion_outer_aggregate");
+        let mut aggregates = owner.lock().expect("SQL aggregate scope");
+        let start = aggregates.len();
+        let max_conflicts = owner_schema.fields().len() + start;
+        let name = (start..=start + max_conflicts)
+            .map(|n| format!("aggregate_{n}"))
+            .find(|name| {
+                owner_schema.field_with_name(Some(&relation), name).is_err()
+                    && aggregates
+                        .iter()
+                        .all(|expr| expr.qualified_name().1 != *name)
+            })
+            .expect("fresh SQL aggregate name");
+        let named = local
+            .unalias()
+            .alias_qualified(Some(relation.clone()), &name);
+        let (_, field) = named.to_field(owner_schema)?;
+        aggregates.push(named);
+        let capture =
+            Expr::OuterReferenceColumn(field, Column::new(Some(relation), name));
+        let (qualifier, name) = expression.qualified_name();
+        Ok(capture.alias_qualified(qualifier, name))
+    }
+
+    pub(crate) fn start_aggregate_scope(&mut self, enabled: bool) {
+        self.owned_aggregates = enabled.then(Arc::default);
+    }
+
+    pub(crate) fn take_owned_aggregates(&mut self) -> Vec<Expr> {
+        match self.owned_aggregates.take() {
+            Some(aggregates) => {
+                std::mem::take(&mut *aggregates.lock().expect("SQL aggregate scope"))
+            }
+            None => vec![],
+        }
     }
 
     /// Create an empty PlannerContext
@@ -302,6 +369,8 @@ impl PlannerContext {
             set_expr_left_schema: None,
             lambda_parameters: HashMap::new(),
             sql_bindings: Arc::default(),
+            owned_aggregates: None,
+            outer_aggregate_scopes: vec![],
         }
     }
 
@@ -340,6 +409,8 @@ impl PlannerContext {
     /// any
     pub fn append_outer_query_schema(&mut self, schema: DFSchemaRef) {
         self.outer_queries_schemas_stack.push(schema);
+        self.outer_aggregate_scopes
+            .push(self.owned_aggregates.clone());
     }
 
     /// The schema of the adjacent outer relation
@@ -349,6 +420,7 @@ impl PlannerContext {
 
     /// Remove the schema of the adjacent outer relation
     pub fn pop_outer_query_schema(&mut self) -> Option<DFSchemaRef> {
+        self.outer_aggregate_scopes.pop();
         self.outer_queries_schemas_stack.pop()
     }
 

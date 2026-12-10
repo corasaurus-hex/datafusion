@@ -1394,6 +1394,10 @@ INSERT INTO t0(v0, v1) VALUES (1, 1), (1, 2), (3, 3), (4, 4);
 statement ok
 INSERT INTO t1(v0, v1) VALUES (1, 1), (3, 2), (3, 5);
 
+# Snapshot of the legacy optimizer plan.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query TT
 explain SELECT *
 FROM t0,
@@ -1415,6 +1419,9 @@ physical_plan
 06)----------AggregateExec: mode=Partial, gby=[v0@0 as v0], aggr=[sum(t1.v1)]
 07)------------DataSourceExec: partitions=1, partition_sizes=[1]
 08)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 query III
 SELECT *

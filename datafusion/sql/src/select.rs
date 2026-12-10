@@ -146,6 +146,12 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         self.match_window_definitions(&mut query_order_by, &select.named_window)?;
 
         // Process the SELECT expressions
+        planner_context.start_aggregate_scope(
+            self.context_provider
+                .options()
+                .optimizer
+                .enable_top_down_decorrelation,
+        );
         let select_exprs = self.prepare_select_exprs(
             &base_plan,
             select.projection,
@@ -426,7 +432,6 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             )?;
         }
 
-        // The legacy collection still determines the executable slots in this step.
         // First, find aggregates in SELECT, HAVING, and QUALIFY
         let select_having_qualify_aggrs = find_aggregate_exprs(
             select_exprs
@@ -449,6 +454,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 aggr_exprs.push(extra_aggr);
             }
         }
+        aggr_exprs.extend(planner_context.take_owned_aggregates());
 
         // Process group by, aggregation or having
         let AggregatePlanResult {

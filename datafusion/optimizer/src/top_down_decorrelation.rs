@@ -524,6 +524,10 @@ fn subquery(expr: &Expr) -> Option<&Subquery> {
     }
 }
 
+fn has_aggregate(plan: &LogicalPlan) -> Result<bool> {
+    plan.exists(|node| Ok(matches!(node, LogicalPlan::Aggregate(_))))
+}
+
 fn lateral_subquery(plan: &LogicalPlan) -> Option<&Subquery> {
     match plan {
         LogicalPlan::Subquery(subquery) => Some(subquery),

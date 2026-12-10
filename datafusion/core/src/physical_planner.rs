@@ -4607,11 +4607,12 @@ mod tests {
         let plan = plan_sql(query).await?;
 
         let formatted = format!("{plan:?}");
-        assert_eq!(formatted.matches("ScalarSubqueryExec").count(), 1);
+        assert_contains!(&formatted, "ScalarSubqueryExec");
         assert!(
             formatted.contains("HashJoinExec")
                 || formatted.contains("SortMergeJoinExec")
                 || formatted.contains("NestedLoopJoinExec")
+                || formatted.contains("ScalarDemandExec")
         );
 
         let batches = collect_sql(query).await?;

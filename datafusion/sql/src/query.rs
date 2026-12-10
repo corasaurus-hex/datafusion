@@ -34,6 +34,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         // It also inherits the CTEs from the outer query by cloning the outer planner context.
         let mut query_plan_context = outer_planner_context.clone();
         query_plan_context.sql_bindings = Arc::default();
+        query_plan_context.start_aggregate_scope(false);
         let planner_context = &mut query_plan_context;
 
         let Query {

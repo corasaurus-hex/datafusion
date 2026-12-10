@@ -619,3 +619,51 @@ async fn live_outer_returns_first_row_and_releases_on_drop() -> DFResult<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn live_outer_aggregate_returns_before_eof() -> DFResult<()> {
+    let mut config = SessionConfig::new();
+    config.options_mut().set(DECORRELATION_OPTION, "true")?;
+    let ctx = SessionContext::new_with_config(config);
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int64Array::from(vec![1]))],
+    )?;
+    let dropped = Arc::new(Notify::new());
+    let source = StreamingTable::try_new(
+        schema,
+        vec![Arc::new(OpenEnded {
+            batch,
+            dropped: Arc::clone(&dropped),
+        })],
+    )?
+    .with_infinite_table(true);
+    ctx.register_table("live", Arc::new(source))?;
+    let sql =
+        "SELECT o.k, (SELECT SUM(i.v) FROM (VALUES (1), (2)) i(v) WHERE i.v <= o.k) AS s
+               FROM live o LIMIT 1";
+    let frame = ctx.sql(sql).await?;
+    let task = Arc::new(frame.task_ctx());
+    let plan = frame.create_physical_plan().await?;
+    let mut stream = execute_stream(plan, task)?;
+    let first = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        .await
+        .expect("the aggregate must return while the outer input remains pending")
+        .expect("first outer binding")?;
+    datafusion::assert_batches_eq!(
+        [
+            "+---+---+",
+            "| k | s |",
+            "+---+---+",
+            "| 1 | 1 |",
+            "+---+---+"
+        ],
+        &[first]
+    );
+    drop(stream);
+    tokio::time::timeout(Duration::from_secs(3), dropped.notified())
+        .await
+        .expect("dropping execution must release the outer stream");
+    Ok(())
+}

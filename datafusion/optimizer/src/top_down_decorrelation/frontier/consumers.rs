@@ -123,14 +123,25 @@ impl Frontier<'_> {
         id: usize,
     ) -> Result<RewrittenSubtree> {
         let slots = self.binding_slots(&left, id)?;
-        if !slots.is_empty()
+        let Consumer::Exists { negated } = self.index.dependencies[id].consumer else {
+            return internal_err!("missing EXISTS consumer");
+        };
+        if !negated
+            && !slots.is_empty()
             && left.output.representatives.is_empty()
             && let Some(right) = self.linear_equality_right(id, &slots)?
         {
             let on = binding_keys(&left.plan, &right, &slots)?;
             return checked(
                 original,
-                semi_join(left.plan, right.plan, on, NullEquality::NullEqualsNothing)?,
+                consumer_join(
+                    left.plan,
+                    right.plan,
+                    JoinType::LeftSemi,
+                    on,
+                    None,
+                    NullEquality::NullEqualsNothing,
+                )?,
                 left.output.representatives,
             );
         }
@@ -138,10 +149,22 @@ impl Frontier<'_> {
         let on = binding_keys(&inputs.left, &inputs.right, &inputs.slots)?;
         // A domain column identifies an outer binding even when its value is NULL.
         let null_equality = inputs.null_equality();
-        let semi = semi_join(inputs.left, inputs.right.plan, on, null_equality)?;
+        let kind = if negated {
+            JoinType::LeftAnti
+        } else {
+            JoinType::LeftSemi
+        };
+        let joined = consumer_join(
+            inputs.left,
+            inputs.right.plan,
+            kind,
+            on,
+            None,
+            null_equality,
+        )?;
         checked(
             original,
-            with_materialized(semi, inputs.materialized)?,
+            with_materialized(joined, inputs.materialized)?,
             left.output.representatives,
         )
     }
@@ -155,6 +178,27 @@ impl Frontier<'_> {
         let inputs = self.dependent_inputs(left.plan, id, slots)?;
         let dependency = &self.index.dependencies[id];
         let (plan, value) = match &dependency.consumer {
+            Consumer::Exists { negated } => {
+                let null_equality = inputs.null_equality();
+                let right = alias_right(inputs.right, self.name())?;
+                let on = binding_keys(&inputs.left, &right, &inputs.slots)?;
+                let joined = consumer_join(
+                    inputs.left,
+                    right.plan,
+                    JoinType::LeftMark,
+                    on,
+                    None,
+                    null_equality,
+                )?;
+                let value =
+                    column_at(joined.schema(), joined.schema().fields().len() - 1);
+                let value = if *negated {
+                    Expr::Not(Box::new(value))
+                } else {
+                    value
+                };
+                (with_materialized(joined, inputs.materialized)?, value)
+            }
             Consumer::Single { at_most_one: true } => {
                 debug_assert_eq!(dependency.demand.rows, RightRows::SecondRow);
                 let null_equality = inputs.null_equality();

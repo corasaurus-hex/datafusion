@@ -17,6 +17,7 @@ use super::invariants::{
 };
 use super::{DdlStatement, information_schema};
 use crate::builder::{unique_field_aliases, unnest_with_options};
+use crate::dependent_scalar::ScalarCapture;
 use crate::expr::{
     Alias, Placeholder, Sort as SortExpr, SqlBindingAnnotations, WindowFunction,
     WindowFunctionParams,
@@ -1616,6 +1617,11 @@ impl LogicalPlan {
                 Distinct::All(input) | Distinct::On(DistinctOn { input, .. }),
             ) => input.max_rows(),
             LogicalPlan::Values(v) => Some(v.values.len()),
+            LogicalPlan::Extension(extension)
+                if extension.node.as_any().is::<ScalarCapture>() =>
+            {
+                Some(1)
+            }
             LogicalPlan::Unnest(_) => None,
             LogicalPlan::Ddl(_)
             | LogicalPlan::Explain(_)
@@ -1692,6 +1698,11 @@ impl LogicalPlan {
                 Distinct::All(input) | Distinct::On(DistinctOn { input, .. }),
             ) => usize::from(input.min_rows() > 0),
             LogicalPlan::Values(values) => values.values.len(),
+            LogicalPlan::Extension(extension)
+                if extension.node.as_any().is::<ScalarCapture>() =>
+            {
+                1
+            }
             LogicalPlan::TableScan(_)
             | LogicalPlan::RecursiveQuery(_)
             | LogicalPlan::Unnest(_)

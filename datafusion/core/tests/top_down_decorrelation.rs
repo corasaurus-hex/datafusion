@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+#[path = "top_down_decorrelation/aggregates.rs"]
+mod aggregates;
 #[path = "top_down_decorrelation/cases.rs"]
 mod cases;
 #[path = "top_down_decorrelation/consumers.rs"]
@@ -267,7 +269,7 @@ async fn sql_aggregate_owner_is_available_after_type_coercion() -> DFResult<()> 
             plan,
             state.config_options(),
             |plan, rule| {
-                if rule.name() != "top_down_decorrelation_analysis" {
+                if rule.name() != "type_coercion" {
                     return;
                 }
                 let mut depths = Vec::new();

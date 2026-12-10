@@ -11,8 +11,8 @@ use datafusion_common::{DFSchema, DFSchemaRef, Result, internal_err};
 
 use crate::logical_plan::{Extension, UserDefinedLogicalNodeCore};
 use crate::{
-    ColumnarValue, Expr, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
-    Signature, Volatility,
+    ColumnarValue, Expr, LogicalPlan, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
+    ScalarUDFImpl, Signature, Volatility,
 };
 
 /// Reads a binding value supplied by an active dependent scalar call.
@@ -136,6 +136,10 @@ impl ScalarUDFImpl for DependentScalar {
 
     fn return_type(&self, types: &[DataType]) -> Result<DataType> {
         Ok(types[0].clone())
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
+        Ok(Arc::clone(&args.arg_fields[0]))
     }
 
     fn short_circuits(&self) -> bool {

@@ -110,6 +110,18 @@ pub trait TableSource: Any + Sync + Send {
         false
     }
 
+    /// Whether executing this scan reads a bounded in-memory snapshot with no provider calls.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn is_bounded_memory_scan(&self) -> bool {
+        false
+    }
+
     /// Get the Logical plan of this table provider, if available.
     ///
     /// For example, a view may have a logical plan, but a CSV file does not.

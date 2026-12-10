@@ -5,28 +5,31 @@
 use datafusion_common::tree_node::{Transformed, TransformedResult};
 use datafusion_common::{DFSchema, Spans, internal_datafusion_err};
 use datafusion_expr::dependent_scalar::{DependentScalar, ScalarCapture};
+use datafusion_expr::expr_rewriter::NamePreserver;
 
 use super::*;
 
 pub(super) fn lower_guarded_dependents(plan: LogicalPlan) -> Result<LogicalPlan> {
     plan.transform_up_with_subqueries(|node| {
-        let (input_schema, bound) = match node {
-            LogicalPlan::Projection(ref projection) => (
-                Arc::clone(projection.input.schema()),
-                projection.input.max_rows(),
-            ),
-            LogicalPlan::Filter(ref filter) => {
-                (Arc::clone(filter.input.schema()), filter.input.max_rows())
+        let input = match &node {
+            LogicalPlan::Projection(projection) => &projection.input,
+            LogicalPlan::Filter(filter) => &filter.input,
+            _ => {
+                return match node {
+                    LogicalPlan::Aggregate(aggregate) => {
+                        localize_aggregate_demands(aggregate)
+                    }
+                    LogicalPlan::Sort(sort) => localize_sort_demands(sort),
+                    LogicalPlan::Window(window) => localize_window_demands(window),
+                    LogicalPlan::Join(ref join) => lateral_values_demands(join),
+                    _ => Ok(Transformed::no(node)),
+                };
             }
-            LogicalPlan::Aggregate(aggregate) => {
-                return localize_aggregate_demands(aggregate);
-            }
-            LogicalPlan::Sort(sort) => return localize_sort_demands(sort),
-            LogicalPlan::Window(window) => return localize_window_demands(window),
-            LogicalPlan::Join(ref join) => return lateral_values_demands(join),
-            _ => return Ok(Transformed::no(node)),
         };
-        node.map_expressions(|expr| lower(expr, &input_schema, bound, false))
+        let input_schema = Arc::clone(input.schema());
+        let bound = input.max_rows();
+        let aggregate_output = matches!(input.as_ref(), LogicalPlan::Aggregate(_));
+        node.map_expressions(|expr| lower(expr, &input_schema, bound, aggregate_output))
     })
     .data()
 }
@@ -39,8 +42,8 @@ fn lower(
     guarded: bool,
 ) -> Result<Transformed<Expr>> {
     if let Expr::ScalarSubquery(subquery) = &expr
-        && guarded
         && !subquery.outer_ref_columns.is_empty()
+        && (guarded || has_aggregate(&subquery.subquery)?)
         && let Some(result) = dependent(&expr, subquery, schema, bound)?
     {
         return Ok(Transformed::yes(result));
@@ -69,6 +72,7 @@ fn dependent(
 
     const MAX_CACHED_BINDINGS: usize = 4096;
     let mut repeatable = bound.is_some_and(|rows| rows <= MAX_CACHED_BINDINGS);
+    let has_aggregate = has_aggregate(&query.subquery)?;
     let admissible = !query.subquery.exists(|node| {
         match node {
             LogicalPlan::Projection(_)
@@ -76,7 +80,14 @@ fn dependent(
             | LogicalPlan::SubqueryAlias(_)
             | LogicalPlan::EmptyRelation(_)
             | LogicalPlan::Values(_) => {}
-            LogicalPlan::TableScan(_) => repeatable = false,
+            LogicalPlan::Aggregate(aggregate) => {
+                repeatable &= frontier::aggregate::finite(aggregate, true, false)?;
+            }
+            LogicalPlan::TableScan(scan)
+                if !has_aggregate || scan.source.is_bounded_memory_scan() =>
+            {
+                repeatable = false;
+            }
             _ => return Ok(true),
         }
         let input = node
@@ -94,7 +105,9 @@ fn dependent(
             })? {
                 return Ok(true);
             }
-            repeatable &= frontier::total(&expr, input, true)?;
+            if !matches!(node, LogicalPlan::Aggregate(_)) {
+                repeatable &= frontier::total(&expr, input, true)?;
+            }
         }
         Ok(false)
     })?;
@@ -106,24 +119,35 @@ fn dependent(
         .as_ref()
         .clone()
         .transform_up(|node| {
+            let names = NamePreserver::new(&node);
+            let mut substitute = |expr: Expr| {
+                let name = names.save(&expr);
+                Ok(expr
+                    .transform_up(|expr| {
+                        let Expr::OuterReferenceColumn(field, _) = &expr else {
+                            return Ok(Transformed::no(expr));
+                        };
+                        let slot = slots
+                            .iter()
+                            .position(|(capture, _)| **capture == expr)
+                            .ok_or_else(|| {
+                                internal_datafusion_err!("no bound slot for {expr}")
+                            })?;
+                        let body = ScalarCapture::plan(slot, Arc::clone(field))?;
+                        Ok(Transformed::yes(Expr::ScalarSubquery(Subquery {
+                            subquery: Arc::new(body),
+                            outer_ref_columns: vec![],
+                            spans: Spans::new(),
+                        })))
+                    })?
+                    .update_data(|expr| name.restore(expr)))
+            };
             node.map_expressions(|expr| {
-                expr.transform_up(|expr| {
-                    let Expr::OuterReferenceColumn(field, _) = &expr else {
-                        return Ok(Transformed::no(expr));
-                    };
-                    let slot = slots
-                        .iter()
-                        .position(|(capture, _)| **capture == expr)
-                        .ok_or_else(|| {
-                            internal_datafusion_err!("no bound slot for {expr}")
-                        })?;
-                    let body = ScalarCapture::plan(slot, Arc::clone(field))?;
-                    Ok(Transformed::yes(Expr::ScalarSubquery(Subquery {
-                        subquery: Arc::new(body),
-                        outer_ref_columns: vec![],
-                        spans: Spans::new(),
-                    })))
-                })
+                if matches!(expr, Expr::GroupingSet(_)) {
+                    expr.map_children(&mut substitute)
+                } else {
+                    substitute(expr)
+                }
             })
         })
         .data()?;

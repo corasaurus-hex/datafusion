@@ -8,14 +8,15 @@ use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
 
-use arrow::datatypes::{DataType, FieldRef};
+use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::{
-    Column, DFSchema, Dependency, Diagnostic, HashSet, Result, Span, datatype::FieldExt,
-    internal_datafusion_err, internal_err, not_impl_err, plan_datafusion_err, plan_err,
+    Column, DFSchema, Dependency, Diagnostic, HashMap, HashSet, Result, Span,
+    datatype::FieldExt, internal_datafusion_err, internal_err, not_impl_err,
+    plan_datafusion_err, plan_err,
 };
 use datafusion_expr::{
-    Expr, ExprSchemable, LambdaParametersProgress, SortExpr, ValueOrLambda, WindowFrame,
-    WindowFunctionDefinition,
+    Expr, ExprSchemable, LambdaParametersProgress, LogicalPlan, SortExpr, ValueOrLambda,
+    WindowFrame, WindowFunctionDefinition,
     arguments::ArgumentName,
     expr::{
         self, HigherOrderFunction, Lambda, NullTreatment, ScalarFunction, Unnest,
@@ -910,6 +911,11 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     order_by,
                     null_treatment,
                 };
+                let move_to_owner = self
+                    .context_provider
+                    .options()
+                    .optimizer
+                    .enable_top_down_decorrelation;
                 let levels_out = aggregate_owner(
                     aggregate_expr
                         .args
@@ -917,12 +923,16 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                         .chain(aggregate_expr.order_by.iter().map(|sort| &sort.expr))
                         .chain(aggregate_expr.filter.as_deref()),
                     planner_context,
+                    move_to_owner,
                 )?;
                 for planner in self.context_provider.get_expr_planners().iter() {
                     match planner.plan_aggregate(aggregate_expr)? {
                         PlannerResult::Planned(expr) => {
-                            return Ok(planner_context
-                                .record_aggregate(with_star_name(expr), levels_out));
+                            return planner_context.record_aggregate(
+                                with_star_name(expr),
+                                levels_out,
+                                move_to_owner,
+                            );
                         }
                         PlannerResult::Original(expr) => aggregate_expr = expr,
                     }
@@ -953,8 +963,11 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 );
 
                 if name.eq_ignore_ascii_case(inner.func.name()) {
-                    return Ok(planner_context
-                        .record_aggregate(Expr::AggregateFunction(inner), levels_out));
+                    return planner_context.record_aggregate(
+                        Expr::AggregateFunction(inner),
+                        levels_out,
+                        move_to_owner,
+                    );
                 } else {
                     // If the function is called by an alias, a verbose string representation is created
                     // (e.g., "my_alias(arg1, arg2)") and the expression is wrapped in an `Alias`
@@ -968,10 +981,11 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                         .join(",");
                     let verbose_alias = format!("{name}({arg_names})");
 
-                    return Ok(planner_context.record_aggregate(
+                    return planner_context.record_aggregate(
                         Expr::AggregateFunction(inner).alias(verbose_alias),
                         levels_out,
-                    ));
+                        move_to_owner,
+                    );
                 }
             }
         }
@@ -1285,32 +1299,100 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
 fn aggregate_owner<'a>(
     operands: impl Iterator<Item = &'a Expr>,
     planner_context: &PlannerContext,
+    move_to_owner: bool,
 ) -> Result<usize> {
-    if planner_context.sql_bindings.references.is_empty() {
+    if planner_context.outer_queries_schemas().is_empty() {
         return Ok(0);
     }
+    let references = planner_context
+        .sql_bindings
+        .references
+        .iter()
+        .map(|reference| (Arc::as_ptr(&reference.reference), reference.levels_out))
+        .collect();
     let mut closest = None;
+    let mut nested_capture = false;
     for operand in operands {
-        operand.apply(|node| {
-            let levels_out = match node {
-                Expr::Column(_) => Some(0),
-                Expr::OuterReferenceColumn(field, _) => planner_context
-                    .sql_bindings
-                    .references
-                    .iter()
-                    .find(|reference| Arc::ptr_eq(&reference.reference, field))
-                    .map(|reference| reference.levels_out),
-                _ => None,
-            };
-            if let Some(levels_out) = levels_out {
-                closest = Some(
-                    closest.map_or(levels_out, |current: usize| current.min(levels_out)),
-                );
-            }
+        let (level, captures) =
+            aggregate_operand_level(operand, &references, 0, move_to_owner)?;
+        closest = closest.into_iter().chain(level).min();
+        nested_capture |= captures;
+    }
+    let levels_out = closest.unwrap_or(0);
+    if levels_out > 0 && nested_capture {
+        return not_impl_err!(
+            "An outer-owned aggregate with a correlated subquery operand cannot be moved to its owner"
+        );
+    }
+    Ok(levels_out)
+}
+
+#[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+fn aggregate_operand_level(
+    operand: &Expr,
+    references: &HashMap<*const Field, usize>,
+    depth: usize,
+    inspect_subqueries: bool,
+) -> Result<(Option<usize>, bool)> {
+    let mut closest = None;
+    let mut nested_capture = false;
+    operand.apply(|node| {
+        let subquery = match node {
+            Expr::ScalarSubquery(subquery) => Some(subquery),
+            Expr::Exists(exists) => Some(&exists.subquery),
+            Expr::InSubquery(in_list) => Some(&in_list.subquery),
+            Expr::SetComparison(comparison) => Some(&comparison.subquery),
+            _ => None,
+        };
+        let level = match node {
+            Expr::Column(_) if depth == 0 => Some(0),
+            Expr::OuterReferenceColumn(field, _) => references
+                .get(&Arc::as_ptr(field))
+                .and_then(|level| level.checked_sub(depth)),
+            _ => None,
+        };
+        closest = closest.into_iter().chain(level).min();
+        if inspect_subqueries && let Some(subquery) = subquery {
+            let level = aggregate_subquery_level(&subquery.subquery, depth + 1)?;
+            nested_capture |= level.is_some();
+            closest = closest.into_iter().chain(level).min();
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok((closest, nested_capture))
+}
+
+#[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+fn aggregate_subquery_level(plan: &LogicalPlan, depth: usize) -> Result<Option<usize>> {
+    let mut references = HashMap::new();
+    plan.apply(|node| {
+        if matches!(node, LogicalPlan::Subquery(_)) {
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        if let LogicalPlan::Projection(projection) = node
+            && let Some(bindings) = projection.sql_bindings()
+        {
+            references.extend(bindings.references.iter().map(|reference| {
+                (Arc::as_ptr(&reference.reference), reference.levels_out)
+            }));
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    let mut closest = None;
+    plan.apply(|node| {
+        if let LogicalPlan::Subquery(subquery) = node {
+            let level = aggregate_subquery_level(&subquery.subquery, depth + 1)?;
+            closest = closest.into_iter().chain(level).min();
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        node.apply_expressions(|expr| {
+            let (level, _) = aggregate_operand_level(expr, &references, depth, true)?;
+            closest = closest.into_iter().chain(level).min();
             Ok(TreeNodeRecursion::Continue)
         })?;
-    }
-    Ok(closest.unwrap_or(0))
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(closest)
 }
 
 /// After normalization with [normalize_ident], check whether all params are unique

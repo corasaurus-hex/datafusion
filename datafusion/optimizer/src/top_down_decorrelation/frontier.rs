@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use datafusion_common::arrow::datatypes::DataType;
+use datafusion_common::arrow::datatypes::{DataType, TimeUnit};
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::tree_node::{Transformed, TransformedResult};
 use datafusion_common::{
@@ -19,6 +19,7 @@ use datafusion_expr::{
 
 use super::*;
 
+pub(super) mod aggregate;
 mod consumers;
 mod equality;
 
@@ -27,17 +28,28 @@ pub(super) fn rewrite(plan: LogicalPlan, index: &BindingIndex) -> Result<Logical
         return Ok(plan);
     }
     let plan = Arc::new(plan);
-    let admission = if index.dependencies.iter().all(|dep| match &dep.consumer {
-        Consumer::Exists { negated } => !negated,
-        Consumer::Single { at_most_one } => {
-            *at_most_one && !dep.accesses.is_empty() && dep.usage.guards.is_empty()
-        }
-        Consumer::Mark(_) => !dep.accesses.is_empty() && dep.usage.guards.is_empty(),
-        Consumer::Apply(kind) => {
-            matches!(kind, JoinType::Inner | JoinType::Left) && !dep.accesses.is_empty()
-        }
-    }) && finite(&plan, true, true)?
-    {
+    let mut memory_scans = false;
+    let mut admissible = true;
+    for dep in &index.dependencies {
+        let aggregate = !dep.accesses.is_empty() && has_aggregate(&dep.right.plan)?;
+        memory_scans |= aggregate;
+        admissible &= match &dep.consumer {
+            Consumer::Exists { negated } => !negated || aggregate,
+            Consumer::Single { at_most_one } => {
+                *at_most_one && !dep.accesses.is_empty() && dep.usage.guards.is_empty()
+            }
+            Consumer::Mark(_) => !dep.accesses.is_empty() && dep.usage.guards.is_empty(),
+            Consumer::Apply(kind) => {
+                matches!(kind, JoinType::Inner | JoinType::Left)
+                    && !dep.accesses.is_empty()
+            }
+        };
+    }
+    let aggregate_admission = AggregateAdmission {
+        memory_scans,
+        fallible_operands: fully_demanded_lateral(&plan),
+    };
+    let admission = if admissible && finite(&plan, true, true, aggregate_admission)? {
         Admission::Bounded
     } else if let Some(join) = streaming_equality(&plan, index)? {
         Admission::StreamingEquality(join)
@@ -101,6 +113,8 @@ fn exact_type(data_type: &DataType) -> bool {
             | DataType::UInt16
             | DataType::UInt32
             | DataType::UInt64
+            | DataType::Date32
+            | DataType::Date64
             | DataType::Utf8
             | DataType::LargeUtf8
             | DataType::Utf8View
@@ -147,9 +161,20 @@ pub(super) fn total(expr: &Expr, schema: &DFSchema, outer: bool) -> Result<bool>
             total(expr, schema, outer)?
         }
         Expr::Cast(cast) => {
-            total(&cast.expr, schema, outer)?
-                && (cast.expr.get_type(schema)? == cast.field.data_type().clone()
-                    || cast.expr.get_type(schema)? == DataType::Null)
+            let source = cast.expr.get_type(schema)?;
+            let target = cast.field.data_type();
+            (total(&cast.expr, schema, outer)?
+                && (&source == target
+                    || source == DataType::Null
+                    || matches!((&source, target), (DataType::Int32, DataType::Int64))
+                    // Every timezone-free i64 microsecond or nanosecond timestamp
+                    // fits in an i32 count of days.
+                    || matches!((&source, target), (
+                        DataType::Timestamp(TimeUnit::Microsecond | TimeUnit::Nanosecond, None),
+                        DataType::Date32,
+                    ))))
+                || (target == &DataType::Int32
+                    && aggregate::safe_grouping_mask(&cast.expr))
         }
         _ => false,
     })
@@ -162,8 +187,28 @@ fn unalias(mut expr: &Expr) -> &Expr {
     expr
 }
 
+#[derive(Clone, Copy, Default)]
+struct AggregateAdmission {
+    memory_scans: bool,
+    fallible_operands: bool,
+}
+
+impl AggregateAdmission {
+    fn total(self) -> Self {
+        Self {
+            fallible_operands: false,
+            ..self
+        }
+    }
+}
+
 #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
-fn finite(plan: &LogicalPlan, dependencies: bool, outside: bool) -> Result<bool> {
+fn finite(
+    plan: &LogicalPlan,
+    dependencies: bool,
+    outside: bool,
+    aggregate_admission: AggregateAdmission,
+) -> Result<bool> {
     match plan {
         LogicalPlan::Values(values) => {
             for expr in values.values.iter().flatten() {
@@ -173,6 +218,10 @@ fn finite(plan: &LogicalPlan, dependencies: bool, outside: bool) -> Result<bool>
             }
         }
         LogicalPlan::EmptyRelation(_) | LogicalPlan::SubqueryAlias(_) => {}
+        LogicalPlan::TableScan(scan)
+            if aggregate_admission.memory_scans
+                && scan.filters.is_empty()
+                && scan.source.is_bounded_memory_scan() => {}
         LogicalPlan::Projection(projection) => {
             for expr in &projection.expr {
                 if dependencies
@@ -180,35 +229,23 @@ fn finite(plan: &LogicalPlan, dependencies: bool, outside: bool) -> Result<bool>
                         Consumer::from_expr(unalias(expr))?
                 {
                     match consumer {
+                        Consumer::Exists { .. } => {}
                         Consumer::Single { at_most_one: true }
                             if subquery.subquery.schema().fields().len() == 1 => {}
                         Consumer::Mark(mark)
-                            if matches!(
-                                mark.comparison,
-                                Operator::Eq
-                                    | Operator::NotEq
-                                    | Operator::Lt
-                                    | Operator::LtEq
-                                    | Operator::Gt
-                                    | Operator::GtEq
-                            ) && mark.left.len()
-                                == subquery.subquery.schema().fields().len() =>
-                        {
-                            for (expr, field) in
-                                mark.left.iter().zip(subquery.subquery.schema().fields())
-                            {
-                                if !total(expr, projection.input.schema(), true)?
-                                    || !exact_type(field.data_type())
-                                    || &expr.get_type(projection.input.schema())?
-                                        != field.data_type()
-                                {
-                                    return Ok(false);
-                                }
-                            }
-                        }
+                            if finite_mark(
+                                &mark,
+                                subquery,
+                                projection.input.schema(),
+                            )? => {}
                         _ => return Ok(false),
                     }
-                    if !finite(&subquery.subquery, true, false)? {
+                    if !finite(
+                        &subquery.subquery,
+                        true,
+                        false,
+                        aggregate_admission.total(),
+                    )? {
                         return Ok(false);
                     }
                 } else if !total(expr, projection.input.schema(), dependencies)? {
@@ -216,12 +253,34 @@ fn finite(plan: &LogicalPlan, dependencies: bool, outside: bool) -> Result<bool>
                 }
             }
         }
+        LogicalPlan::Aggregate(aggregate)
+            if aggregate::finite(
+                aggregate,
+                dependencies,
+                aggregate_admission.fallible_operands,
+            )? => {}
         LogicalPlan::Filter(filter) => {
             for expr in split_conjunction(&filter.predicate) {
-                if let Expr::Exists(exists) = expr {
+                if let Some((subquery, consumer)) = Consumer::from_expr(expr)? {
                     if !dependencies
-                        || exists.negated
-                        || !finite(&exists.subquery.subquery, dependencies, false)?
+                        || !match consumer {
+                            Consumer::Exists { .. } => true,
+                            Consumer::Mark(mark) => {
+                                has_aggregate(&subquery.subquery)?
+                                    && finite_mark(
+                                        &mark,
+                                        subquery,
+                                        filter.input.schema(),
+                                    )?
+                            }
+                            _ => false,
+                        }
+                        || !finite(
+                            &subquery.subquery,
+                            dependencies,
+                            false,
+                            aggregate_admission.total(),
+                        )?
                     {
                         return Ok(false);
                     }
@@ -231,7 +290,7 @@ fn finite(plan: &LogicalPlan, dependencies: bool, outside: bool) -> Result<bool>
             }
             // A shared left bag has no order guarantee. An explicit sort can
             // surround this rewrite but cannot be absorbed into that bag.
-            return finite(&filter.input, dependencies, false);
+            return finite(&filter.input, dependencies, false, aggregate_admission);
         }
         LogicalPlan::Join(join)
             if dependencies && lateral_subquery(&join.right).is_some() =>
@@ -242,8 +301,8 @@ fn finite(plan: &LogicalPlan, dependencies: bool, outside: bool) -> Result<bool>
                 && join.filter.as_ref().is_none_or(|filter| {
                     matches!(filter, Expr::Literal(ScalarValue::Boolean(Some(true)), _))
                 })
-                && finite(&join.left, true, false)?
-                && finite(&subquery.subquery, true, false)?);
+                && finite(&join.left, true, false, aggregate_admission.total())?
+                && finite(&subquery.subquery, true, false, aggregate_admission)?);
         }
         LogicalPlan::Join(join)
             if join.join_type == JoinType::Inner
@@ -251,7 +310,8 @@ fn finite(plan: &LogicalPlan, dependencies: bool, outside: bool) -> Result<bool>
                 && join.filter.is_none() =>
         {
             return Ok(
-                finite(&join.left, false, false)? && finite(&join.right, false, false)?
+                finite(&join.left, false, false, aggregate_admission.total())?
+                    && finite(&join.right, false, false, aggregate_admission.total())?,
             );
         }
         LogicalPlan::Limit(_) | LogicalPlan::Sort(_) if outside => {
@@ -268,11 +328,50 @@ fn finite(plan: &LogicalPlan, dependencies: bool, outside: bool) -> Result<bool>
         _ => return Ok(false),
     }
     for input in plan.inputs() {
-        if !finite(input, dependencies, outside)? {
+        if !finite(input, dependencies, outside, aggregate_admission)? {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+fn finite_mark(
+    mark: &consumer::Mark,
+    subquery: &Subquery,
+    schema: &DFSchema,
+) -> Result<bool> {
+    let fields = subquery.subquery.schema().fields();
+    if !matches!(
+        mark.comparison,
+        Operator::Eq
+            | Operator::NotEq
+            | Operator::Lt
+            | Operator::LtEq
+            | Operator::Gt
+            | Operator::GtEq
+    ) || mark.left.len() != fields.len()
+    {
+        return Ok(false);
+    }
+    for (expr, field) in mark.left.iter().zip(fields) {
+        if !total(expr, schema, true)?
+            || !exact_type(field.data_type())
+            || &expr.get_type(schema)? != field.data_type()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn fully_demanded_lateral(mut plan: &LogicalPlan) -> bool {
+    while matches!(
+        plan,
+        LogicalPlan::Projection(_) | LogicalPlan::Sort(_) | LogicalPlan::SubqueryAlias(_)
+    ) {
+        plan = plan.inputs()[0];
+    }
+    matches!(plan, LogicalPlan::Join(join) if lateral_subquery(&join.right).is_some())
 }
 
 fn streaming_equality(plan: &LogicalPlan, index: &BindingIndex) -> Result<Option<Join>> {
@@ -336,7 +435,7 @@ fn streaming_equality(plan: &LogicalPlan, index: &BindingIndex) -> Result<Option
     };
     if !exact_type(field.data_type())
         || field.data_type() != inner.input.schema().field_from_column(local)?.data_type()
-        || !finite(&inner.input, false, false)?
+        || !finite(&inner.input, false, false, AggregateAdmission::default())?
     {
         return Ok(None);
     }
@@ -481,7 +580,7 @@ impl<'a> Frontier<'a> {
                 let mut result = child(self, &filter.input, 0)?;
                 let mut clauses = Vec::new();
                 for predicate in split_conjunction(&filter.predicate) {
-                    if !matches!(predicate, Expr::Exists(_)) {
+                    if Consumer::from_expr(predicate)?.is_none() {
                         clauses.push(self.bind(predicate, operator, &result)?);
                     }
                 }
@@ -493,10 +592,33 @@ impl<'a> Frontier<'a> {
                 }
                 if let Some(owners) = self.owners.get(&operator).cloned() {
                     for dependency in owners {
-                        result = self.exists(plan, result, dependency)?;
+                        if matches!(
+                            self.index.dependencies[dependency].consumer,
+                            Consumer::Exists { .. }
+                        ) {
+                            result = self.exists(plan, result, dependency)?;
+                        } else {
+                            let (mut marked, predicate) =
+                                self.projected_consumer(result, dependency)?;
+                            let visible = marked
+                                .output
+                                .visible
+                                .iter()
+                                .map(|&slot| column_at(marked.plan.schema(), slot))
+                                .collect();
+                            marked.plan = Arc::new(LogicalPlan::Filter(Filter::try_new(
+                                predicate,
+                                marked.plan,
+                            )?));
+                            result = project(plan, visible, &marked)?;
+                        }
                     }
                 }
                 Ok(result)
+            }
+            LogicalPlan::Aggregate(aggregate) => {
+                let input = child(self, &aggregate.input, 0)?;
+                self.aggregate(plan, aggregate, operator, input, domain)
             }
             LogicalPlan::Projection(projection) => {
                 let mut result = child(self, &projection.input, 0)?;
@@ -741,26 +863,6 @@ fn cross_join(left: Arc<LogicalPlan>, right: Arc<LogicalPlan>) -> Result<Logical
         JoinType::Inner,
         JoinConstraint::On,
         NullEquality::NullEqualsNothing,
-        false,
-    )
-    .map(LogicalPlan::Join)
-}
-
-fn semi_join(
-    left: Arc<LogicalPlan>,
-    right: Arc<LogicalPlan>,
-    on: Vec<(Expr, Expr)>,
-    null_equality: NullEquality,
-) -> Result<LogicalPlan> {
-    let filter = on.is_empty().then(|| lit(true));
-    Join::try_new(
-        left,
-        right,
-        on,
-        filter,
-        JoinType::LeftSemi,
-        JoinConstraint::On,
-        null_equality,
         false,
     )
     .map(LogicalPlan::Join)
