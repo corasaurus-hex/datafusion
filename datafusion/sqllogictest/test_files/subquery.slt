@@ -635,6 +635,10 @@ logical_plan
 09)----TableScan: t1 projection=[t1_id, t1_name, t1_int]
 
 #support_join_correlated_columns
+# Snapshot of the legacy optimizer plan.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query TT
 explain SELECT t0_id, t0_name FROM t0 WHERE EXISTS (SELECT 1 FROM t1 INNER JOIN t2 ON(t1.t1_id = t2.t2_id and t1.t1_name = t0.t0_name))
 ----
@@ -675,6 +679,9 @@ logical_plan
 07)----------TableScan: t1 projection=[t1_id]
 08)--------SubqueryAlias: y
 09)----------TableScan: t2 projection=[t2_id, t2_name]
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 #support_order_by_correlated_columns
 query TT
@@ -4118,8 +4125,26 @@ RESET datafusion.optimizer.enable_top_down_decorrelation;
 # The same read, but in a later join input rather than directly above the
 # grouping set `Aggregate`. `walk` must visit every input, not stop once one
 # of them turns up a grouping set `Aggregate` below it.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT gs_outer.k, EXISTS (SELECT 1 FROM (SELECT count(*) AS c FROM gs_inner) a JOIN (SELECT gs_inner.k FROM gs_inner WHERE gs_inner.k = gs_outer.k GROUP BY GROUPING SETS ((gs_inner.k), (gs_inner.j))) b ON a.c > 0 WHERE b.k IS NULL) FROM gs_outer ORDER BY gs_outer.k;
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query IB rowsort
+SELECT gs_outer.k, EXISTS (SELECT 1 FROM (SELECT count(*) AS c FROM gs_inner) a JOIN (SELECT gs_inner.k FROM gs_inner WHERE gs_inner.k = gs_outer.k GROUP BY GROUPING SETS ((gs_inner.k), (gs_inner.j))) b ON a.c > 0 WHERE b.k IS NULL) FROM gs_outer ORDER BY gs_outer.k;
+----
+1 true
+2 true
+4 false
+5 true
+NULL false
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 # The same read, above a second, nested grouping set `Aggregate` stacked on
 # top of the first. `walk` must keep walking through a grouping set
@@ -4535,6 +4560,10 @@ set datafusion.explain.logical_plan_only = true;
 
 # The correlated filter is on the right side of a LEFT JOIN, so the subquery
 # stays correlated.
+# Snapshot of the legacy optimizer plan.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query TT
 EXPLAIN SELECT oj_outer.k, EXISTS (SELECT 1 FROM oj_a LEFT JOIN (SELECT * FROM oj_b WHERE oj_b.y = oj_outer.k) AS b ON oj_a.id = b.id WHERE b.y IS NULL) AS e FROM oj_outer;
 ----
@@ -4551,8 +4580,14 @@ logical_plan
 10)----------------TableScan: oj_b
 11)--TableScan: oj_outer projection=[k]
 
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+
 # It errors rather than returning wrong results. The right answer is
 # `(1, true), (5, true)`.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT oj_outer.k, EXISTS (SELECT 1 FROM oj_a LEFT JOIN (SELECT * FROM oj_b WHERE oj_b.y = oj_outer.k) AS b ON oj_a.id = b.id WHERE b.y IS NULL) AS e FROM oj_outer;
 
@@ -4586,7 +4621,69 @@ SELECT oj_outer.k, EXISTS (SELECT 1 FROM oj_a FULL JOIN (SELECT * FROM oj_b WHER
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT oj_outer.k, EXISTS (SELECT 1 FROM oj_a LEFT JOIN (SELECT oj_b.id, oj_b.y FROM oj_b JOIN oj_a AS a2 ON oj_b.id = a2.id WHERE oj_b.y = oj_outer.k) AS b ON oj_a.id = b.id WHERE b.y IS NULL) AS e FROM oj_outer;
 
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query IB rowsort
+SELECT oj_outer.k, EXISTS (SELECT 1 FROM oj_a LEFT JOIN (SELECT * FROM oj_b WHERE oj_b.y = oj_outer.k) AS b ON oj_a.id = b.id WHERE b.y IS NULL) AS e FROM oj_outer;
+----
+1 true
+5 true
+
+query IB rowsort
+SELECT oj_outer.k, oj_outer.k IN (SELECT b.y FROM oj_a LEFT JOIN (SELECT * FROM oj_b WHERE oj_b.y = oj_outer.k) AS b ON oj_a.id = b.id) AS m FROM oj_outer;
+----
+1 true
+5 NULL
+
+query I rowsort
+SELECT oj_outer.k FROM oj_outer WHERE EXISTS (SELECT 1 FROM oj_a LEFT JOIN (SELECT * FROM oj_b WHERE oj_b.y = oj_outer.k) AS b ON oj_a.id = b.id);
+----
+1
+5
+
+query I rowsort
+SELECT oj_outer.k FROM oj_outer WHERE NOT EXISTS (SELECT 1 FROM oj_a LEFT JOIN (SELECT * FROM oj_b WHERE oj_b.y = oj_outer.k) AS b ON oj_a.id = b.id);
+----
+
+query II rowsort
+SELECT oj_outer.k, (SELECT count(*) FROM oj_a LEFT JOIN (SELECT * FROM oj_b WHERE oj_b.y = oj_outer.k) AS b ON oj_a.id = b.id WHERE b.y IS NULL) AS c FROM oj_outer;
+----
+1 1
+5 2
+
+query IB rowsort
+SELECT oj_outer.k, EXISTS (SELECT 1 FROM (SELECT * FROM oj_b WHERE oj_b.y = oj_outer.k) AS b RIGHT JOIN oj_a ON oj_a.id = b.id WHERE b.y IS NULL) AS e FROM oj_outer;
+----
+1 true
+5 true
+
+query IB rowsort
+SELECT oj_outer.k, EXISTS (SELECT 1 FROM (SELECT * FROM oj_b WHERE oj_b.y = oj_outer.k) AS b FULL JOIN oj_a ON oj_a.id = b.id WHERE b.y IS NULL) AS e FROM oj_outer;
+----
+1 true
+5 true
+
+query IB rowsort
+SELECT oj_outer.k, EXISTS (SELECT 1 FROM oj_a FULL JOIN (SELECT * FROM oj_b WHERE oj_b.y = oj_outer.k) AS b ON oj_a.id = b.id WHERE b.y IS NULL) AS e FROM oj_outer;
+----
+1 true
+5 true
+
+query IB rowsort
+SELECT oj_outer.k, EXISTS (SELECT 1 FROM oj_a LEFT JOIN (SELECT oj_b.id, oj_b.y FROM oj_b JOIN oj_a AS a2 ON oj_b.id = a2.id WHERE oj_b.y = oj_outer.k) AS b ON oj_a.id = b.id WHERE b.y IS NULL) AS e FROM oj_outer;
+----
+1 true
+5 true
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+
 # A correlated filter on the preserved side of a LEFT JOIN is still pulled up.
+# Snapshot of the legacy optimizer plan.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query TT
 EXPLAIN SELECT oj_outer.k, EXISTS (SELECT 1 FROM (SELECT * FROM oj_a WHERE oj_a.id = oj_outer.k) AS a LEFT JOIN oj_b ON a.id = oj_b.id WHERE oj_b.y IS NULL) AS e FROM oj_outer;
 ----
@@ -4603,6 +4700,9 @@ logical_plan
 10)----------------TableScan: oj_a projection=[id]
 11)--------------TableScan: oj_b projection=[id, y]
 
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+
 query IB
 SELECT oj_outer.k, EXISTS (SELECT 1 FROM (SELECT * FROM oj_a WHERE oj_a.id = oj_outer.k) AS a LEFT JOIN oj_b ON a.id = oj_b.id) AS e FROM oj_outer ORDER BY oj_outer.k;
 ----
@@ -4617,6 +4717,10 @@ SELECT oj_outer.k, EXISTS (SELECT 1 FROM oj_b RIGHT JOIN (SELECT * FROM oj_a WHE
 5 false
 
 # And one on either side of an inner join.
+# Snapshot of the legacy optimizer plan.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query TT
 EXPLAIN SELECT oj_outer.k, EXISTS (SELECT 1 FROM oj_a JOIN (SELECT * FROM oj_b WHERE oj_b.y = oj_outer.k) AS b ON oj_a.id = b.id) AS e FROM oj_outer;
 ----
@@ -4631,6 +4735,9 @@ logical_plan
 08)----------SubqueryAlias: b
 09)------------TableScan: oj_b projection=[id, y]
 
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+
 query IB
 SELECT oj_outer.k, EXISTS (SELECT 1 FROM oj_a JOIN (SELECT * FROM oj_b WHERE oj_b.y = oj_outer.k) AS b ON oj_a.id = b.id) AS e FROM oj_outer ORDER BY oj_outer.k;
 ----
@@ -4639,6 +4746,10 @@ SELECT oj_outer.k, EXISTS (SELECT 1 FROM oj_a JOIN (SELECT * FROM oj_b WHERE oj_
 
 # A correlated filter above the outer join is pulled up as before, even when it
 # reads a column of the nullable side.
+# Snapshot of the legacy optimizer plan.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query TT
 EXPLAIN SELECT oj_outer.k FROM oj_outer WHERE EXISTS (SELECT 1 FROM oj_a LEFT JOIN oj_b ON oj_a.id = oj_b.id WHERE oj_b.y = oj_outer.k);
 ----
@@ -4651,6 +4762,9 @@ logical_plan
 06)--------TableScan: oj_a projection=[id]
 07)--------TableScan: oj_b projection=[id, y]
 
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+
 query I
 SELECT oj_outer.k FROM oj_outer WHERE EXISTS (SELECT 1 FROM oj_a LEFT JOIN oj_b ON oj_a.id = oj_b.id WHERE oj_b.y = oj_outer.k) ORDER BY oj_outer.k;
 ----
@@ -4658,6 +4772,10 @@ SELECT oj_outer.k FROM oj_outer WHERE EXISTS (SELECT 1 FROM oj_a LEFT JOIN oj_b 
 
 # A null-rejecting filter above the outer join makes it an inner join, so the
 # subquery is still decorrelated (in a later optimizer pass).
+# Snapshot of the legacy optimizer plan.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query TT
 EXPLAIN SELECT oj_outer.k, EXISTS (SELECT 1 FROM oj_a LEFT JOIN (SELECT * FROM oj_b WHERE oj_b.y = oj_outer.k) AS b ON oj_a.id = b.id WHERE b.y > 0) AS e FROM oj_outer;
 ----
@@ -4672,6 +4790,9 @@ logical_plan
 08)----------SubqueryAlias: b
 09)------------Filter: oj_b.y > Int32(0)
 10)--------------TableScan: oj_b projection=[id, y]
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 query IB
 SELECT oj_outer.k, EXISTS (SELECT 1 FROM oj_a LEFT JOIN (SELECT * FROM oj_b WHERE oj_b.y = oj_outer.k) AS b ON oj_a.id = b.id WHERE b.y > 0) AS e FROM oj_outer ORDER BY oj_outer.k;
@@ -5582,6 +5703,9 @@ statement ok
 CREATE TABLE t26234(k INT) AS VALUES (1), (2);
 
 # Query 1: EXISTS
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 statement error Unsupported correlated subquery: correlated column two.k has the same name as an earlier column of the subquery output
 SELECT t_outer.k FROM t26234 t_outer WHERE EXISTS (
     SELECT 1 FROM t26234 one, t26234 two WHERE one.k = t_outer.k AND two.k = t_outer.k + 1
@@ -5593,11 +5717,44 @@ SELECT t_outer.k FROM t26234 t_outer WHERE NOT EXISTS (
     SELECT 1 FROM t26234 one, t26234 two WHERE one.k = t_outer.k AND two.k = t_outer.k + 1
 );
 
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query I rowsort
+SELECT t_outer.k FROM t26234 t_outer WHERE EXISTS (
+    SELECT 1 FROM t26234 one, t26234 two WHERE one.k = t_outer.k AND two.k = t_outer.k + 1
+);
+----
+1
+
+query I rowsort
+SELECT t_outer.k FROM t26234 t_outer WHERE NOT EXISTS (
+    SELECT 1 FROM t26234 one, t26234 two WHERE one.k = t_outer.k AND two.k = t_outer.k + 1
+);
+----
+2
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+
 # Query 3: IN
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 statement error Unsupported correlated subquery: correlated column two.k has the same name as an earlier column of the subquery output
 SELECT t_outer.k FROM t26234 t_outer WHERE t_outer.k IN (
     SELECT one.k FROM t26234 one, t26234 two WHERE one.k = t_outer.k AND two.k = t_outer.k + 1
 );
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query I rowsort
+SELECT t_outer.k FROM t26234 t_outer WHERE t_outer.k IN (
+    SELECT one.k FROM t26234 one, t26234 two WHERE one.k = t_outer.k AND two.k = t_outer.k + 1
+);
+----
+1
 
 # Query 4: Scalar subquery
 statement ok
@@ -5623,10 +5780,23 @@ statement ok
 RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 # Query 5: IN with projection from one relation and correlation from another
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 statement error Unsupported correlated subquery: correlated column two.k has the same name as an earlier column of the subquery output
 SELECT t_outer.k FROM t26234 t_outer WHERE t_outer.k IN (
     SELECT one.k FROM t26234 one, t26234 two WHERE two.k = t_outer.k + 1
 );
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query I rowsort
+SELECT t_outer.k FROM t26234 t_outer WHERE t_outer.k IN (
+    SELECT one.k FROM t26234 one, t26234 two WHERE two.k = t_outer.k + 1
+);
+----
+1
 
 # Query 6: LATERAL join
 statement ok
@@ -5678,6 +5848,9 @@ SELECT t_outer.k FROM t26234 t_outer WHERE EXISTS (
 2
 
 # Same-named columns of a derived table inside the subquery
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 statement error Unsupported correlated subquery: correlated column two.k has the same name as an earlier column of the subquery output
 SELECT t_outer.k FROM t26234 t_outer WHERE EXISTS (
     SELECT 1 FROM (
@@ -5691,6 +5864,30 @@ SELECT t_outer.k FROM t26234 t_outer WHERE NOT EXISTS (
         SELECT * FROM t26234 one, t26234 two WHERE one.k = t_outer.k AND two.k = t_outer.k + 1
     ) d
 );
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query I rowsort
+SELECT t_outer.k FROM t26234 t_outer WHERE EXISTS (
+    SELECT 1 FROM (
+        SELECT * FROM t26234 one, t26234 two WHERE one.k = t_outer.k AND two.k = t_outer.k + 1
+    ) d
+);
+----
+1
+
+query I rowsort
+SELECT t_outer.k FROM t26234 t_outer WHERE NOT EXISTS (
+    SELECT 1 FROM (
+        SELECT * FROM t26234 one, t26234 two WHERE one.k = t_outer.k AND two.k = t_outer.k + 1
+    ) d
+);
+----
+2
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 # A derived table with one relation still works
 query I
@@ -5705,6 +5902,9 @@ SELECT t_outer.k FROM t26234 t_outer WHERE EXISTS (
 statement ok
 CREATE TABLE c26234("k:1" INT) AS VALUES (1), (2);
 
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 statement error Unsupported correlated subquery: correlated column c.k:1 has the same name as an earlier column of the subquery output
 SELECT t_outer.k FROM t26234 t_outer WHERE EXISTS (
     SELECT * FROM t26234 one, t26234 two, c26234 c
@@ -5716,6 +5916,28 @@ SELECT t_outer.k FROM t26234 t_outer WHERE NOT EXISTS (
     SELECT * FROM t26234 one, t26234 two, c26234 c
     WHERE c."k:1" = t_outer.k AND two.k = 1
 );
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query I rowsort
+SELECT t_outer.k FROM t26234 t_outer WHERE EXISTS (
+    SELECT * FROM t26234 one, t26234 two, c26234 c
+    WHERE c."k:1" = t_outer.k AND two.k = 1
+);
+----
+1
+2
+
+query I rowsort
+SELECT t_outer.k FROM t26234 t_outer WHERE NOT EXISTS (
+    SELECT * FROM t26234 one, t26234 two, c26234 c
+    WHERE c."k:1" = t_outer.k AND two.k = 1
+);
+----
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 statement ok
 DROP TABLE c26234;
@@ -5735,6 +5957,9 @@ CREATE TABLE t26692 (a INT, b INT) AS VALUES (1, 1), (2, 2), (3, NULL);
 statement ok
 CREATE TABLE t26692_2 (a INT, b INT) AS VALUES (1, 1), (3, 30), (2, NULL);
 
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT t.a FROM t26692 t, t26692_2 AS s
 WHERE EXISTS (
@@ -5749,12 +5974,60 @@ WHERE NOT EXISTS (
   CROSS JOIN t26692_2 AS s
 );
 
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query I rowsort
+SELECT t.a FROM t26692 t, t26692_2 AS s
+WHERE EXISTS (
+  SELECT 1 FROM (SELECT * FROM t26692_2 AS s WHERE s.a = t.a) x
+  CROSS JOIN t26692_2 AS s
+);
+----
+1
+1
+1
+2
+2
+2
+3
+3
+3
+
+query I rowsort
+SELECT t.a FROM t26692 t, t26692_2 AS s
+WHERE NOT EXISTS (
+  SELECT 1 FROM (SELECT * FROM t26692_2 AS s WHERE s.a = t.a) x
+  CROSS JOIN t26692_2 AS s
+);
+----
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression InSubquery
 SELECT t.a FROM t26692 t, t26692_2 AS s
 WHERE t.a IN (
   SELECT x.a FROM (SELECT * FROM t26692_2 AS s WHERE s.b = t.b) x
   CROSS JOIN t26692_2 AS s
 );
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query I rowsort
+SELECT t.a FROM t26692 t, t26692_2 AS s
+WHERE t.a IN (
+  SELECT x.a FROM (SELECT * FROM t26692_2 AS s WHERE s.b = t.b) x
+  CROSS JOIN t26692_2 AS s
+);
+----
+1
+1
+1
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
 
 query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression ScalarSubquery
 SELECT t.a, (
@@ -5770,6 +6043,38 @@ SELECT t.a, (
   CROSS JOIN (SELECT * FROM t26692_2 AS s WHERE s.a = t.a) x
 ) FROM t26692 t;
 
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query II rowsort
+SELECT t.a, (
+  SELECT count(*) FROM (SELECT * FROM t26692_2 AS s WHERE s.a = t.a) x
+  CROSS JOIN t26692_2 AS s
+) FROM t26692 t, t26692_2 AS s;
+----
+1 3
+1 3
+1 3
+2 3
+2 3
+2 3
+3 3
+3 3
+3 3
+
+query II rowsort
+SELECT t.a, (
+  SELECT count(*) FROM t26692_2 AS s
+  CROSS JOIN (SELECT * FROM t26692_2 AS s WHERE s.a = t.a) x
+) FROM t26692 t;
+----
+1 3
+2 3
+3 3
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+
 # The `LIMIT` of an `EXISTS` subquery is removed before its input is visited.
 query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT t.a FROM t26692 t, t26692_2 AS s
@@ -5781,12 +6086,32 @@ WHERE EXISTS (
 
 # After a first pass keeps the subquery, the filters move below each `s`, so
 # the two `s` differ and the equal scans below them collide instead.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query error Unsupported correlated subquery: correlated column x\.a has the same name as an earlier column of the subquery output
 SELECT t.a FROM t26692 t
 WHERE EXISTS (
   SELECT 1 FROM (SELECT * FROM t26692_2 AS s WHERE s.a = t.a) x
   CROSS JOIN t26692_2 AS s WHERE s.b = 30
 );
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query I rowsort
+SELECT t.a FROM t26692 t
+WHERE EXISTS (
+  SELECT 1 FROM (SELECT * FROM t26692_2 AS s WHERE s.a = t.a) x
+  CROSS JOIN t26692_2 AS s WHERE s.b = 30
+);
+----
+1
+2
+3
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 # Two equal `t26692_2 AS s` without correlated columns of their own still
 # decorrelate.
@@ -5908,6 +6233,9 @@ SELECT o.a FROM t27691 o WHERE EXISTS (
 
 # An aggregate without GROUP BY below the join returns a row for every outer
 # row, so the subquery stays correlated. Expected: 1, 2, 4.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT o.a FROM t27691 o WHERE EXISTS (
   SELECT 1 FROM (SELECT count(*) c FROM t27691_i WHERE a = o.a) e, t27691_u u
@@ -5919,6 +6247,27 @@ SELECT o.a FROM t27691 o WHERE NOT EXISTS (
   SELECT 1 FROM (SELECT count(*) c FROM t27691_i WHERE a = o.a) e, t27691_u u
 ) ORDER BY o.a;
 
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query I rowsort
+SELECT o.a FROM t27691 o WHERE EXISTS (
+  SELECT 1 FROM (SELECT count(*) c FROM t27691_i WHERE a = o.a) e, t27691_u u
+) ORDER BY o.a;
+----
+1
+2
+4
+
+query I rowsort
+SELECT o.a FROM t27691 o WHERE NOT EXISTS (
+  SELECT 1 FROM (SELECT count(*) c FROM t27691_i WHERE a = o.a) e, t27691_u u
+) ORDER BY o.a;
+----
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+
 # Expected: 4 (its count is 0).
 query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression InSubquery
 SELECT o.a FROM t27691 o WHERE o.a - 4 IN (
@@ -5926,10 +6275,28 @@ SELECT o.a FROM t27691 o WHERE o.a - 4 IN (
 ) ORDER BY o.a;
 
 # Expected: (1, true), (2, true), (4, true).
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT o.a, EXISTS (
   SELECT 1 FROM (SELECT sum(a) s FROM t27691_i WHERE a = o.a) e, t27691_u u
 ) FROM t27691 o ORDER BY o.a;
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query IB rowsort
+SELECT o.a, EXISTS (
+  SELECT 1 FROM (SELECT sum(a) s FROM t27691_i WHERE a = o.a) e, t27691_u u
+) FROM t27691 o ORDER BY o.a;
+----
+1 true
+2 true
+4 true
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 # Below an Unnest, the aggregate is still pulled up. These queries give no
 # row for an outer row without a match either way.
@@ -5964,6 +6331,9 @@ SELECT o.a FROM t27691 o WHERE EXISTS (
 
 # A correlated filter below the side an outer join fills with NULLs stays
 # below the join. Expected: (1, 2), (2, 4), (4, 2).
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression ScalarSubquery
 SELECT o.a, (
   SELECT count(*) FROM t27691_u u
@@ -5980,6 +6350,31 @@ SELECT o.a FROM t27691 o WHERE EXISTS (
 DataFusion error: Optimizer rule 'decorrelate_predicate_subquery' failed
 caused by
 Error during planning: Unsupported correlated subquery: correlated column t27691_i.a has the same name as an earlier column of the subquery output
+
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query II rowsort
+SELECT o.a, (
+  SELECT count(*) FROM t27691_u u
+  LEFT JOIN (SELECT a AS x FROM t27691_i WHERE a = o.a) e ON true
+) FROM t27691 o ORDER BY o.a;
+----
+1 2
+2 4
+4 2
+
+query I rowsort
+SELECT o.a FROM t27691 o WHERE EXISTS (
+  SELECT 1 FROM (SELECT a FROM t27691_i WHERE a = o.a) e, t27691_i
+) ORDER BY o.a;
+----
+1
+2
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 
 # A correlated non-equality filter is not decorrelated.

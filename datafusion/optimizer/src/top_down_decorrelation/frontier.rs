@@ -22,6 +22,7 @@ use super::*;
 pub(super) mod aggregate;
 mod consumers;
 mod equality;
+mod joins;
 mod sets;
 
 pub(super) fn rewrite(
@@ -35,25 +36,40 @@ pub(super) fn rewrite(
     let plan = Arc::new(plan);
     let mut memory_scans = false;
     let mut admissible = true;
-    for dep in &index.dependencies {
+    let mut join_applies = BTreeSet::new();
+    for (id, dep) in index.dependencies.iter().enumerate() {
         let aggregate = !dep.accesses.is_empty() && has_aggregate(&dep.right.plan)?;
         let set = !dep.accesses.is_empty() && sets::has_set(&dep.right.plan)?;
-        memory_scans |= aggregate || set;
+        let join = dep.owner.edge == EvaluationEdge::Pair
+            || !dep.accesses.is_empty() && joins::has_join(&dep.right.plan)?;
+        memory_scans |= aggregate || set || join;
+        if join
+            && matches!(dep.consumer, Consumer::Apply(_))
+            && dep.right.plan.exists(volatile_join_evaluation)?
+        {
+            join_applies.insert(id);
+        }
         admissible &= match &dep.consumer {
-            Consumer::Exists { negated } => !negated || aggregate || set,
+            Consumer::Exists { negated } => !negated || aggregate || set || join,
             Consumer::Single { at_most_one } => {
-                *at_most_one && !dep.accesses.is_empty() && dep.usage.guards.is_empty()
+                *at_most_one
+                    && (dep.owner.edge == EvaluationEdge::Pair
+                        || !dep.accesses.is_empty() && dep.usage.guards.is_empty())
             }
-            Consumer::Mark(_) => !dep.accesses.is_empty() && dep.usage.guards.is_empty(),
+            Consumer::Mark(_) => {
+                dep.owner.edge == EvaluationEdge::Pair
+                    || !dep.accesses.is_empty() && dep.usage.guards.is_empty()
+            }
             Consumer::Apply(kind) => {
                 matches!(kind, JoinType::Inner | JoinType::Left)
                     && !dep.accesses.is_empty()
             }
         };
     }
-    let aggregate_admission = AggregateAdmission {
+    let aggregate_admission = BoundedAdmission {
         memory_scans,
         fallible_operands: fully_demanded_lateral(&plan),
+        join_operand: false,
     };
     let admission = if admissible && finite(&plan, true, true, aggregate_admission)? {
         Admission::Bounded
@@ -65,7 +81,7 @@ pub(super) fn rewrite(
 
     let result = match admission {
         Admission::Bounded => {
-            let mut frontier = Frontier::new(index, &plan, time_zone)?;
+            let mut frontier = Frontier::new(index, &plan, time_zone, join_applies)?;
             let result = frontier.rewrite(&plan, InputEdge::Root, None)?;
             if frontier.processed.len() != index.dependencies.len() {
                 return internal_err!(
@@ -87,6 +103,11 @@ pub(super) fn rewrite(
                 })
                 .data()?,
         ),
+        Admission::Original if !join_applies.is_empty() => {
+            return datafusion_common::not_impl_err!(
+                "No occurrence-preserving plan for this observable join evaluation"
+            );
+        }
         Admission::Original => return Ok(Arc::unwrap_or_clone(plan)),
     };
     if plan.schema().fields().len() != result.schema().fields().len() {
@@ -195,15 +216,17 @@ fn unalias(mut expr: &Expr) -> &Expr {
 }
 
 #[derive(Clone, Copy, Default)]
-struct AggregateAdmission {
+struct BoundedAdmission {
     memory_scans: bool,
     fallible_operands: bool,
+    join_operand: bool,
 }
 
-impl AggregateAdmission {
+impl BoundedAdmission {
     fn total(self) -> Self {
         Self {
             fallible_operands: false,
+            join_operand: false,
             ..self
         }
     }
@@ -214,7 +237,7 @@ fn finite(
     plan: &LogicalPlan,
     dependencies: bool,
     outside: bool,
-    aggregate_admission: AggregateAdmission,
+    aggregate_admission: BoundedAdmission,
 ) -> Result<bool> {
     match plan {
         LogicalPlan::Values(values) => {
@@ -261,7 +284,15 @@ fn finite(
                     )? {
                         return Ok(false);
                     }
-                } else if !total(expr, projection.input.schema(), dependencies)? {
+                } else if !(total(expr, projection.input.schema(), dependencies)?
+                    || aggregate_admission.fallible_operands
+                        && aggregate_admission.join_operand
+                        && joins::volatile_scalar(
+                            unalias(expr),
+                            projection.input.schema(),
+                            dependencies,
+                        )?)
+                {
                     return Ok(false);
                 }
             }
@@ -279,7 +310,8 @@ fn finite(
                         || !match consumer {
                             Consumer::Exists { .. } => true,
                             Consumer::Mark(mark) => {
-                                has_aggregate(&subquery.subquery)?
+                                (has_aggregate(&subquery.subquery)?
+                                    || joins::has_join(&subquery.subquery)?)
                                     && finite_mark(
                                         &mark,
                                         subquery,
@@ -318,13 +350,26 @@ fn finite(
                 && finite(&subquery.subquery, true, false, aggregate_admission)?);
         }
         LogicalPlan::Join(join)
-            if join.join_type == JoinType::Inner
-                && join.on.is_empty()
-                && join.filter.is_none() =>
+            if joins::finite_join(join, dependencies, aggregate_admission)? =>
         {
-            return Ok(
-                finite(&join.left, false, false, aggregate_admission.total())?
-                    && finite(&join.right, false, false, aggregate_admission.total())?,
+            return joins::finite_operands(
+                &join.left,
+                &join.right,
+                matches!(
+                    join.join_type,
+                    JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full
+                ),
+                dependencies,
+                aggregate_admission,
+            );
+        }
+        LogicalPlan::AsOfJoin(join) if joins::finite_asof(join, dependencies)? => {
+            return joins::finite_operands(
+                &join.left,
+                &join.right,
+                true,
+                dependencies,
+                aggregate_admission,
             );
         }
         LogicalPlan::Limit(_) | LogicalPlan::Sort(_) if outside => {
@@ -448,7 +493,7 @@ fn streaming_equality(plan: &LogicalPlan, index: &BindingIndex) -> Result<Option
     };
     if !exact_type(field.data_type())
         || field.data_type() != inner.input.schema().field_from_column(local)?.data_type()
-        || !finite(&inner.input, false, false, AggregateAdmission::default())?
+        || !finite(&inner.input, false, false, BoundedAdmission::default())?
     {
         return Ok(None);
     }
@@ -483,6 +528,8 @@ struct Frontier<'a> {
     operators: BTreeMap<InputEdge, OperatorId>,
     owners: BTreeMap<OperatorId, Vec<usize>>,
     accesses: BTreeMap<Binding, Vec<OperatorId>>,
+    volatile_join_evaluations: BTreeSet<OperatorId>,
+    join_applies: BTreeSet<usize>,
     names: HashSet<String>,
     next_name: usize,
     processed: BTreeSet<usize>,
@@ -493,6 +540,7 @@ impl<'a> Frontier<'a> {
         index: &'a BindingIndex,
         plan: &LogicalPlan,
         time_zone: Option<&'a str>,
+        join_applies: BTreeSet<usize>,
     ) -> Result<Self> {
         let operators = index
             .operators
@@ -517,6 +565,14 @@ impl<'a> Frontier<'a> {
         for operators in accesses.values_mut() {
             operators.sort_unstable();
         }
+        let volatile_join_evaluations = index
+            .operators
+            .iter()
+            .enumerate()
+            .filter_map(|(i, node)| {
+                node.volatile_join_evaluation.then_some(OperatorId(i))
+            })
+            .collect();
         let mut names = HashSet::new();
         plan.apply_with_subqueries(|node| {
             names.extend(
@@ -533,6 +589,8 @@ impl<'a> Frontier<'a> {
             operators,
             owners,
             accesses,
+            volatile_join_evaluations,
+            join_applies,
             names,
             next_name: 0,
             processed: BTreeSet::new(),
@@ -560,15 +618,28 @@ impl<'a> Frontier<'a> {
             internal_datafusion_err!("missing original occurrence at {edge:?}")
         })?;
         let end = self.index.operators[operator.0].end;
-        let active = domain.filter(|domain| {
-            domain.scan.output.representatives.keys().any(|binding| {
-                self.accesses.get(binding).is_some_and(|accesses| {
-                    accesses
-                        .get(accesses.partition_point(|access| *access < operator))
-                        .is_some_and(|&access| access < end)
+        let active =
+            domain.filter(|domain| {
+                domain.scan.output.representatives.keys().any(|binding| {
+                    match binding.slot {
+                        BindingSlot::Occurrence(_) => self
+                            .volatile_join_evaluations
+                            .range(operator..end)
+                            .next()
+                            .is_some(),
+                        BindingSlot::Value(_) => {
+                            self.accesses.get(binding).is_some_and(|accesses| {
+                                accesses
+                                    .get(
+                                        accesses
+                                            .partition_point(|access| *access < operator),
+                                    )
+                                    .is_some_and(|&access| access < end)
+                            })
+                        }
+                    }
                 })
-            })
-        });
+            });
         let pending = self.owners.range(operator..end).next().is_some();
         let result = if !pending && active.is_none() {
             RewrittenSubtree::unchanged(plan)?
@@ -615,7 +686,7 @@ impl<'a> Frontier<'a> {
                             self.index.dependencies[dependency].consumer,
                             Consumer::Exists { .. }
                         ) {
-                            result = self.exists(plan, result, dependency)?;
+                            result = self.exists(result, dependency)?;
                         } else {
                             let (mut marked, predicate) =
                                 self.projected_consumer(result, dependency)?;
@@ -683,7 +754,7 @@ impl<'a> Frontier<'a> {
                 let right = child(self, &join.right, 1)?;
                 self.set_distinct(plan, join, &left, &right)
             }
-            LogicalPlan::Join(join) => {
+            LogicalPlan::Join(join) if lateral_subquery(&join.right).is_some() => {
                 let left = child(self, &join.left, 0)?;
                 let id = self
                     .owners
@@ -694,6 +765,16 @@ impl<'a> Frontier<'a> {
                         internal_datafusion_err!("missing lateral consumer")
                     })?;
                 self.lateral(plan, join, left, id)
+            }
+            LogicalPlan::Join(join) => {
+                let left = child(self, &join.left, 0)?;
+                let right = child(self, &join.right, 1)?;
+                self.ordinary_join(plan, join, operator, left, right)
+            }
+            LogicalPlan::AsOfJoin(join) => {
+                let left = child(self, &join.left, 0)?;
+                let right = child(self, &join.right, 1)?;
+                self.asof_join(plan, join, operator, left, right)
             }
             LogicalPlan::SubqueryAlias(alias) => {
                 let result = child(self, &alias.input, 0)?;

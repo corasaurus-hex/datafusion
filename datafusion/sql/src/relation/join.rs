@@ -113,6 +113,15 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         constraint: JoinConstraint,
         planner_context: &mut PlannerContext,
     ) -> Result<LogicalPlan> {
+        let right_input = match &right {
+            LogicalPlan::SubqueryAlias(alias) => alias.input.as_ref(),
+            _ => &right,
+        };
+        if matches!(right_input, LogicalPlan::Subquery(_)) {
+            return plan_err!(
+                "ASOF JOIN does not support a correlated LATERAL right operand"
+            );
+        }
         let join_schema = left.schema().join(right.schema())?;
         let match_condition =
             self.sql_to_expr(sql_match_condition, &join_schema, planner_context)?;

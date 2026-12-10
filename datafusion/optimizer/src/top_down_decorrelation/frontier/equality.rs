@@ -74,7 +74,7 @@ impl Frontier<'_> {
             || !slots
                 .keys()
                 .all(|binding| representatives.contains_key(binding))
-            || !finite(right, false, false, AggregateAdmission::default())?
+            || !finite(right, false, false, BoundedAdmission::default())?
         {
             return Ok(None);
         }

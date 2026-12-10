@@ -921,6 +921,9 @@ ORDER BY t1.id;
 # have no match instead of extending them with NULLs.
 # Expected result once supported: every t3 row for every t1 row (9 rows),
 # with y set only where t2.t1_id = t1.id.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 statement error OuterReferenceColumn
 SELECT t1.id, sub.x, sub.y
 FROM t1, LATERAL (
@@ -928,6 +931,30 @@ FROM t1, LATERAL (
     FROM t3 LEFT JOIN (SELECT * FROM t2 WHERE t2.t1_id = t1.id) AS t2 ON t3.t2_id = t2.id
 ) AS sub
 ORDER BY t1.id, sub.x;
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query III rowsort
+SELECT t1.id, sub.x, sub.y
+FROM t1, LATERAL (
+    SELECT t3.id AS x, t2.t1_id AS y
+    FROM t3 LEFT JOIN (SELECT * FROM t2 WHERE t2.t1_id = t1.id) AS t2 ON t3.t2_id = t2.id
+) AS sub
+ORDER BY t1.id, sub.x;
+----
+1 100 1
+1 200 1
+1 300 NULL
+2 100 NULL
+2 200 NULL
+2 300 2
+3 100 NULL
+3 200 NULL
+3 300 NULL
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 # --- Correlated filter below a window function ---
 # https://github.com/apache/datafusion/issues/25792

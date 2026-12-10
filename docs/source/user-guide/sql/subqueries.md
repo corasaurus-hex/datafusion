@@ -516,6 +516,31 @@ ORDER BY o.id;
 RESET datafusion.optimizer.enable_top_down_decorrelation;
 ```
 
+An ASOF join inside a correlated subquery selects its match after applying
+the binding's filter. At time `10`, the first binding matches time `7`.
+The second binding also admits time `9` and chooses it. The third binding
+has no eligible predecessor and keeps the left row with `NULL` right fields.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.id, m.ts, m.v
+FROM (VALUES (1, 2), (2, 4), (3, 0)) AS o(id, upper_v)
+CROSS JOIN LATERAL (
+  SELECT r.ts, r.v
+  FROM (VALUES (10)) AS l(ts)
+  ASOF JOIN (
+    SELECT i.ts, i.v
+    FROM (VALUES (7, 1), (9, 3)) AS i(ts, v)
+    WHERE i.v < o.upper_v
+  ) AS r
+  MATCH_CONDITION (l.ts >= r.ts)
+) AS m
+ORDER BY o.id;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
 ### Non-correlated subqueries
 
 In a **non-correlated** subquery, the inner query _doesn't_ depend on the outer

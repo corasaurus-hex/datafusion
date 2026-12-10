@@ -93,7 +93,13 @@ struct Evaluation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Binding {
     owner: Evaluation,
-    slot: usize,
+    slot: BindingSlot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum BindingSlot {
+    Value(usize),
+    Occurrence(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -110,6 +116,7 @@ struct OperatorOccurrence {
     input: InputEdge,
     end: OperatorId,
     cte_read: Option<MaterializedCteId>,
+    volatile_join_evaluation: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -323,6 +330,7 @@ impl BindingIndex {
             input: incoming,
             end: operator,
             cte_read,
+            volatile_join_evaluation: volatile_join_evaluation(plan)?,
         });
         self.visit_contents(plan, operator, incoming, scopes)?;
         self.operators[operator.0].end = OperatorId(self.operators.len());
@@ -516,6 +524,27 @@ impl BindingIndex {
     }
 }
 
+fn volatile_join_evaluation(plan: &LogicalPlan) -> Result<bool> {
+    if !matches!(
+        plan,
+        LogicalPlan::Projection(_) | LogicalPlan::Join(_) | LogicalPlan::AsOfJoin(_)
+    ) {
+        return Ok(false);
+    }
+    let mut observed = false;
+    plan.apply_expressions(|expr| {
+        observed = expr.exists(|node| {
+            Ok(matches!(node, Expr::ScalarFunction(_)) && node.is_volatile_node())
+        })?;
+        Ok(if observed {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    })?;
+    Ok(observed)
+}
+
 fn subquery(expr: &Expr) -> Option<&Subquery> {
     match expr {
         Expr::Exists(exists) => Some(&exists.subquery),
@@ -575,7 +604,7 @@ fn resolve(
             scope.dependency,
             Binding {
                 owner: scope.owner,
-                slot,
+                slot: BindingSlot::Value(slot),
             },
         ))
     };
@@ -701,7 +730,7 @@ mod tests {
                 access.binding,
                 Binding {
                     owner: dependency.owner,
-                    slot: 0
+                    slot: BindingSlot::Value(0)
                 }
             );
             let occurrence = &index.operators[access.at.operator.0];
@@ -751,7 +780,7 @@ mod tests {
                 0,
                 Binding {
                     owner: first,
-                    slot: 0
+                    slot: BindingSlot::Value(0)
                 }
             )
         );
@@ -768,7 +797,7 @@ mod tests {
                 1,
                 Binding {
                     owner: second,
-                    slot: 0
+                    slot: BindingSlot::Value(0)
                 }
             )
         );
@@ -784,9 +813,12 @@ mod tests {
                 operator: OperatorId(0),
                 edge: EvaluationEdge::Input,
             },
-            slot: 0,
+            slot: BindingSlot::Value(0),
         };
-        let right = Binding { slot: 1, ..left };
+        let right = Binding {
+            slot: BindingSlot::Value(1),
+            ..left
+        };
         let representatives = BTreeMap::from([(left, 0), (right, 1)]);
         let output = OutputMap::checked(
             &original,

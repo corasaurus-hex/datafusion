@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+use super::*;
+
+fn enabled() -> SessionContext {
+    let mut config = SessionConfig::new()
+        .with_batch_size(2)
+        .with_target_partitions(4);
+    config.options_mut().optimizer.enable_top_down_decorrelation = true;
+    SessionContext::new_with_config(config)
+}
+
+#[tokio::test]
+async fn pair_predicate_rematches_actual_full_join_occurrences() -> DFResult<()> {
+    let ctx = enabled();
+    let sql = "SELECT o.id, j.lv, j.rv
+        FROM (VALUES (1, 0), (2, 0), (3, NULL), (4, 1)) o(id,k)
+        CROSS JOIN LATERAL (
+          SELECT l.v AS lv, r.v AS rv
+          FROM (SELECT v FROM (VALUES (0, 2), (0, 2), (0, 4), (0, 4), (NULL, NULL)) l(k,v)
+                WHERE l.k IS NOT DISTINCT FROM o.k) l
+          FULL JOIN (SELECT v FROM (VALUES (0, 3), (0, 3), (0, 5), (0, 5), (NULL, NULL), (1, 7)) r(k,v)
+                WHERE r.k IS NOT DISTINCT FROM o.k) r
+            ON EXISTS (SELECT 1 FROM (VALUES (2, 3)) p(lv,rv)
+                       WHERE p.lv = l.v AND p.rv = r.v)
+        ) j";
+    let frame = ctx.sql(sql).await?;
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+----+----+----+",
+            "| id | lv | rv |",
+            "+----+----+----+",
+            "| 1  |    | 5  |",
+            "| 1  |    | 5  |",
+            "| 1  | 2  | 3  |",
+            "| 1  | 2  | 3  |",
+            "| 1  | 2  | 3  |",
+            "| 1  | 2  | 3  |",
+            "| 1  | 4  |    |",
+            "| 1  | 4  |    |",
+            "| 2  |    | 5  |",
+            "| 2  |    | 5  |",
+            "| 2  | 2  | 3  |",
+            "| 2  | 2  | 3  |",
+            "| 2  | 2  | 3  |",
+            "| 2  | 2  | 3  |",
+            "| 2  | 4  |    |",
+            "| 2  | 4  |    |",
+            "| 3  |    |    |",
+            "| 3  |    |    |",
+            "| 4  |    | 7  |",
+            "+----+----+----+",
+        ],
+        &frame.collect().await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn asof_partitions_by_nullable_bindings_before_choosing_a_match() -> DFResult<()> {
+    let ctx = enabled();
+    let frame = ctx
+        .sql(
+            "SELECT o.id, j.lt, j.rt
+        FROM (VALUES (1, 0), (2, NULL), (3, 1), (4, 0), (5, 2)) o(id,k)
+        CROSS JOIN LATERAL (
+          SELECT l.ts AS lt, r.ts AS rt
+          FROM (VALUES (10), (9)) l(ts)
+          ASOF JOIN (SELECT ts FROM (VALUES (7, 0), (9, NULL), (8, 1), (11, 0)) r(ts,k)
+                     WHERE r.k IS NOT DISTINCT FROM o.k) r
+          MATCH_CONDITION (l.ts >= r.ts)
+        ) j
+        ORDER BY o.id, j.lt",
+        )
+        .await?;
+    let state = ctx.state();
+    let analyzed = state.analyzer().execute_and_check(
+        frame.logical_plan().clone(),
+        state.config_options(),
+        |_, _| {},
+    )?;
+    assert!(
+        analyzed.exists(|plan| Ok(
+            matches!(plan, LogicalPlan::AsOfJoin(join) if !join.on.is_empty())
+        ))?,
+        "{}",
+        analyzed.display_indent()
+    );
+    datafusion::assert_batches_eq!(
+        [
+            "+----+----+----+",
+            "| id | lt | rt |",
+            "+----+----+----+",
+            "| 1  | 9  | 7  |",
+            "| 1  | 10 | 7  |",
+            "| 2  | 9  | 9  |",
+            "| 2  | 10 | 9  |",
+            "| 3  | 9  | 8  |",
+            "| 3  | 10 | 8  |",
+            "| 4  | 9  | 7  |",
+            "| 4  | 10 | 7  |",
+            "| 5  | 9  |    |",
+            "| 5  | 10 |    |",
+            "+----+----+----+",
+        ],
+        &frame.collect().await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn volatile_join_operands_use_outer_occurrences() -> DFResult<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let ctx = enabled();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    ctx.register_udf(create_udf(
+        "record_join_operand",
+        vec![DataType::Int64],
+        DataType::Int64,
+        Volatility::Volatile,
+        Arc::new(move |args| {
+            let values = ColumnarValue::values_to_arrays(args)?;
+            observed.fetch_add(values[0].len(), Ordering::Relaxed);
+            Ok(args[0].clone())
+        }),
+    ));
+    for join in [
+        "LEFT JOIN (SELECT ts FROM (VALUES (7, 0), (9, 1)) r(ts,k) WHERE r.k = o.k) r ON l.ts >= r.ts",
+        "ASOF JOIN (SELECT ts FROM (VALUES (7, 0), (9, 1)) r(ts,k) WHERE r.k = o.k) r MATCH_CONDITION (l.ts >= r.ts)",
+    ] {
+        for (outer, expected_calls) in
+            [("(VALUES (0), (0), (1))", 6), ("(SELECT 0 WHERE FALSE)", 0)]
+        {
+            let sql = format!("SELECT o.k, j.lt, j.rt
+                FROM {outer} o(k)
+                CROSS JOIN LATERAL (
+                    SELECT l.ts AS lt, r.ts AS rt
+                    FROM (SELECT record_join_operand(x) AS ts FROM (VALUES (8), (10)) v(x)) l
+                    {join}
+                ) j");
+            let batches = ctx.sql(&sql).await?.collect().await?;
+            assert_eq!(
+                batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+                expected_calls,
+                "{sql}"
+            );
+            assert_eq!(calls.swap(0, Ordering::Relaxed), expected_calls, "{sql}");
+        }
+    }
+    let sql = "SELECT o.k, j.lt
+        FROM (VALUES (0), (0)) o(k)
+        CROSS JOIN LATERAL (
+          SELECT l.ts AS lt FROM
+            (SELECT record_join_operand(x) + 1 AS ts FROM (VALUES (8), (10)) v(x)) l
+          ASOF JOIN (SELECT ts FROM (VALUES (7, 0)) r(ts,k) WHERE r.k = o.k) r
+            MATCH_CONDITION (l.ts >= r.ts)
+        ) j";
+    let error = ctx.sql(sql).await?.collect().await.unwrap_err();
+    assert!(
+        error.to_string().contains(
+            "No occurrence-preserving plan for this observable join evaluation"
+        ),
+        "{error}"
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn volatile_on_runs_once_on_each_eligible_candidate() -> DFResult<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let ctx = enabled();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    ctx.register_udf(create_udf(
+        "record_join_pair",
+        vec![DataType::Int64, DataType::Int64],
+        DataType::Boolean,
+        Volatility::Volatile,
+        Arc::new(move |args| {
+            let values = ColumnarValue::values_to_arrays(args)?;
+            let left = values[0].as_any().downcast_ref::<Int64Array>().unwrap();
+            let right = values[1].as_any().downcast_ref::<Int64Array>().unwrap();
+            observed.fetch_add(left.len(), Ordering::Relaxed);
+            Ok(ColumnarValue::Array(Arc::new(BooleanArray::from_iter(
+                left.iter()
+                    .zip(right.iter())
+                    .map(|(l, r)| l.zip(r).map(|(l, r)| l < r)),
+            ))))
+        }),
+    ));
+    let sql = "SELECT o.k, j.lv, j.rv FROM (VALUES (1), (1)) o(k)
+        CROSS JOIN LATERAL (
+          SELECT l.v AS lv, r.v AS rv
+          FROM (SELECT v, k FROM (VALUES (1, 2), (1, 5), (2, 6)) l(k,v) WHERE l.k = o.k) l
+          FULL JOIN (VALUES (1, 3), (1, 4), (2, 7)) r(k,v)
+            ON l.k = r.k AND record_join_pair(l.v, r.v)
+        ) j";
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+---+----+----+",
+            "| k | lv | rv |",
+            "+---+----+----+",
+            "| 1 |    | 7  |",
+            "| 1 |    | 7  |",
+            "| 1 | 2  | 3  |",
+            "| 1 | 2  | 3  |",
+            "| 1 | 2  | 4  |",
+            "| 1 | 2  | 4  |",
+            "| 1 | 5  |    |",
+            "| 1 | 5  |    |",
+            "+---+----+----+",
+        ],
+        &ctx.sql(sql).await?.collect().await?
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 8);
+    Ok(())
+}
+
+#[tokio::test]
+async fn asof_rejects_direct_lateral_capture_of_its_left_input() -> DFResult<()> {
+    let ctx = enabled();
+    let result = ctx
+        .sql(
+            "SELECT l.ts, r.ts FROM (VALUES (1)) l(ts)
+              ASOF JOIN LATERAL (SELECT ts FROM (VALUES (1)) q(ts) WHERE q.ts = l.ts) r
+              MATCH_CONDITION (l.ts >= r.ts)",
+        )
+        .await;
+    let error = result.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("ASOF JOIN does not support a correlated LATERAL right operand"),
+        "{error}"
+    );
+    Ok(())
+}

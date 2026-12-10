@@ -418,5 +418,84 @@ CROSS JOIN LATERAL (
 4 7
 4 8
 
+# Pair predicates see actual candidates, including duplicate occurrences.
+# An unmatched row is extended once even if multiple candidates fail the test.
+query III rowsort
+SELECT o.k, j.lv, j.rv
+FROM (VALUES (0), (1)) o(k)
+CROSS JOIN LATERAL (
+  SELECT l.v AS lv, r.v AS rv
+  FROM (SELECT v FROM (VALUES (0, 1), (0, 1), (0, 2)) l(k,v) WHERE l.k = o.k) l
+  FULL JOIN (VALUES (1), (3)) r(v)
+    ON EXISTS (SELECT 1 FROM (VALUES (1, 1)) p(lv,rv)
+               WHERE p.lv = l.v AND p.rv = r.v)
+) j;
+----
+0 1 1
+0 1 1
+0 2 NULL
+0 NULL 3
+1 NULL 1
+1 NULL 3
+
+# An unknown comparison does not match a candidate or consume a preserved row.
+query II rowsort
+SELECT l.k, r.v
+FROM (VALUES (1), (2)) l(k)
+FULL JOIN (VALUES (1, 3), (2, NULL)) r(k,v)
+  ON l.k = r.k AND r.v IN (SELECT p.v FROM (VALUES (1, 3), (2, 4)) p(k,v)
+                          WHERE p.k = l.k);
+----
+1 3
+2 NULL
+NULL NULL
+
+# Apply eligibility before the nearest-match search.
+query III rowsort
+SELECT o.id, s.left_id, s.chosen_ts
+FROM (VALUES (1, 2), (2, 4), (3, 0), (4, 2)) o(id, upper_v)
+CROSS JOIN LATERAL (
+  SELECT l.id AS left_id, r.ts AS chosen_ts
+  FROM (VALUES (1, 10), (2, 9)) l(id, ts)
+  ASOF JOIN (
+    SELECT src.ts FROM (VALUES (7, 1), (9, 3), (11, 2)) src(ts, v)
+    WHERE src.v < o.upper_v
+  ) r MATCH_CONDITION (l.ts >= r.ts)
+) s;
+----
+1 1 7
+1 2 7
+2 1 9
+2 2 9
+3 1 NULL
+3 2 NULL
+4 1 7
+4 2 7
+
+# Membership consumes the rows of the joined input for each binding.
+query I
+SELECT o.k FROM (VALUES (1), (2), (3)) o(k)
+WHERE o.k IN (
+  SELECT i.v
+  FROM (VALUES (1, 1), (2, NULL)) i(k,v)
+  JOIN (VALUES (1), (2)) j(k) ON i.k = j.k
+  WHERE i.k = o.k
+)
+ORDER BY o.k;
+----
+1
+
+query I
+SELECT o.k FROM (VALUES (1), (2), (3)) o(k)
+WHERE o.k NOT IN (
+  SELECT i.v
+  FROM (VALUES (1, 1), (2, NULL)) i(k,v)
+  JOIN (VALUES (1), (2)) j(k) ON i.k = j.k
+  WHERE i.k = o.k
+)
+ORDER BY o.k;
+----
+3
+
 statement ok
 RESET datafusion.optimizer.enable_top_down_decorrelation;

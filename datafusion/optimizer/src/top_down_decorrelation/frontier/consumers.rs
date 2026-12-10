@@ -23,7 +23,7 @@ impl DependentInputs {
     }
 }
 
-fn with_materialized(
+pub(super) fn with_materialized(
     mut plan: LogicalPlan,
     materialized: Vec<MaterializedCteBuilder>,
 ) -> Result<LogicalPlan> {
@@ -31,6 +31,13 @@ fn with_materialized(
         plan = cte.build(plan)?.into();
     }
     Ok(plan)
+}
+
+fn check_exists_output(input: &DFSchema, joined: &LogicalPlan) -> Result<()> {
+    if !input.iter().eq(joined.schema().iter()) {
+        return internal_err!("EXISTS changed its input schema");
+    }
+    Ok(())
 }
 
 impl Frontier<'_> {
@@ -52,7 +59,12 @@ impl Frontier<'_> {
             .flatten()
             .map(|access| access.binding)
         {
-            let slot = left.output.visible.get(binding.slot).ok_or_else(|| {
+            let BindingSlot::Value(slot) = binding.slot else {
+                return internal_err!(
+                    "an outer expression references a generated occurrence"
+                );
+            };
+            let slot = left.output.visible.get(slot).ok_or_else(|| {
                 internal_datafusion_err!(
                     "binding {binding:?} is absent from its input schema"
                 )
@@ -66,10 +78,33 @@ impl Frontier<'_> {
         &mut self,
         left: Arc<LogicalPlan>,
         id: usize,
-        slots: BTreeMap<Binding, usize>,
+        mut slots: BTreeMap<Binding, usize>,
     ) -> Result<DependentInputs> {
         let dependency = &self.index.dependencies[id];
         let incoming = InputEdge::Dependent(id);
+        let root = self.operators[&incoming];
+        let end = self.index.operators[root.0].end;
+        let left = if self.join_applies.contains(&id)
+            && self
+                .volatile_join_evaluations
+                .range(root..end)
+                .next()
+                .is_some()
+        {
+            // Observable join operands run once per outer occurrence, even
+            // when several occurrences carry the same tuple of free values.
+            slots.insert(
+                Binding {
+                    owner: dependency.owner,
+                    slot: BindingSlot::Occurrence(id),
+                },
+                left.schema().fields().len(),
+            );
+            self.number_rows(left)?.0
+        } else {
+            Arc::unwrap_or_clone(left)
+        };
+        let left = Arc::new(left);
         if slots.is_empty() {
             let right = self.rewrite(&dependency.right.plan, incoming, None)?;
             return Ok(DependentInputs {
@@ -118,10 +153,11 @@ impl Frontier<'_> {
 
     pub(super) fn exists(
         &mut self,
-        original: &LogicalPlan,
         left: RewrittenSubtree,
         id: usize,
     ) -> Result<RewrittenSubtree> {
+        let input_schema = Arc::clone(left.plan.schema());
+        let output = left.output.clone();
         let slots = self.binding_slots(&left, id)?;
         let Consumer::Exists { negated } = self.index.dependencies[id].consumer else {
             return internal_err!("missing EXISTS consumer");
@@ -132,18 +168,19 @@ impl Frontier<'_> {
             && let Some(right) = self.linear_equality_right(id, &slots)?
         {
             let on = binding_keys(&left.plan, &right, &slots)?;
-            return checked(
-                original,
-                consumer_join(
-                    left.plan,
-                    right.plan,
-                    JoinType::LeftSemi,
-                    on,
-                    None,
-                    NullEquality::NullEqualsNothing,
-                )?,
-                left.output.representatives,
-            );
+            let joined = consumer_join(
+                left.plan,
+                right.plan,
+                JoinType::LeftSemi,
+                on,
+                None,
+                NullEquality::NullEqualsNothing,
+            )?;
+            check_exists_output(&input_schema, &joined)?;
+            return Ok(RewrittenSubtree {
+                plan: Arc::new(joined),
+                output,
+            });
         }
         let inputs = self.dependent_inputs(left.plan, id, slots)?;
         let on = binding_keys(&inputs.left, &inputs.right, &inputs.slots)?;
@@ -162,11 +199,12 @@ impl Frontier<'_> {
             None,
             null_equality,
         )?;
-        checked(
-            original,
-            with_materialized(joined, inputs.materialized)?,
-            left.output.representatives,
-        )
+        let joined = with_materialized(joined, inputs.materialized)?;
+        check_exists_output(&input_schema, &joined)?;
+        Ok(RewrittenSubtree {
+            plan: Arc::new(joined),
+            output,
+        })
     }
 
     pub(super) fn projected_consumer(

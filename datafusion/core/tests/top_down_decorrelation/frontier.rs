@@ -145,10 +145,6 @@ async fn unproven_equalities_do_not_supply_representatives() -> DFResult<()> {
         assert_eq!(analyzed(&ctx, &sql).await?.1, route, "{predicate}");
     }
     for sql in [
-        "SELECT o.id FROM (VALUES (1, 1), (2, 2)) o(k, id)
-            WHERE EXISTS (SELECT 1
-                FROM (VALUES (1), (2)) i(k) LEFT JOIN (VALUES (2)) r(k) ON i.k = r.k
-                WHERE i.k = o.k AND r.k IS NULL)",
         "SELECT o.k FROM (VALUES (CAST('-0.0' AS DOUBLE)), (CAST('0.0' AS DOUBLE))) o(k)
             WHERE EXISTS (SELECT 1 FROM (VALUES (CAST('0.0' AS DOUBLE))) i(k) WHERE i.k = o.k)",
         "SELECT o.k FROM (VALUES (named_struct('part', CAST(NULL AS BIGINT)))) o(k)
@@ -157,6 +153,17 @@ async fn unproven_equalities_do_not_supply_representatives() -> DFResult<()> {
     ] {
         assert_eq!(analyzed(&ctx, sql).await?.1, None, "{sql}");
     }
+    // The equality is established after null extension, where i.k is an
+    // ordinary input slot of the filter and r.k remains a nullable payload.
+    let sql = "SELECT o.id FROM (VALUES (1, 1), (2, 2)) o(k, id)
+            WHERE EXISTS (SELECT 1
+                FROM (VALUES (1), (2)) i(k) LEFT JOIN (VALUES (2)) r(k) ON i.k = r.k
+                WHERE i.k = o.k AND r.k IS NULL)";
+    assert_eq!(analyzed(&ctx, sql).await?.1, Some(EQUALITY));
+    datafusion::assert_batches_eq!(
+        ["+----+", "| id |", "+----+", "| 1  |", "+----+"],
+        &ctx.sql(sql).await?.collect().await?
+    );
     Ok(())
 }
 
