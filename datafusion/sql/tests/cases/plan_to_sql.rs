@@ -1215,6 +1215,26 @@ fn roundtrip_statement_with_dialect_42() -> Result<(), DataFusionError> {
 }
 
 #[test]
+fn roundtrip_implicit_unnest_with_top_down_decorrelation() -> Result<()> {
+    let mut state = MockSessionState::default();
+    state.config_options.optimizer.enable_top_down_decorrelation = true;
+    let context = MockContextProvider { state };
+    let statement = Parser::new(&GenericDialect {})
+        .try_with_sql("SELECT * FROM unnest_table u, UNNEST(u.array_col) AS t1(c1)")?
+        .parse_statement()?;
+    let plan = SqlToRel::new(&context).sql_statement_to_plan(statement)?;
+    let dialect = CustomDialectBuilder::default()
+        .with_unnest_as_table_factor(true)
+        .build();
+    let sql = Unparser::new(&dialect).plan_to_sql(&plan)?.to_string();
+    assert_eq!(
+        sql,
+        "SELECT u.array_col, u.struct_col, t1.c1 FROM unnest_table AS u CROSS JOIN UNNEST(u.array_col) AS t1 (c1)"
+    );
+    Ok(())
+}
+
+#[test]
 fn roundtrip_statement_with_dialect_43() -> Result<(), DataFusionError> {
     let unparser = CustomDialectBuilder::default()
         .with_unnest_as_table_factor(true)

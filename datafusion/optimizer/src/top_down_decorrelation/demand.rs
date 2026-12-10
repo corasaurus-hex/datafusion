@@ -6,6 +6,7 @@ use datafusion_common::tree_node::{Transformed, TransformedResult};
 use datafusion_common::{DFSchema, Spans, internal_datafusion_err};
 use datafusion_expr::dependent_scalar::{DependentScalar, ScalarCapture};
 use datafusion_expr::expr_rewriter::NamePreserver;
+use datafusion_expr::table_function_expansion::TableFunctionExpansion;
 
 use super::*;
 
@@ -43,7 +44,12 @@ fn lower(
 ) -> Result<Transformed<Expr>> {
     if let Expr::ScalarSubquery(subquery) = &expr
         && !subquery.outer_ref_columns.is_empty()
-        && (guarded || has_aggregate(&subquery.subquery)?)
+        && (guarded
+            || has_aggregate(&subquery.subquery)?
+            || subquery.subquery.exists(|plan| {
+                Ok(matches!(plan, LogicalPlan::Extension(extension)
+                    if extension.node.as_any().is::<TableFunctionExpansion>()))
+            })?)
         && let Some(result) = dependent(&expr, subquery, schema, bound)?
     {
         return Ok(Transformed::yes(result));
@@ -71,7 +77,8 @@ fn dependent(
     }
 
     const MAX_CACHED_BINDINGS: usize = 4096;
-    let mut repeatable = bound.is_some_and(|rows| rows <= MAX_CACHED_BINDINGS);
+    let mut repeatable = true;
+    let mut snapshot_scan = false;
     let has_aggregate = has_aggregate(&query.subquery)?;
     let admissible = !query.subquery.exists(|node| {
         match node {
@@ -80,8 +87,18 @@ fn dependent(
             | LogicalPlan::SubqueryAlias(_)
             | LogicalPlan::EmptyRelation(_)
             | LogicalPlan::Values(_) => {}
+            LogicalPlan::Extension(extension)
+                if extension.node.as_any().is::<TableFunctionExpansion>() =>
+            {
+                repeatable = false;
+            }
             LogicalPlan::Aggregate(aggregate) => {
                 repeatable &= frontier::aggregate::finite(aggregate, true, false)?;
+            }
+            LogicalPlan::TableScan(scan)
+                if scan.filters.is_empty() && scan.source.is_bounded_memory_scan() =>
+            {
+                snapshot_scan = true;
             }
             LogicalPlan::TableScan(scan)
                 if !has_aggregate || scan.source.is_bounded_memory_scan() =>
@@ -162,7 +179,8 @@ fn dependent(
         .collect();
     Ok(Some(DependentScalar::expression(
         expr.schema_name().to_string(),
-        repeatable,
+        repeatable
+            && (snapshot_scan || bound.is_some_and(|rows| rows <= MAX_CACHED_BINDINGS)),
         args,
     )))
 }
@@ -355,7 +373,11 @@ fn hide_demand_columns(
     )))
 }
 
-fn unique_capture(schema: &DFSchema, field: &FieldRef, column: &Column) -> Option<usize> {
+pub(super) fn unique_capture(
+    schema: &DFSchema,
+    field: &FieldRef,
+    column: &Column,
+) -> Option<usize> {
     let mut matches = schema
         .iter()
         .enumerate()

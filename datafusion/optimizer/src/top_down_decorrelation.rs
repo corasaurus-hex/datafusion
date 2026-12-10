@@ -7,6 +7,7 @@
 mod consumer;
 mod demand;
 mod frontier;
+mod table_functions;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -61,6 +62,7 @@ impl AnalyzerRule for ObserveBindings {
 
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
         let pruned = frontier::ordered::prune_zero_fetches(plan.clone())?;
+        let pruned = table_functions::lower_lateral_expansions(pruned)?;
         let pruned = consumer::prune_unused_exists_payloads(pruned)?;
         let analysis = BindingIndex::build_with_sql(&pruned, &plan)?;
         log::debug!("{analysis:?}");

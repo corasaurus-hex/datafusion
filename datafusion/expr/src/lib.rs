@@ -69,6 +69,8 @@ pub mod row_number;
 #[doc(hidden)]
 pub mod set_operation;
 pub mod simplify;
+#[doc(hidden)]
+pub mod table_function_expansion;
 pub mod sort_properties {
     pub use datafusion_expr_common::sort_properties::*;
 }

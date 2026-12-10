@@ -18,6 +18,8 @@ mod live_inner;
 mod oracle;
 #[path = "top_down_decorrelation/ordered.rs"]
 mod ordered;
+#[path = "top_down_decorrelation/providers.rs"]
+mod providers;
 #[path = "top_down_decorrelation/sets.rs"]
 mod sets;
 #[path = "top_down_decorrelation/sharing.rs"]

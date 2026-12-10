@@ -549,8 +549,8 @@ the left-hand side. Conceptually, the subquery on the right is evaluated once
 for each row of the left-hand table, which makes it possible to "parameterize" a
 subquery with values from preceding tables.
 
-The `LATERAL` keyword is required; DataFusion does not implicitly detect
-correlation in `FROM` clause subqueries.
+Use the `LATERAL` keyword when a `FROM` clause subquery refers to columns
+from the left side.
 
 The following examples use these tables:
 
@@ -663,6 +663,49 @@ ORDER BY dept;
 | HR    | 2    |
 | Sales | NULL |
 +-------+------+
+```
+
+#### Row-dependent table functions
+
+With top-down decorrelation enabled, the built-in `generate_series` and
+`range` table functions can take arguments from the current left row.
+`generate_series` includes its endpoint when the step reaches it, while
+`range` excludes it. Both accept ascending and descending integer or
+temporal series. They emit bounded batches as the caller reads them.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.id, s.value, s.ordinal
+FROM (VALUES (1, 0, 4, 2), (2, 4, 0, -2), (3, NULL, 4, 2))
+  AS o(id, start_value, stop_value, stride)
+LEFT JOIN LATERAL
+  generate_series(o.start_value, o.stop_value, o.stride)
+  WITH ORDINALITY AS s(value, ordinal) ON TRUE
+ORDER BY o.id, s.ordinal;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+`WITH ORDINALITY` numbers the generated rows from one for each input row,
+before applying the `ON` predicate. A `NULL` series argument produces no rows,
+so row `3` gets one padded row with `NULL` in both right columns.
+
+Relational `UNNEST` keeps each list element, including duplicates and
+`NULL` elements. A `NULL` list or an empty list produces no rows. Here row
+`1` has three numbered elements and the other rows receive one padded row
+each, with `NULL` ordinality.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.id, u.value, u.ordinal
+FROM (VALUES (1, ARRAY[5, NULL, 5]), (2, ARRAY[]::INT[]), (3, NULL::INT[]))
+  AS o(id, items)
+LEFT JOIN LATERAL UNNEST(o.items) WITH ORDINALITY AS u(value, ordinal) ON TRUE
+ORDER BY o.id, u.ordinal;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 ```
 
 #### Limitations

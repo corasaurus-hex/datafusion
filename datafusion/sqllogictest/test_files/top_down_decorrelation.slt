@@ -673,5 +673,36 @@ ORDER BY o.id, s.n;
 2 2
 2 3
 
+# Row-dependent series and list expansions use one ordinal sequence per row.
+query III
+SELECT o.id, s.value, s.ordinal
+FROM (VALUES (1, 0, 4, 2), (2, 4, 0, -2), (3, NULL, 4, 2))
+  AS o(id, start_value, stop_value, stride)
+LEFT JOIN LATERAL
+  generate_series(o.start_value, o.stop_value, o.stride)
+  WITH ORDINALITY AS s(value, ordinal) ON TRUE
+ORDER BY o.id, s.ordinal;
+----
+1 0 1
+1 2 2
+1 4 3
+2 4 1
+2 2 2
+2 0 3
+3 NULL NULL
+
+query III
+SELECT o.id, u.value, u.ordinal
+FROM (VALUES (1, ARRAY[5, NULL, 5]), (2, ARRAY[]::INT[]), (3, NULL::INT[]))
+  AS o(id, items)
+LEFT JOIN LATERAL UNNEST(o.items) WITH ORDINALITY AS u(value, ordinal) ON TRUE
+ORDER BY o.id, u.ordinal;
+----
+1 5 1
+1 NULL 2
+1 5 3
+2 NULL NULL
+3 NULL NULL
+
 statement ok
 RESET datafusion.optimizer.enable_top_down_decorrelation;

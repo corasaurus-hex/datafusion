@@ -260,7 +260,7 @@ pub(super) fn total(expr: &Expr, schema: &DFSchema, outer: bool) -> Result<bool>
     })
 }
 
-fn unalias(mut expr: &Expr) -> &Expr {
+pub(super) fn unalias(mut expr: &Expr) -> &Expr {
     while let Expr::Alias(alias) = expr {
         expr = &alias.expr;
     }

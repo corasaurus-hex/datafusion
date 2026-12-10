@@ -105,7 +105,10 @@ use datafusion_physical_plan::operator_statistics::StatisticsRegistry;
 use datafusion_physical_plan::placeholder_row::PlaceholderRowExec;
 use datafusion_physical_plan::recursive_query::RecursiveQueryExec;
 pub(crate) mod demand;
+mod table_function_expansion;
+use datafusion_expr::table_function_expansion::TableFunctionExpansion;
 use demand::{PrefixSubquery, PrefixSubqueryExec, ScalarCaptureExec};
+use table_function_expansion::TableFunctionExpansionExec;
 
 use datafusion_physical_plan::scalar_subquery::{
     ScalarSubqueryExec, ScalarSubqueryLink, schedule_scalar_demands,
@@ -2027,6 +2030,34 @@ impl DefaultPhysicalPlanner {
                         )
                 {
                     maybe_plan = Some(Arc::new(ScalarCaptureExec::new(capture)));
+                } else if let Some(expansion) =
+                    node.as_any().downcast_ref::<TableFunctionExpansion>()
+                {
+                    let logical_input = node.inputs()[0];
+                    let args = create_physical_exprs(
+                        expansion.args(),
+                        logical_input.schema(),
+                        execution_props,
+                        planning_ctx,
+                    )?;
+                    let filter = expansion
+                        .filter()
+                        .map(|expr| {
+                            create_physical_expr(
+                                expr,
+                                node.schema(),
+                                execution_props,
+                                planning_ctx,
+                            )
+                        })
+                        .transpose()?;
+                    maybe_plan = Some(Arc::new(TableFunctionExpansionExec::new(
+                        expansion,
+                        Arc::clone(&children[0]),
+                        Arc::new(node.schema().as_arrow().clone()),
+                        args,
+                        filter,
+                    )));
                 }
                 let logical_input = node.inputs();
                 for planner in &self.extension_planners {

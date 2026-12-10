@@ -126,7 +126,8 @@ impl DemandCache {
         let result = execute_scalar_subquery(plan, context)
             .await
             .map_err(Arc::new);
-        if repeatable {
+        // A bounded snapshot can be probed by an unbounded outer input.
+        if repeatable && cache.len() < 4096 {
             cache.insert(binding, result.clone());
         }
         result.map_err(DataFusionError::Shared)

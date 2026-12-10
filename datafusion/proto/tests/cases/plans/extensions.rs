@@ -750,3 +750,29 @@ fn the_codecs_own_error_survives_the_missing_registration_hint() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn table_function_expansion_requires_a_codec() -> Result<()> {
+    use datafusion_proto::bytes::{logical_plan_to_bytes, physical_plan_to_bytes};
+    let mut config = SessionConfig::new();
+    config.options_mut().optimizer.enable_top_down_decorrelation = true;
+    let ctx = SessionContext::new_with_config(config);
+    let frame = ctx
+        .sql(
+            "SELECT u.value, u.ordinal FROM (VALUES (ARRAY[5, NULL, 5])) o(items)
+        CROSS JOIN LATERAL UNNEST(o.items) WITH ORDINALITY u(value, ordinal)",
+        )
+        .await?;
+    let error = logical_plan_to_bytes(frame.logical_plan()).unwrap_err();
+    datafusion_common::assert_contains!(
+        error.to_string(),
+        "LogicalExtensionCodec is not provided"
+    );
+    let physical = frame.create_physical_plan().await?;
+    let error = physical_plan_to_bytes(physical).unwrap_err();
+    datafusion_common::assert_contains!(
+        error.to_string(),
+        "PhysicalExtensionCodec is not provided"
+    );
+    Ok(())
+}
