@@ -12,7 +12,7 @@ enum EqualitySlot {
 
 impl Frontier<'_> {
     pub(super) fn linear_equality_right(
-        &self,
+        &mut self,
         id: usize,
         slots: &BTreeMap<Binding, usize>,
     ) -> Result<Option<RewrittenSubtree>> {
@@ -79,21 +79,18 @@ impl Frontier<'_> {
             return Ok(None);
         }
 
-        let schema = right.schema();
+        // Equality supplies representatives for this dependency. The input
+        // still needs the lexical remap of any enclosing materialized CTE.
+        let mut right = self.rewrite(right, edge, None)?;
         let non_null = representatives
             .values()
-            .map(|&slot| column_at(schema, slot))
+            .map(|&slot| column_at(right.plan.schema(), right.output.visible[slot]))
             .collect::<HashSet<_>>();
-        let output = OutputMap::checked(
-            schema,
-            schema,
-            (0..schema.fields().len()).collect(),
-            representatives,
-        )?;
-        let mut right = RewrittenSubtree {
-            plan: Arc::clone(right),
-            output,
-        };
+        right.output.representatives.extend(
+            representatives
+                .into_iter()
+                .map(|(binding, slot)| (binding, right.output.visible[slot])),
+        );
         let mut residuals = Vec::new();
         for (operator, predicate) in predicates {
             let residual = self.bind(predicate, operator, &right)?;

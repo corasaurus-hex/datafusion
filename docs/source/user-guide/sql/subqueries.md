@@ -565,6 +565,59 @@ ORDER BY o.k;
 RESET datafusion.optimizer.enable_top_down_decorrelation;
 ```
 
+A correlated `MATERIALIZED` CTE is evaluated in the scope that declares it.
+A reader inside a nested lateral query still reads the declaring scope's result.
+In this example each pair of readers sees the same row, even when two outer rows
+carry the same key. The PostgreSQL SQL dialect enables the `MATERIALIZED` syntax.
+
+```sql
+SET datafusion.sql_parser.dialect = 'PostgreSQL';
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.id, s.lx, s.ry
+FROM (VALUES (1, 10), (2, 20), (3, 20), (4, NULL)) AS o(id, k)
+LEFT JOIN LATERAL (
+  WITH shared(x, y) AS MATERIALIZED (
+    SELECT o.k, o.k + 1 WHERE o.k IS NOT NULL
+  )
+  SELECT l.x AS lx, r.y AS ry
+  FROM shared AS l CROSS JOIN shared AS r
+) AS s ON TRUE
+ORDER BY o.id;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+RESET datafusion.sql_parser.dialect;
+```
+
+A bounded correlated recursive CTE runs a separate sequence of working
+tables for each binding. A binding with an empty seed never enters the recursive
+term. A binding whose working table becomes empty also stops, even if another
+binding keeps iterating and the recursive term contains an aggregate that can
+produce a row on empty input. The example returns `0, 1` for row `1`, `0, 1, 2, 3`
+for row `2`, and no rows for row `3`. With `UNION`, duplicate elimination also
+applies within each binding. A literal ordered slice in the recursive term applies
+to that binding's rows in the current iteration.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.id, s.n
+FROM (VALUES (1, 1), (2, 3), (3, -1)) AS o(id, depth)
+CROSS JOIN LATERAL (
+  WITH RECURSIVE walk(n) AS (
+    SELECT 0 WHERE o.depth >= 0
+    UNION ALL
+    SELECT COALESCE(MAX(n) + 1, 0)
+    FROM walk
+    HAVING MAX(n) IS NULL OR MAX(n) < o.depth
+  )
+  SELECT n FROM walk
+) AS s
+ORDER BY o.id, s.n;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
 ### Non-correlated subqueries
 
 In a **non-correlated** subquery, the inner query _doesn't_ depend on the outer

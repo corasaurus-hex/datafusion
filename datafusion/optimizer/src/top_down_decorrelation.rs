@@ -11,7 +11,7 @@ mod frontier;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use datafusion_common::arrow::datatypes::{Field, FieldRef};
+use datafusion_common::arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{
@@ -31,6 +31,10 @@ use consumer::{Consumer, ExpressionUse, RightDemand, SqlUseDemand};
 pub(crate) struct ObserveBindings;
 
 impl ObserveBindings {
+    pub(crate) fn inline_correlated_ctes(plan: LogicalPlan) -> Result<LogicalPlan> {
+        frontier::sharing::inline_correlated_ctes(plan)
+    }
+
     pub(crate) fn applies(plan: &LogicalPlan) -> Result<bool> {
         plan.exists(|node| {
             if matches!(node, LogicalPlan::Subquery(_))
@@ -117,6 +121,7 @@ struct OperatorOccurrence {
     input: InputEdge,
     end: OperatorId,
     cte_read: Option<MaterializedCteId>,
+    work_table_read: bool,
     volatile_join_evaluation: bool,
 }
 
@@ -184,11 +189,13 @@ impl RewrittenSubtree {
 #[derive(Debug)]
 struct Dependency {
     owner: Evaluation,
+    parent: Option<usize>,
     consumer: Consumer,
     demand: RightDemand,
     usage: ExpressionUse,
     right: RewrittenSubtree,
     accesses: BTreeMap<InputEdge, Vec<Access>>,
+    correlated: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -237,6 +244,8 @@ struct BindingIndex {
     sql_references: HashMap<*const Field, SqlOuterReference>,
     unresolved: Vec<DataFusionError>,
     references: BTreeMap<OperatorId, HashMap<(*const Field, Column), Binding>>,
+    volatile_ctes: BTreeMap<OperatorId, usize>,
+    float_captures: Vec<(Binding, Evaluation)>,
 }
 
 impl std::fmt::Debug for BindingIndex {
@@ -280,6 +289,9 @@ impl BindingIndex {
         let mut index = Self::default();
         index.collect_sql(original)?;
         index.visit(plan, InputEdge::Root, &mut vec![])?;
+        index
+            .volatile_ctes
+            .retain(|_, owner| index.dependencies[*owner].correlated);
         Ok(index)
     }
 
@@ -327,10 +339,18 @@ impl BindingIndex {
             }
             _ => None,
         };
+        if let LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) = plan
+            && let Some(scope) = scopes.last()
+            && frontier::sharing::observable_cte(cte)?
+        {
+            self.volatile_ctes.insert(operator, scope.dependency);
+        }
         self.operators.push(OperatorOccurrence {
             input: incoming,
             end: operator,
             cte_read,
+            work_table_read: matches!(plan, LogicalPlan::TableScan(scan)
+                if scan.source.cte_work_table_name().is_some()),
             volatile_join_evaluation: volatile_join_evaluation(plan)?,
         });
         self.visit_contents(plan, operator, incoming, scopes)?;
@@ -469,6 +489,19 @@ impl BindingIndex {
             let annotated = self.sql_references.get(&Arc::as_ptr(field));
             match resolve(field, column, scopes, annotated) {
                 Ok((dependency, binding)) => {
+                    // An ancestor capture makes every intervening scope
+                    // dependent, even when it contributes no local values.
+                    for scope in scopes.iter().rev() {
+                        self.dependencies[scope.dependency].correlated = true;
+                        if scope.dependency == dependency {
+                            break;
+                        }
+                    }
+                    if field.data_type() == &DataType::Float64
+                        && let Some(scope) = scopes.last()
+                    {
+                        self.float_captures.push((binding, scope.owner));
+                    }
                     self.dependencies[dependency]
                         .accesses
                         .entry(incoming)
@@ -506,11 +539,13 @@ impl BindingIndex {
         let dependency = self.dependencies.len();
         self.dependencies.push(Dependency {
             owner,
+            parent: scopes.last().map(|scope| scope.dependency),
             demand: consumer.right_demand(subquery.subquery.schema().fields().len()),
             consumer,
             usage,
             right: RewrittenSubtree::unchanged(&subquery.subquery)?,
             accesses: BTreeMap::new(),
+            correlated: false,
         });
         scopes.push(Scope {
             owner,

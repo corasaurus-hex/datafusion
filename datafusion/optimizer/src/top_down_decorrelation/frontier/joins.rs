@@ -27,6 +27,7 @@ pub(super) fn finite_operands(
     let admission = if allow_volatile {
         BoundedAdmission {
             join_operand: true,
+            cte_demand: false,
             ..admission
         }
     } else {

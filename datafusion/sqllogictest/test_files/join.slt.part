@@ -1423,7 +1423,7 @@ physical_plan
 statement ok
 RESET datafusion.optimizer.enable_top_down_decorrelation;
 
-query III
+query III rowsort
 SELECT *
 FROM t0,
 LATERAL (SELECT sum(v1) FROM t1 WHERE t0.v0 = t1.v0);

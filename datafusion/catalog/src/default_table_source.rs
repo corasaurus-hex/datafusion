@@ -8,6 +8,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::TableProvider;
+use crate::cte_worktable::CteWorkTable;
 
 use arrow::datatypes::SchemaRef;
 use datafusion_common::{Constraints, internal_err};
@@ -63,6 +64,22 @@ impl TableSource for DefaultTableSource {
 
     fn is_bounded_memory_scan(&self) -> bool {
         self.table_provider.is::<crate::MemTable>()
+    }
+
+    fn cte_work_table_name(&self) -> Option<&str> {
+        self.table_provider
+            .downcast_ref::<CteWorkTable>()
+            .map(CteWorkTable::name)
+    }
+
+    fn with_cte_work_table_schema(
+        &self,
+        schema: SchemaRef,
+    ) -> Option<Arc<dyn TableSource>> {
+        Some(provider_as_source(Arc::new(CteWorkTable::new(
+            self.cte_work_table_name()?,
+            schema,
+        ))))
     }
 
     fn get_logical_plan(&'_ self) -> Option<Cow<'_, datafusion_expr::LogicalPlan>> {

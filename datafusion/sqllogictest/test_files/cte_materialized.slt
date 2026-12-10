@@ -217,14 +217,32 @@ SELECT k FROM t WHERE EXISTS (
 2
 3
 
-# A filter above the LIMIT reads the row the LIMIT kept, so it stays correlated.
+# The filter applies to the row selected for each binding.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query error Physical plan does not support logical expression Exists
 SELECT k FROM t WHERE EXISTS (
   WITH r AS MATERIALIZED (SELECT k AS rk, v AS rv FROM t)
   SELECT 1 FROM (SELECT * FROM r WHERE r.rk = t.k LIMIT 1) s WHERE s.rv > 0)
 
-# A body that refers to the outer query would have to run once per outer row.
-# Such a CTE is inlined, as if MATERIALIZED was not given.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query I rowsort
+SELECT k FROM t WHERE EXISTS (
+  WITH r AS MATERIALIZED (SELECT k AS rk, v AS rv FROM t)
+  SELECT 1 FROM (SELECT * FROM r WHERE r.rk = t.k LIMIT 1) s WHERE s.rv > 0)
+----
+1
+2
+3
+4
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+
+# A correlated body is evaluated for each binding of the outer query.
 query I rowsort
 SELECT k FROM t WHERE EXISTS (
   WITH r AS MATERIALIZED (SELECT k AS rk FROM t t2 WHERE t2.k = t.k + 1)
@@ -252,7 +270,10 @@ FROM t
 3 60
 4 80
 
-# The correlated CTE is inlined, so the plan has no MaterializedCteExec.
+# Snapshot of the legacy optimizer plan.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query TT
 EXPLAIN SELECT k FROM t WHERE EXISTS (
   WITH r AS MATERIALIZED (SELECT k AS rk FROM t t2 WHERE t2.k = t.k + 1)
@@ -271,6 +292,9 @@ physical_plan
 03)----DataSourceExec: partitions=1, partition_sizes=[1]
 04)--ProjectionExec: expr=[k@0 as k, CAST(k@0 AS Int64) as CAST(__correlated_sq_1.k AS Int64)]
 05)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 # In a WITH RECURSIVE block, MATERIALIZED applies to a CTE that does not refer
 # to itself.

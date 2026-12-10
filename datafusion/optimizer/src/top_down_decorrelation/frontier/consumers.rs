@@ -82,16 +82,9 @@ impl Frontier<'_> {
     ) -> Result<DependentInputs> {
         let dependency = &self.index.dependencies[id];
         let incoming = InputEdge::Dependent(id);
-        let root = self.operators[&incoming];
-        let end = self.index.operators[root.0].end;
-        let left = if self.join_applies.contains(&id)
-            && self
-                .volatile_join_evaluations
-                .range(root..end)
-                .next()
-                .is_some()
-        {
-            // Observable join operands run once per outer occurrence, even
+        let unique_occurrence = self.join_applies.contains(&id);
+        let left = if unique_occurrence {
+            // Observable join operands and shared producers run per occurrence, even
             // when several occurrences carry the same tuple of free values.
             slots.insert(
                 Binding {
@@ -125,16 +118,19 @@ impl Frontier<'_> {
             keys,
             Arc::clone(&left_scan),
         )?));
-        let domain_cte = MaterializedCteBuilder::new(
-            self.name(),
-            LogicalPlan::Distinct(Distinct::All(keys)),
-        );
+        let representatives = slots.keys().copied().zip(0..).collect();
+        let keys = if unique_occurrence {
+            Arc::unwrap_or_clone(keys)
+        } else {
+            self.distinct_domain(keys, &representatives)?
+        };
+        let domain_cte = MaterializedCteBuilder::new(self.name(), keys);
         let domain_plan = Arc::new(LogicalPlan::from(domain_cte.scan()));
         let domain_output = OutputMap::checked(
             &DFSchema::empty(),
             domain_plan.schema(),
             Vec::new(),
-            slots.keys().copied().zip(0..).collect(),
+            representatives,
         )?;
         let domain = Domain {
             scan: RewrittenSubtree {

@@ -20,6 +20,8 @@ mod oracle;
 mod ordered;
 #[path = "top_down_decorrelation/sets.rs"]
 mod sets;
+#[path = "top_down_decorrelation/sharing.rs"]
+mod sharing;
 
 use arrow::array::{Array, BooleanArray, Int64Array};
 use arrow::datatypes::DataType;

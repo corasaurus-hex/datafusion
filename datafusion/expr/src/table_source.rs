@@ -9,6 +9,7 @@ use crate::{Expr, LogicalPlan};
 use arrow::datatypes::SchemaRef;
 use datafusion_common::{Constraints, Result};
 
+use std::sync::Arc;
 use std::{any::Any, borrow::Cow};
 
 /// Indicates how a filter expression is handled by
@@ -120,6 +121,33 @@ pub trait TableSource: Any + Sync + Send {
     #[doc(hidden)]
     fn is_bounded_memory_scan(&self) -> bool {
         false
+    }
+
+    /// The owning recursive query's name for a working-table scan.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn cte_work_table_name(&self) -> Option<&str> {
+        None
+    }
+
+    /// Rebuild a working-table source with a widened iteration schema.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn with_cte_work_table_schema(
+        &self,
+        _schema: SchemaRef,
+    ) -> Option<Arc<dyn TableSource>> {
+        None
     }
 
     /// Get the Logical plan of this table provider, if available.

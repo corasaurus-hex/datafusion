@@ -626,5 +626,52 @@ CROSS JOIN LATERAL (
 ----
 1 2
 
+# Each materialized reader keeps its own projected columns and binding.
+statement ok
+SET datafusion.sql_parser.dialect = 'PostgreSQL';
+
+query III
+SELECT o.id, s.lx, s.ry
+FROM (VALUES (1, 10), (2, 20), (3, 20), (4, NULL)) AS o(id, k)
+LEFT JOIN LATERAL (
+  WITH shared(x, y) AS MATERIALIZED (
+    SELECT o.k, o.k + 1 WHERE o.k IS NOT NULL
+  )
+  SELECT l.x AS lx, r.y AS ry
+  FROM shared AS l CROSS JOIN shared AS r
+) AS s ON TRUE
+ORDER BY o.id;
+----
+1 10 11
+2 20 21
+3 20 21
+4 NULL NULL
+
+statement ok
+RESET datafusion.sql_parser.dialect;
+
+# A recursive aggregate may produce an empty group only for an active binding.
+query II
+SELECT o.id, s.n
+FROM (VALUES (1, 1), (2, 3), (3, -1)) AS o(id, depth)
+CROSS JOIN LATERAL (
+  WITH RECURSIVE walk(n) AS (
+    SELECT 0 WHERE o.depth >= 0
+    UNION ALL
+    SELECT COALESCE(MAX(n) + 1, 0)
+    FROM walk
+    HAVING MAX(n) IS NULL OR MAX(n) < o.depth
+  )
+  SELECT n FROM walk
+) AS s
+ORDER BY o.id, s.n;
+----
+1 0
+1 1
+2 0
+2 1
+2 2
+2 3
+
 statement ok
 RESET datafusion.optimizer.enable_top_down_decorrelation;

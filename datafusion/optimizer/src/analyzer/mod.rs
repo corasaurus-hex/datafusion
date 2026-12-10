@@ -166,6 +166,8 @@ impl Analyzer {
         {
             new_plan = ObserveBindings.analyze(new_plan, config)?;
             observer(&new_plan, &ObserveBindings);
+        } else if !config.optimizer.enable_top_down_decorrelation {
+            new_plan = ObserveBindings::inline_correlated_ctes(new_plan)?;
         }
 
         let time_zone = config.execution.time_zone.as_ref().map(|tz| tz.as_str());
