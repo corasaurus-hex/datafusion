@@ -74,7 +74,20 @@ pub(super) fn rewrite(
             || !dep.accesses.is_empty() && joins::has_join(&dep.right.plan)?;
         let ordered = !dep.accesses.is_empty() && ordered::has_ordered(&dep.right.plan)?;
         let shared = sharing::has_shared_input(&dep.right.plan)?;
-        memory_scans |= aggregate || set || join || ordered || shared;
+        let guarded_exists = matches!(dep.consumer, Consumer::Exists { .. })
+            && dep.usage.guarded_by_case();
+        memory_scans |= aggregate
+            || set
+            || join
+            || ordered
+            || shared
+            || guarded_exists
+            || dep.correlated
+                && matches!(dep.consumer, Consumer::Mark(_))
+                && computed_mark_values_overlap_correlation(
+                    &dep.right.plan,
+                    dep.demand.payload.clone(),
+                );
         shared_dependency |= shared;
         ordered_dependency |= ordered;
         if join
@@ -114,6 +127,7 @@ pub(super) fn rewrite(
                 .iter()
                 .all(|&id| matches!(index.dependencies[id].consumer, Consumer::Apply(_))),
         volatile_cte_body: false,
+        speculative: false,
         occurrence_payloads: index.float_captures.iter().all(
             |(binding, lexical_owner)| {
                 binding.owner == *lexical_owner
@@ -216,10 +230,20 @@ fn exact_type(data_type: &DataType) -> bool {
 // The eager bounded route can change which rows evaluate an expression.
 // Restrict it to repeatable operations that cannot fail on those rows.
 pub(super) fn total(expr: &Expr, schema: &DFSchema, outer: bool) -> Result<bool> {
+    total_with_consumers(expr, schema, outer, &|_| Ok(false))
+}
+
+fn total_with_consumers(
+    expr: &Expr,
+    schema: &DFSchema,
+    outer: bool,
+    admit_consumer: &impl Fn(&Expr) -> Result<bool>,
+) -> Result<bool> {
+    let total = |expr| total_with_consumers(expr, schema, outer, admit_consumer);
     Ok(match expr {
         Expr::Column(_) | Expr::Literal(_, _) => true,
         Expr::OuterReferenceColumn(field, _) => outer && exact_type(field.data_type()),
-        Expr::Alias(alias) => total(&alias.expr, schema, outer)?,
+        Expr::Alias(alias) => total(&alias.expr)?,
         Expr::BinaryExpr(BinaryExpr {
             left,
             op: Operator::Plus,
@@ -228,8 +252,8 @@ pub(super) fn total(expr: &Expr, schema: &DFSchema, outer: bool) -> Result<bool>
             // The ordinary SQL Int64 addition kernel wraps on overflow.
             left.get_type(schema)? == DataType::Int64
                 && right.get_type(schema)? == DataType::Int64
-                && total(left, schema, outer)?
-                && total(right, schema, outer)?
+                && total(left)?
+                && total(right)?
         }
         Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
             matches!(
@@ -244,23 +268,48 @@ pub(super) fn total(expr: &Expr, schema: &DFSchema, outer: bool) -> Result<bool>
                     | Operator::Or
                     | Operator::IsDistinctFrom
                     | Operator::IsNotDistinctFrom
-            ) && total(left, schema, outer)?
-                && total(right, schema, outer)?
+            ) && total(left)?
+                && total(right)?
                 && (exact_type(&left.get_type(schema)?)
                     || left.get_type(schema)? == DataType::Decimal128(20, 0))
                 && left.get_type(schema)? == right.get_type(schema)?
         }
-        Expr::IsNull(expr) | Expr::IsNotNull(expr) | Expr::Not(expr) => {
-            total(expr, schema, outer)?
+        Expr::IsNull(expr) | Expr::IsNotNull(expr) | Expr::Not(expr) => total(expr)?,
+        Expr::Case(case) => {
+            let comparison_type = if let Some(base) = &case.expr {
+                let data_type = base.get_type(schema)?;
+                if !exact_type(&data_type) || !total(base)? {
+                    return Ok(false);
+                }
+                data_type
+            } else {
+                DataType::Boolean
+            };
+            for (when, then) in &case.when_then_expr {
+                if when.get_type(schema)? != comparison_type
+                    || !total(when)?
+                    || !total(then)?
+                {
+                    return Ok(false);
+                }
+            }
+            match &case.else_expr {
+                Some(otherwise) => total(otherwise)?,
+                None => true,
+            }
         }
         Expr::Cast(cast) => {
             let source = cast.expr.get_type(schema)?;
             let target = cast.field.data_type();
-            (total(&cast.expr, schema, outer)?
+            (total(&cast.expr)?
                 && (&source == target
                     || matches!(cast.expr.as_ref(), Expr::Literal(value, _) if value.cast_to(target).is_ok())
                     || source == DataType::Null
-                    || matches!((&source, target), (DataType::Int32, DataType::Int64)
+                    // Arrow's integer formatter can represent every signed or
+                    // unsigned integer as UTF-8, and propagates NULL unchanged.
+                    || (source.is_integer() && target.is_string())
+                    || matches!((&source, target), (DataType::Utf8, DataType::Utf8View)
+                        | (DataType::Int32, DataType::Int64)
                         | (DataType::UInt64 | DataType::Int64, DataType::Decimal128(20, 0)))
                     // Every timezone-free i64 microsecond or nanosecond timestamp
                     // fits in an i32 count of days.
@@ -271,6 +320,10 @@ pub(super) fn total(expr: &Expr, schema: &DFSchema, outer: bool) -> Result<bool>
                 || (target == &DataType::Int32
                     && aggregate::safe_grouping_mask(&cast.expr))
         }
+        Expr::Exists(_)
+        | Expr::ScalarSubquery(_)
+        | Expr::InSubquery(_)
+        | Expr::SetComparison(_) => admit_consumer(expr)?,
         _ => false,
     })
 }
@@ -280,6 +333,55 @@ pub(super) fn unalias(mut expr: &Expr) -> &Expr {
         expr = &alias.expr;
     }
     expr
+}
+
+// The native membership join can carry a computed comparison value and a
+// separate correlation key. When they need different values from the same
+// input slot, keep the computation and correlation in their original order.
+fn computed_mark_values_overlap_correlation(
+    mut plan: &LogicalPlan,
+    payload: std::ops::Range<usize>,
+) -> bool {
+    let mut slots = payload.map(|slot| (slot, false)).collect::<BTreeSet<_>>();
+    while !slots.is_empty() {
+        match plan {
+            LogicalPlan::Projection(projection) => {
+                let schema = projection.input.schema();
+                slots = slots
+                    .into_iter()
+                    .filter_map(|(slot, computed)| {
+                        projection.expr.get(slot).map(|expr| {
+                            (expr, computed || !matches!(unalias(expr), Expr::Column(_)))
+                        })
+                    })
+                    .flat_map(|(expr, computed)| {
+                        expr.column_refs().into_iter().filter_map(move |column| {
+                            schema
+                                .maybe_index_of_column(column)
+                                .map(|slot| (slot, computed))
+                        })
+                    })
+                    .collect();
+                plan = &projection.input;
+            }
+            LogicalPlan::Filter(filter) => {
+                let schema = filter.input.schema();
+                if split_conjunction(&filter.predicate)
+                    .into_iter()
+                    .filter(|expr| expr.contains_outer())
+                    .flat_map(Expr::column_refs)
+                    .filter_map(|column| schema.maybe_index_of_column(column))
+                    .any(|slot| slots.contains(&(slot, true)))
+                {
+                    return true;
+                }
+                plan = &filter.input;
+            }
+            LogicalPlan::SubqueryAlias(alias) => plan = &alias.input,
+            _ => break,
+        }
+    }
+    false
 }
 
 #[derive(Clone, Copy, Default)]
@@ -293,6 +395,7 @@ struct BoundedAdmission {
     cte_demand: bool,
     volatile_cte_body: bool,
     occurrence_payloads: bool,
+    speculative: bool,
 }
 
 impl BoundedAdmission {
@@ -304,6 +407,13 @@ impl BoundedAdmission {
             cte_demand: false,
             volatile_cte_body: false,
             ..self
+        }
+    }
+
+    fn speculative(self) -> Self {
+        Self {
+            speculative: true,
+            ..self.total()
         }
     }
 }
@@ -326,9 +436,12 @@ fn finite(
         LogicalPlan::EmptyRelation(_)
         | LogicalPlan::SubqueryAlias(_)
         | LogicalPlan::Distinct(Distinct::All(_))
-        | LogicalPlan::Union(_)
-        | LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(_)) => {}
-        LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
+        | LogicalPlan::Union(_) => {}
+        LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(_))
+            if !aggregate_admission.speculative => {}
+        LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte))
+            if !aggregate_admission.speculative =>
+        {
             let volatile = sharing::observable_cte(cte)?;
             if volatile
                 && !(aggregate_admission.cte_demand
@@ -353,7 +466,8 @@ fn finite(
             )?);
         }
         LogicalPlan::RecursiveQuery(query)
-            if sharing::working_table(query)?.is_some() =>
+            if !aggregate_admission.speculative
+                && sharing::working_table(query)?.is_some() =>
         {
             return Ok(finite(
                 &query.static_term,
@@ -370,7 +484,9 @@ fn finite(
                 },
             )?);
         }
-        LogicalPlan::TableScan(scan) if scan.source.cte_work_table_name().is_some() => {}
+        LogicalPlan::TableScan(scan)
+            if !aggregate_admission.speculative
+                && scan.source.cte_work_table_name().is_some() => {}
         LogicalPlan::Extension(extension)
             if sets::operation(extension).is_some_and(sets::total_set_comparisons) => {}
         LogicalPlan::Join(join) if sets::distinct_set_keys(join)? => {}
@@ -379,36 +495,35 @@ fn finite(
                 && scan.filters.is_empty()
                 && scan.source.is_bounded_memory_scan() => {}
         LogicalPlan::Projection(projection) => {
+            let schema = projection.input.schema();
             for expr in &projection.expr {
-                if dependencies
-                    && let Some((subquery, consumer)) =
-                        Consumer::from_expr(unalias(expr))?
-                {
-                    match consumer {
-                        Consumer::Exists { .. } => {}
-                        Consumer::Single { at_most_one: true }
-                            if subquery.subquery.schema().fields().len() == 1 => {}
-                        Consumer::Mark(mark)
-                            if finite_mark(
-                                &mark,
-                                subquery,
-                                projection.input.schema(),
-                            )? => {}
-                        _ => return Ok(false),
-                    }
-                    if !finite(
-                        &subquery.subquery,
-                        true,
-                        false,
-                        aggregate_admission.total(),
-                    )? {
+                let admit_consumer = |child: &Expr| {
+                    let Some((subquery, consumer)) = Consumer::from_expr(child)? else {
                         return Ok(false);
-                    }
-                } else if !(outside
+                    };
+                    let admitted = match consumer {
+                        Consumer::Exists { .. } => true,
+                        Consumer::Single { at_most_one } => {
+                            at_most_one && subquery.subquery.schema().fields().len() == 1
+                        }
+                        Consumer::Mark(mark) => finite_mark(&mark, subquery, schema)?,
+                        Consumer::Apply(_) => false,
+                    };
+                    let admission = if std::ptr::eq(unalias(expr), child) {
+                        aggregate_admission.total()
+                    } else {
+                        aggregate_admission.speculative()
+                    };
+                    Ok(dependencies
+                        && admitted
+                        && finite(&subquery.subquery, true, false, admission)?)
+                };
+                if !(outside
                     && (aggregate_admission.ordered_dependency
                         || aggregate_admission.shared_dependency)
                     && independent_expression(expr)?
-                    || total(expr, projection.input.schema(), dependencies)?
+                    || outside && retained_projection(expr, &admit_consumer)?
+                    || total_with_consumers(expr, schema, dependencies, &admit_consumer)?
                     || aggregate_admission.recursive_step
                         && sharing::iteration_projection(
                             expr,
@@ -436,12 +551,14 @@ fn finite(
                 }
             }
         }
+        // An immutable custom accumulator can still fail, even on total inputs.
         LogicalPlan::Aggregate(aggregate)
-            if aggregate::finite(
-                aggregate,
-                dependencies,
-                aggregate_admission.fallible_operands,
-            )? => {}
+            if !aggregate_admission.speculative
+                && aggregate::finite(
+                    aggregate,
+                    dependencies,
+                    aggregate_admission.fallible_operands,
+                )? => {}
         LogicalPlan::Filter(filter) => {
             for expr in split_conjunction(&filter.predicate) {
                 if let Some((subquery, consumer)) = Consumer::from_expr(expr)? {
@@ -449,7 +566,10 @@ fn finite(
                         || !match consumer {
                             Consumer::Exists { .. } => true,
                             Consumer::Mark(mark) => {
-                                (has_aggregate(&subquery.subquery)?
+                                (computed_mark_values_overlap_correlation(
+                                    &subquery.subquery,
+                                    0..mark.left.len(),
+                                ) || has_aggregate(&subquery.subquery)?
                                     || joins::has_join(&subquery.subquery)?
                                     || ordered::has_ordered(&subquery.subquery)?)
                                     && finite_mark(
@@ -521,11 +641,12 @@ fn finite(
             );
         }
         LogicalPlan::Window(window)
-            if ordered::finite_window(
-                window,
-                dependencies,
-                aggregate_admission.fallible_operands,
-            )? => {}
+            if !aggregate_admission.speculative
+                && ordered::finite_window(
+                    window,
+                    dependencies,
+                    aggregate_admission.fallible_operands,
+                )? => {}
         LogicalPlan::Distinct(Distinct::On(distinct))
             if ordered::finite_distinct_on(distinct, dependencies)? => {}
         LogicalPlan::Limit(limit)
@@ -577,6 +698,30 @@ fn independent_expression(expr: &Expr) -> Result<bool> {
     Ok(!expr.exists(|expr| {
         Ok(subquery(expr).is_some() || matches!(expr, Expr::OuterReferenceColumn(..)))
     })?)
+}
+
+// The projection above the dependent operators keeps evaluating its expression
+// using the native CASE mask. Only the extracted consumers need an eager proof.
+fn retained_projection(
+    expr: &Expr,
+    admit_consumer: &impl Fn(&Expr) -> Result<bool>,
+) -> Result<bool> {
+    let mut has_consumer = false;
+    let unsupported = expr.exists(|child| {
+        if subquery(child).is_some() {
+            has_consumer = true;
+            return Ok(!admit_consumer(child)?);
+        }
+        Ok(matches!(
+            child,
+            Expr::OuterReferenceColumn(..)
+                | Expr::Lambda(_)
+                | Expr::HigherOrderFunction(_)
+                | Expr::AggregateFunction(_)
+                | Expr::WindowFunction(_)
+        ))
+    })?;
+    Ok(has_consumer && !unsupported)
 }
 
 fn finite_mark(
@@ -943,16 +1088,32 @@ impl<'a> Frontier<'a> {
                 let owners = self.owners.get(&operator).cloned().unwrap_or_default();
                 let mut owners = owners.into_iter().peekable();
                 for (slot, expression) in projection.expr.iter().enumerate() {
-                    if let Some(&id) = owners.peek()
-                        && self.index.dependencies[id].usage.root == slot
+                    let mut replacements = BTreeMap::new();
+                    while let Some(id) = owners
+                        .next_if(|&id| self.index.dependencies[id].usage.root == slot)
                     {
-                        owners.next();
                         let (rewritten, value) = self.projected_consumer(result, id)?;
                         result = rewritten;
-                        expressions.push(value);
-                    } else {
-                        expressions.push(self.bind(expression, operator, &result)?);
+                        replacements.insert(
+                            self.index.dependencies[id].usage.path.clone(),
+                            value,
+                        );
                     }
+                    let expression = if replacements.is_empty() {
+                        expression.clone()
+                    } else {
+                        let rewritten = replace_consumers(
+                            expression.clone(),
+                            &mut Vec::new(),
+                            &mut replacements,
+                        )?
+                        .data;
+                        if !replacements.is_empty() {
+                            return internal_err!("missing indexed projection subquery");
+                        }
+                        rewritten
+                    };
+                    expressions.push(self.bind(&expression, operator, &result)?);
                 }
                 project(plan, expressions, &result)
             }
@@ -1094,6 +1255,33 @@ impl<'a> Frontier<'a> {
                 internal_datafusion_err!("missing resolved outer reference {column}")
             })
     }
+}
+
+#[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+fn replace_consumers(
+    expr: Expr,
+    path: &mut Vec<usize>,
+    replacements: &mut BTreeMap<Vec<usize>, Expr>,
+) -> Result<Transformed<Expr>> {
+    if let Some(value) = replacements.remove(path.as_slice()) {
+        if subquery(&expr).is_none() {
+            return internal_err!("the indexed projection expression is not a subquery");
+        }
+        return Ok(Transformed::yes(value));
+    }
+    if !replacements.keys().any(|key| key.starts_with(path)) {
+        return Ok(Transformed::no(expr));
+    }
+    // The admitted projection expressions use the same child ordinals as
+    // binding analysis. Leave the native evaluation of their parent intact.
+    let mut ordinal = 0;
+    expr.map_children(|child| {
+        path.push(ordinal);
+        ordinal += 1;
+        let result = replace_consumers(child, path, replacements);
+        path.pop();
+        result
+    })
 }
 
 pub(super) fn column_at(schema: &DFSchema, slot: usize) -> Expr {

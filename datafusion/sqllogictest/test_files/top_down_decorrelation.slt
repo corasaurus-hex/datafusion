@@ -704,5 +704,42 @@ ORDER BY o.id, u.ordinal;
 2 NULL NULL
 3 NULL NULL
 
+# Examples from the top-down decorrelation SQL guide.
+query IB
+SELECT o.id, o.probe IN (
+  SELECT CAST(i.k AS VARCHAR)
+  FROM (VALUES (1), (2), (NULL)) AS i(k)
+  WHERE i.k > o.lo OR (o.id = 4 AND i.k IS NULL)
+) AS matches
+FROM (VALUES (1, 0, '1'), (2, 0, '01'), (3, 2, NULL), (4, 0, '01')) AS o(id, lo, probe)
+ORDER BY o.id;
+----
+1 true
+2 false
+3 false
+4 NULL
+
+query III
+SELECT o.id,
+       (SELECT COUNT(*) FROM (
+          SELECT l.v FROM (VALUES (1, 7), (1, 7), (2, 9)) AS l(k, v) WHERE l.k = o.k
+          EXCEPT ALL
+          SELECT r.v FROM (VALUES (1, 7), (2, 9)) AS r(k, v) WHERE r.k = o.k
+        ) AS bag) AS n,
+       CASE WHEN o.id = 10 THEN -7
+            WHEN EXISTS (
+              SELECT l.v FROM (VALUES (1, 7), (1, 7), (2, 9)) AS l(k, v) WHERE l.k = o.k
+              EXCEPT ALL
+              SELECT r.v FROM (VALUES (1, 7), (2, 9)) AS r(k, v) WHERE r.k = o.k
+            ) THEN 1
+            ELSE 0
+       END AS present
+FROM (VALUES (10, 1), (20, 1), (30, 2)) AS o(id, k)
+ORDER BY o.id;
+----
+10 1 -7
+20 1 1
+30 0 0
+
 statement ok
 RESET datafusion.optimizer.enable_top_down_decorrelation;

@@ -470,6 +470,9 @@ current row being processed.
 improve performance. In general correlated subqueries are **less performant**
 than non-correlated subqueries.
 
+The [top-down decorrelation guide](top-down-decorrelation.md) explains the
+experimental option, which rewrites supported correlated subqueries.
+
 With top-down decorrelation enabled, the grouping sets in a correlated
 subquery operate on the rows for the current outer binding. In this example
 `ROLLUP` produces a grouped row and a total for key `1`. Key `2` has no

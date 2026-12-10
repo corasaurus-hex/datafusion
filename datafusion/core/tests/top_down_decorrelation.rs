@@ -345,7 +345,7 @@ async fn existing_sql_plan_reuses_lexical_bindings_across_settings() -> DFResult
         let _ = state.analyzer().execute_and_check(
             on_plan.clone(),
             state.config_options(),
-            |_, rule| observed |= rule.name() == "top_down_decorrelation_analysis",
+            |_, rule| observed |= rule.name() == "top_down_decorrelation",
         )?;
         assert_eq!(observed, expected);
     }
@@ -380,7 +380,7 @@ async fn raw_dataframe_exists_keeps_its_public_projection() -> DFResult<()> {
         query.logical_plan().clone(),
         state.config_options(),
         |plan, rule| {
-            if rule.name() == "top_down_decorrelation_analysis" {
+            if rule.name() == "top_down_decorrelation" {
                 plan.apply(|node| {
                     assert!(!matches!(node, LogicalPlan::MaterializedCte(_)));
                     observed |= matches!(node, LogicalPlan::Join(join)

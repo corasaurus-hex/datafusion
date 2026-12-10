@@ -2,12 +2,17 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use datafusion_common::JoinType;
 use datafusion_common::tree_node::{Transformed, TransformedResult};
+use datafusion_common::{JoinType, ScalarValue};
 use datafusion_expr::expr::{
     SetQuantifier, SqlExpressionClause, in_subquery_tuple_values,
 };
+use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::{Distinct, FetchType, Operator, Projection, lit};
+
+use crate::simplify_expressions::{
+    ExprSimplifier, SimplifyContext, prune_constant_case_branches,
+};
 
 use super::*;
 
@@ -154,6 +159,15 @@ pub(super) enum Guard {
 }
 
 impl ExpressionUse {
+    pub(super) fn guarded_by_case(&self) -> bool {
+        self.guards.iter().any(|(_, guard)| {
+            matches!(
+                guard,
+                Guard::CaseWhen(_) | Guard::CaseThen(_) | Guard::CaseElse
+            )
+        })
+    }
+
     pub(super) fn child(&mut self, ordinal: usize, guard: Option<Guard>) {
         if let Some(guard) = guard {
             self.guards.push((self.path.len(), guard));
@@ -167,6 +181,76 @@ impl ExpressionUse {
             self.guards.pop();
         }
     }
+}
+
+pub(super) fn prune_unreachable_case_branches(
+    plan: LogicalPlan,
+    config: &ConfigOptions,
+) -> Result<LogicalPlan> {
+    let config = Arc::new(config.clone());
+    plan.transform_down_with_subqueries(|plan| {
+        let names = NamePreserver::new(&plan);
+        let LogicalPlan::Projection(mut projection) = plan else {
+            return Ok(Transformed::no(plan));
+        };
+        let schema = projection.input.schema();
+        let simplifier = ExprSimplifier::new(
+            SimplifyContext::builder()
+                .with_schema(Arc::clone(schema))
+                .with_config_options(Arc::clone(&config))
+                .build(),
+        );
+        let mut changed = false;
+        for expr in &mut projection.expr {
+            if !expr.exists(|child| Ok(matches!(child, Expr::Exists(_))))? {
+                continue;
+            }
+            let name = names.save(expr);
+            let rewritten = expr.clone().transform_down(|expr| {
+                let Expr::Case(case) = &expr else {
+                    return Ok(Transformed::no(expr));
+                };
+                if case.expr.is_some() {
+                    return Ok(Transformed::no(expr));
+                }
+                let mut case = case.clone();
+                for (when, _) in &mut case.when_then_expr {
+                    // The constant simplifier may call functions. Only give it
+                    // closed guards with a built-in totality proof.
+                    if !when.exists(|child| Ok(matches!(child, Expr::Column(_))))?
+                        && frontier::total(when, schema, false)?
+                        && let Expr::Literal(value, _) =
+                            simplifier.simplify((**when).clone())?
+                    {
+                        match value {
+                            ScalarValue::Boolean(Some(true)) => {
+                                **when = lit(true);
+                                break;
+                            }
+                            ScalarValue::Boolean(_) | ScalarValue::Null => {
+                                **when = lit(false)
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let rewritten = prune_constant_case_branches(case, schema)?;
+                if rewritten.transformed {
+                    changed = true;
+                    Ok(rewritten)
+                } else {
+                    Ok(Transformed::no(expr))
+                }
+            })?;
+            *expr = name.restore(rewritten.data);
+        }
+        Ok(Transformed::new(
+            LogicalPlan::Projection(projection),
+            changed,
+            TreeNodeRecursion::Continue,
+        ))
+    })
+    .data()
 }
 
 // Without OFFSET, removing duplicates keeps emptiness. A join, filter or

@@ -256,6 +256,40 @@ async fn guarded_live_scalar_does_not_open_when_skipped_and_errors_on_second_row
 }
 
 #[tokio::test]
+async fn guarded_live_exists_skips_the_input_or_returns_before_eof() -> DFResult<()> {
+    for predicate in ["k = 1", "k = o.k"] {
+        for active in [false, true] {
+            let (ctx, feed, counts) = live_fixture(true)?;
+            feed.send(Some(1)).unwrap();
+            let sql = format!(
+                "SELECT CASE WHEN o.active THEN EXISTS (SELECT 1 FROM live WHERE {predicate})
+                      ELSE false END AS found
+                 FROM (VALUES ({active}, 1)) o(active, k)"
+            );
+            let frame = ctx.sql(&sql).await?;
+            let task = Arc::new(frame.task_ctx());
+            let plan = frame.create_physical_plan().await?;
+            let mut stream = execute_stream(plan, task)?;
+            let row = tokio::time::timeout(DEADLINE, stream.next())
+                .await
+                .expect(&sql)
+                .unwrap()?;
+            assert_eq!(
+                ScalarValue::try_from_array(row.column(0), 0)?,
+                ScalarValue::Boolean(Some(active))
+            );
+            drop(stream);
+            if active {
+                assert_cancelled(&counts).await;
+            }
+            assert_eq!(counts.starts.load(Ordering::SeqCst), usize::from(active));
+            assert_eq!(counts.reads.load(Ordering::SeqCst), usize::from(active));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn runtime_empty_outer_never_opens_an_independent_live_scalar() -> DFResult<()> {
     use datafusion::datasource::MemTable;
 

@@ -29,13 +29,13 @@ use crate::analyzer::AnalyzerRule;
 use consumer::{Consumer, ExpressionUse, RightDemand, SqlUseDemand};
 
 #[derive(Debug)]
-pub(crate) struct ObserveBindings;
+pub(crate) struct TopDownDecorrelation;
 
-impl ObserveBindings {
-    pub(crate) fn inline_correlated_ctes(plan: LogicalPlan) -> Result<LogicalPlan> {
-        frontier::sharing::inline_correlated_ctes(plan)
-    }
+pub(crate) fn inline_correlated_ctes(plan: LogicalPlan) -> Result<LogicalPlan> {
+    frontier::sharing::inline_correlated_ctes(plan)
+}
 
+impl TopDownDecorrelation {
     pub(crate) fn applies(plan: &LogicalPlan) -> Result<bool> {
         plan.exists(|node| {
             if matches!(node, LogicalPlan::Subquery(_))
@@ -55,15 +55,16 @@ impl ObserveBindings {
     }
 }
 
-impl AnalyzerRule for ObserveBindings {
+impl AnalyzerRule for TopDownDecorrelation {
     fn name(&self) -> &str {
-        "top_down_decorrelation_analysis"
+        "top_down_decorrelation"
     }
 
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
         let pruned = frontier::ordered::prune_zero_fetches(plan.clone())?;
         let pruned = table_functions::lower_lateral_expansions(pruned)?;
         let pruned = consumer::prune_unused_exists_payloads(pruned)?;
+        let pruned = consumer::prune_unreachable_case_branches(pruned, config)?;
         let analysis = BindingIndex::build_with_sql(&pruned, &plan)?;
         log::debug!("{analysis:?}");
         let time_zone = config.execution.time_zone.as_ref().map(|tz| tz.as_str());

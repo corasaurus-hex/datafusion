@@ -52,7 +52,7 @@ async fn analyzed(
         plan,
         state.config_options(),
         |plan, rule| {
-            if rule.name() == "top_down_decorrelation_analysis" {
+            if rule.name() == "top_down_decorrelation" {
                 plan.apply(|node| {
                     match node {
                         LogicalPlan::MaterializedCte(_) => route = Some(BOUNDED),

@@ -21,7 +21,7 @@ use datafusion_expr::{Expr, InvariantLevel, LogicalPlan};
 
 use crate::analyzer::resolve_grouping_function::ResolveGroupingFunction;
 use crate::analyzer::type_coercion::TypeCoercion;
-use crate::top_down_decorrelation::ObserveBindings;
+use crate::top_down_decorrelation::{TopDownDecorrelation, inline_correlated_ctes};
 use crate::utils::log_plan;
 
 use self::function_rewrite::ApplyFunctionRewrites;
@@ -162,12 +162,12 @@ impl Analyzer {
         }
 
         if config.optimizer.enable_top_down_decorrelation
-            && ObserveBindings::applies(&new_plan)?
+            && TopDownDecorrelation::applies(&new_plan)?
         {
-            new_plan = ObserveBindings.analyze(new_plan, config)?;
-            observer(&new_plan, &ObserveBindings);
+            new_plan = TopDownDecorrelation.analyze(new_plan, config)?;
+            observer(&new_plan, &TopDownDecorrelation);
         } else if !config.optimizer.enable_top_down_decorrelation {
-            new_plan = ObserveBindings::inline_correlated_ctes(new_plan)?;
+            new_plan = inline_correlated_ctes(new_plan)?;
         }
 
         let time_zone = config.execution.time_zone.as_ref().map(|tz| tz.as_str());

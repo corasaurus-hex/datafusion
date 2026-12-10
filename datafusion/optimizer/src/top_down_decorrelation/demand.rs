@@ -5,8 +5,10 @@
 use datafusion_common::tree_node::{Transformed, TransformedResult};
 use datafusion_common::{DFSchema, Spans, internal_datafusion_err};
 use datafusion_expr::dependent_scalar::{DependentScalar, ScalarCapture};
+use datafusion_expr::expr::Exists;
 use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::table_function_expansion::TableFunctionExpansion;
+use datafusion_expr::{LogicalPlanBuilder, lit};
 
 use super::*;
 
@@ -30,7 +32,12 @@ pub(super) fn lower_guarded_dependents(plan: LogicalPlan) -> Result<LogicalPlan>
         let input_schema = Arc::clone(input.schema());
         let bound = input.max_rows();
         let aggregate_output = matches!(input.as_ref(), LogicalPlan::Aggregate(_));
-        node.map_expressions(|expr| lower(expr, &input_schema, bound, aggregate_output))
+        let names = NamePreserver::new(&node);
+        node.map_expressions(|expr| {
+            let name = names.save(&expr);
+            Ok(lower(expr, &input_schema, bound, aggregate_output, false)?
+                .update_data(|expr| name.restore(expr)))
+        })
     })
     .data()
 }
@@ -41,7 +48,13 @@ fn lower(
     schema: &DFSchema,
     bound: Option<usize>,
     guarded: bool,
+    under_case: bool,
 ) -> Result<Transformed<Expr>> {
+    if let Expr::Exists(exists) = &expr
+        && under_case
+    {
+        return lower_guarded_exists(&expr, exists, schema, bound).map(Transformed::yes);
+    }
     if let Expr::ScalarSubquery(subquery) = &expr
         && !subquery.outer_ref_columns.is_empty()
         && (guarded
@@ -50,13 +63,63 @@ fn lower(
                 Ok(matches!(plan, LogicalPlan::Extension(extension)
                     if extension.node.as_any().is::<TableFunctionExpansion>()))
             })?)
-        && let Some(result) = dependent(&expr, subquery, schema, bound)?
+        && let Some(result) =
+            dependent(&expr, subquery, schema, bound, ScalarOutput::Value)?
     {
         return Ok(Transformed::yes(result));
     }
     // The physical demand stage still owns the exact child selection.
     let guarded = guarded || expr.short_circuits();
-    expr.map_children(|child| lower(child, schema, bound, guarded))
+    let under_case = under_case || matches!(expr, Expr::Case(_));
+    expr.map_children(|child| lower(child, schema, bound, guarded, under_case))
+}
+
+#[derive(Clone, Copy)]
+enum ScalarOutput {
+    Value,
+    Presence,
+}
+
+fn presence_input(input: LogicalPlan) -> Result<LogicalPlan> {
+    LogicalPlanBuilder::from(input)
+        .project(vec![lit(true)])?
+        .limit(0, Some(1))?
+        .build()
+}
+
+fn lower_guarded_exists(
+    expr: &Expr,
+    exists: &Exists,
+    schema: &DFSchema,
+    bound: Option<usize>,
+) -> Result<Expr> {
+    let query = &exists.subquery;
+    let scalar =
+        if query.outer_ref_columns.is_empty()
+            && query.subquery.all_out_ref_exprs().is_empty()
+        {
+            let input = presence_input(query.subquery.as_ref().clone())?;
+            Expr::ScalarSubquery(
+                Subquery {
+                    subquery: Arc::new(input),
+                    ..query.clone()
+                }
+                .with_scalar_occurrence()?,
+            )
+        } else {
+            dependent(expr, query, schema, bound, ScalarOutput::Presence)?.ok_or_else(|| {
+            datafusion_common::not_impl_datafusion_err!(
+                "No demand-preserving plan for EXISTS in a conditional CASE branch"
+            )
+        })?
+        };
+    // The scalar yields one non-null row on the first match, or a typed NULL
+    // on an empty input. Test presence at the original point of use.
+    Ok(if exists.negated {
+        Expr::IsNull(Box::new(scalar))
+    } else {
+        Expr::IsNotNull(Box::new(scalar))
+    })
 }
 
 fn dependent(
@@ -64,7 +127,17 @@ fn dependent(
     query: &Subquery,
     schema: &DFSchema,
     bound: Option<usize>,
+    output: ScalarOutput,
 ) -> Result<Option<Expr>> {
+    if matches!(output, ScalarOutput::Presence)
+        && query.subquery.exists(|plan| {
+            Ok(matches!(plan, LogicalPlan::Projection(projection)
+                if projection.sql_bindings().is_some_and(|bindings|
+                    bindings.references.iter().any(|reference| reference.levels_out > 1))))
+        })?
+    {
+        return Ok(None);
+    }
     let mut slots = Vec::with_capacity(query.outer_ref_columns.len());
     for capture in &query.outer_ref_columns {
         let Expr::OuterReferenceColumn(field, column) = capture else {
@@ -168,6 +241,10 @@ fn dependent(
             })
         })
         .data()?;
+    let body = match output {
+        ScalarOutput::Value => body,
+        ScalarOutput::Presence => presence_input(body)?,
+    };
     let scalar = Subquery {
         subquery: Arc::new(body),
         outer_ref_columns: vec![],
@@ -254,7 +331,7 @@ impl InputDemands {
         } else {
             expr
         };
-        self.add(lower(expr, &schema, self.input.max_rows(), false)?.data)
+        self.add(lower(expr, &schema, self.input.max_rows(), false, false)?.data)
     }
 }
 
@@ -283,7 +360,8 @@ fn localize_aggregate_demands(
             // FILTER selects the input before any guarded argument or sort key.
             let filter = params.filter.take().expect("matched aggregate filter");
             let schema = Arc::clone(demands.input.schema());
-            let filter = lower(*filter, &schema, demands.input.max_rows(), false)?.data;
+            let filter =
+                lower(*filter, &schema, demands.input.max_rows(), false, false)?.data;
             params.filter = Some(Box::new(demands.add(filter)?));
         }
         let guard = guarded.then_some(params.filter.as_deref()).flatten();
@@ -475,6 +553,7 @@ fn lateral_values_demands(
                     &scalar,
                     left.schema(),
                     None,
+                    ScalarOutput::Value,
                 )?
                 else {
                     return Ok(original());

@@ -1064,11 +1064,23 @@ statement ok
 CREATE TABLE i(y INT) AS VALUES (1), (2), (3);
 
 # correlated_in_with_cast_subquery_column
-# Expected result:
-# 1
-# 2
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query error Schema error: No field named __correlated_sq_\d+\.y
 SELECT o.k FROM o WHERE o.b IN (SELECT i.y FROM i WHERE i.y = o.k) ORDER BY o.k;
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query I
+SELECT o.k FROM o WHERE o.b IN (SELECT i.y FROM i WHERE i.y = o.k) ORDER BY o.k;
+----
+1
+2
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 statement ok
 DROP TABLE o;
