@@ -12,7 +12,9 @@ mod oracle;
 use arrow::array::{Array, BooleanArray, Int64Array};
 use arrow::datatypes::DataType;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::common::{Column, Result as DFResult, ScalarValue};
+use datafusion::common::{
+    Column, JoinType, NullEquality, Result as DFResult, ScalarValue,
+};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::expr::SqlExpressionClause;
 use datafusion::logical_expr::{
@@ -340,19 +342,22 @@ async fn raw_dataframe_exists_keeps_its_public_projection() -> DFResult<()> {
     config.options_mut().set(DECORRELATION_OPTION, "true")?;
     let ctx = SessionContext::new_with_config(config);
     let outer = ctx
-        .sql("SELECT * FROM (VALUES (1, 10), (2, 20)) o(k, payload)")
+        .sql("SELECT * FROM (VALUES (1, 10), (2, 20)) t(k, payload)")
         .await?;
-    let inner = ctx.sql("SELECT * FROM (VALUES (2), (2), (3)) i(k)").await?;
+    let inner = ctx
+        .sql("SELECT * FROM (VALUES (2, 2), (2, 2), (2, NULL), (3, 3)) t(a, k)")
+        .await?;
     let captured = LogicalExpr::OuterReferenceColumn(
         Arc::clone(outer.schema().field(0)),
-        Column::from_qualified_name("o.k"),
+        Column::from_qualified_name("t.k"),
     );
     let right = inner
-        .filter(col("i.k").eq(captured))?
+        .filter(col("t.a").eq(col("t.k")))?
+        .filter(col("t.k").eq(captured))?
         .into_unoptimized_plan();
     let query = outer
         .filter(exists(Arc::new(right)))?
-        .select(vec![col("o.payload"), col("o.k")])?;
+        .select(vec![col("t.payload"), col("t.k")])?;
     let state = ctx.state();
     let mut observed = false;
     let _ = state.analyzer().execute_and_check(
@@ -360,9 +365,15 @@ async fn raw_dataframe_exists_keeps_its_public_projection() -> DFResult<()> {
         state.config_options(),
         |plan, rule| {
             if rule.name() == "top_down_decorrelation_analysis" {
-                observed = plan
-                    .exists(|node| Ok(matches!(node, LogicalPlan::MaterializedCte(_))))
-                    .unwrap();
+                plan.apply(|node| {
+                    assert!(!matches!(node, LogicalPlan::MaterializedCte(_)));
+                    observed |= matches!(node, LogicalPlan::Join(join)
+                        if join.join_type == JoinType::LeftSemi
+                            && join.null_equality == NullEquality::NullEqualsNothing
+                            && join.on == [(col("t.k"), col("t.a"))]);
+                    Ok(TreeNodeRecursion::Continue)
+                })
+                .unwrap();
             }
         },
     )?;

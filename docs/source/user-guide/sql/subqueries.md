@@ -56,6 +56,27 @@ zero matches for that row. Only _correlated subqueries_ are supported.
 [NOT] EXISTS (subquery)
 ```
 
+For supported bounded `EXISTS` queries, the experimental
+`datafusion.optimizer.enable_top_down_decorrelation` option can use a semi join
+directly when the subquery's equality predicates establish a matching local
+column for each outer reference. In the following example, `i.a = i.b` and
+`i.b = o.k` establish that `i.a` can supply the match for `o.k`. The query
+returns two `red` rows, preserving both outer occurrences.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.k
+FROM (VALUES ('red'), ('blue'), ('red'), (NULL)) AS o(k)
+WHERE EXISTS (
+    SELECT 1
+    FROM (VALUES ('red', 'red'), ('blue', 'green'), ('blue', NULL)) AS i(a, b)
+    WHERE i.a = i.b AND i.b = o.k
+);
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
 ### [ NOT ] IN
 
 The `IN` operator returns all rows where a given expression’s value can be found

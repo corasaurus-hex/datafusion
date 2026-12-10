@@ -17,6 +17,8 @@ use datafusion_expr::{
 
 use super::*;
 
+mod equality;
+
 pub(super) fn rewrite(plan: LogicalPlan, index: &BindingIndex) -> Result<LogicalPlan> {
     if index.dependencies.is_empty() || !index.unresolved.is_empty() {
         return Ok(plan);
@@ -28,7 +30,7 @@ pub(super) fn rewrite(plan: LogicalPlan, index: &BindingIndex) -> Result<Logical
         .all(|dep| dep.consumer == (Consumer::Exists { negated: false }))
         && finite(&plan, true, true)?
     {
-        Admission::ExactDomain
+        Admission::Bounded
     } else if let Some(join) = streaming_equality(&plan, index)? {
         Admission::StreamingEquality(join)
     } else {
@@ -36,7 +38,7 @@ pub(super) fn rewrite(plan: LogicalPlan, index: &BindingIndex) -> Result<Logical
     };
 
     let result = match admission {
-        Admission::ExactDomain => {
+        Admission::Bounded => {
             let mut frontier = Frontier::new(index, &plan)?;
             let result = frontier.rewrite(&plan, InputEdge::Root, None)?;
             if frontier.processed.len() != index.dependencies.len() {
@@ -74,7 +76,7 @@ pub(super) fn rewrite(plan: LogicalPlan, index: &BindingIndex) -> Result<Logical
 }
 
 enum Admission {
-    ExactDomain,
+    Bounded,
     StreamingEquality(Join),
     Original,
 }
@@ -91,6 +93,9 @@ fn exact_type(data_type: &DataType) -> bool {
             | DataType::UInt16
             | DataType::UInt32
             | DataType::UInt64
+            | DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
     )
 }
 
@@ -492,21 +497,25 @@ impl<'a> Frontier<'a> {
                 let Expr::OuterReferenceColumn(field, column) = &expr else {
                     return Ok(Transformed::no(expr));
                 };
-                let binding = self
-                    .index
-                    .references
-                    .get(&operator)
-                    .and_then(|references| {
-                        references.get(&(Arc::as_ptr(field), column.clone()))
-                    })
-                    .ok_or_else(|| {
-                        internal_datafusion_err!(
-                            "missing resolved outer reference {column}"
-                        )
-                    })?;
+                let binding = self.binding(operator, field, column)?;
                 Ok(Transformed::yes(representative(input, binding)?))
             })
             .data()
+    }
+
+    fn binding(
+        &self,
+        operator: OperatorId,
+        field: &FieldRef,
+        column: &Column,
+    ) -> Result<&Binding> {
+        self.index
+            .references
+            .get(&operator)
+            .and_then(|references| references.get(&(Arc::as_ptr(field), column.clone())))
+            .ok_or_else(|| {
+                internal_datafusion_err!("missing resolved outer reference {column}")
+            })
     }
 
     fn exists(
@@ -536,13 +545,27 @@ impl<'a> Frontier<'a> {
             slots.insert(binding, *slot);
         }
         let incoming = InputEdge::Dependent(id);
-        let representatives = left.output.representatives;
         if slots.is_empty() {
             let right = self.rewrite(&dependency.right.plan, incoming, None)?;
             return checked(
                 original,
-                semi_join(left.plan, right.plan, Vec::new())?,
-                representatives,
+                semi_join(
+                    left.plan,
+                    right.plan,
+                    Vec::new(),
+                    NullEquality::NullEqualsNothing,
+                )?,
+                left.output.representatives,
+            );
+        }
+        if left.output.representatives.is_empty()
+            && let Some(right) = self.linear_equality_right(id, &slots)?
+        {
+            let on = binding_keys(&left.plan, &right, &slots)?;
+            return checked(
+                original,
+                semi_join(left.plan, right.plan, on, NullEquality::NullEqualsNothing)?,
+                left.output.representatives,
             );
         }
 
@@ -575,20 +598,13 @@ impl<'a> Frontier<'a> {
             },
         };
         let right = self.rewrite(&dependency.right.plan, incoming, Some(&domain))?;
-        let on = slots
-            .iter()
-            .map(|(binding, &left_slot)| {
-                Ok((
-                    column_at(left_scan.schema(), left_slot),
-                    representative(&right, binding)?,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let semi = semi_join(left_scan, right.plan, on)?;
+        let on = binding_keys(&left_scan, &right, &slots)?;
+        // A domain column identifies an outer binding even when its value is NULL.
+        let semi = semi_join(left_scan, right.plan, on, NullEquality::NullEqualsNull)?;
         checked(
             original,
             left_cte.build(domain_cte.build(semi)?.into())?.into(),
-            representatives,
+            left.output.representatives,
         )
     }
 }
@@ -603,6 +619,22 @@ fn representative(input: &RewrittenSubtree, binding: &Binding) -> Result<Expr> {
         internal_datafusion_err!("missing representative for binding {binding:?}")
     })?;
     Ok(column_at(input.plan.schema(), *slot))
+}
+
+fn binding_keys(
+    left: &LogicalPlan,
+    right: &RewrittenSubtree,
+    slots: &BTreeMap<Binding, usize>,
+) -> Result<Vec<(Expr, Expr)>> {
+    slots
+        .iter()
+        .map(|(binding, &slot)| {
+            Ok((
+                column_at(left.schema(), slot),
+                representative(right, binding)?,
+            ))
+        })
+        .collect()
 }
 
 fn checked(
@@ -712,10 +744,9 @@ fn semi_join(
     left: Arc<LogicalPlan>,
     right: Arc<LogicalPlan>,
     on: Vec<(Expr, Expr)>,
+    null_equality: NullEquality,
 ) -> Result<LogicalPlan> {
     let filter = on.is_empty().then(|| lit(true));
-    // These keys identify captured tuples. The user's SQL comparison remains
-    // in the right input, with its own treatment of NULL.
     Join::try_new(
         left,
         right,
@@ -723,7 +754,7 @@ fn semi_join(
         filter,
         JoinType::LeftSemi,
         JoinConstraint::On,
-        NullEquality::NullEqualsNull,
+        null_equality,
         false,
     )
     .map(LogicalPlan::Join)

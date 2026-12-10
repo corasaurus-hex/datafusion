@@ -82,5 +82,72 @@ WHERE EXISTS (
 NULL
 NULL
 
+# A transitive equality can use a string column from the subquery as the key.
+query T rowsort
+SELECT o.k
+FROM (VALUES ('red'), ('blue'), ('red'), (NULL)) AS o(k)
+WHERE EXISTS (
+    SELECT 1
+    FROM (VALUES ('red', 'red'), ('blue', 'green'), ('blue', NULL)) AS i(a, b)
+    WHERE i.a = i.b AND i.b = o.k
+);
+----
+red
+red
+
+# Equality below OR supplies no representative for every matching row.
+query I rowsort
+SELECT o.id FROM (VALUES (1, 1), (2, 2), (NULL, 3), (3, 4)) o(k, id)
+WHERE EXISTS (SELECT 1 FROM (VALUES (2, 1), (NULL, NULL)) i(k, p)
+    WHERE i.k = o.k OR i.p = o.k);
+----
+1
+2
+
+# The equality in LEFT JOIN ON does not hold for the padded rows.
+query I
+SELECT o.id FROM (VALUES (1, 1), (2, 2), (NULL, 3)) o(k, id)
+WHERE EXISTS (SELECT 1
+    FROM (VALUES (1), (2)) i(k) LEFT JOIN (VALUES (2)) r(k) ON i.k = r.k
+    WHERE i.k = o.k AND r.k IS NULL);
+----
+1
+
+# Repeated equalities cannot remove the contradictory residual.
+query I
+SELECT o.id FROM (VALUES (1, 1), (2, 2)) o(k, id)
+WHERE EXISTS (SELECT 1 FROM (VALUES (1, 2), (2, 1)) i(a, b)
+    WHERE i.a = o.k AND i.b = o.k AND i.a = o.k AND i.a <> i.b);
+----
+
+# The raw column cannot replace the value produced by a lossy cast.
+query I
+SELECT o.id FROM (VALUES (1, 1), (2, 2), (NULL, 3)) o(k, id)
+WHERE EXISTS (SELECT 1 FROM (VALUES (1.2), (1.8)) i(k)
+    WHERE CAST(i.k AS BIGINT) = o.k);
+----
+1
+
+statement error Cannot cast string 'bad' to value of Int64 type
+SELECT o.id FROM (VALUES (1, 1), (2, 2)) o(k, id)
+WHERE EXISTS (SELECT 1 FROM (VALUES ('bad')) i(k) WHERE CAST(i.k AS BIGINT) = o.k);
+
+# Opaque key representations follow the existing SQL comparison rules.
+query I rowsort
+SELECT o.id FROM (VALUES (CAST('-0.0' AS DOUBLE), 1), (CAST('0.0' AS DOUBLE), 2),
+    (CAST('1.0' AS DOUBLE), 3)) o(k, id)
+WHERE EXISTS (SELECT 1 FROM (VALUES (CAST('0.0' AS DOUBLE))) i(k) WHERE i.k = o.k);
+----
+1
+2
+
+query I
+SELECT o.id FROM (VALUES
+    (named_struct('part', CAST(NULL AS BIGINT)), 1), (named_struct('part', 5), 2)) o(k, id)
+WHERE EXISTS (SELECT 1 FROM (VALUES (named_struct('part', CAST(NULL AS BIGINT)))) i(k)
+    WHERE i.k = o.k);
+----
+1
+
 statement ok
 RESET datafusion.optimizer.enable_top_down_decorrelation;

@@ -7,15 +7,18 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use arrow::array::{Int64Array, RecordBatch};
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::array::{
+    ArrayRef, DurationMillisecondArray, DurationSecondArray, Int64Array,
+    IntervalMonthDayNanoArray, RecordBatch,
+};
+use arrow::datatypes::{DataType, Field, IntervalMonthDayNanoType, Schema, SchemaRef};
 use datafusion::catalog::streaming::StreamingTable;
-use datafusion::common::JoinType;
 use datafusion::common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
+use datafusion::common::{JoinType, NullEquality};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::logical_expr::{Distinct, MaterializedCtePlan};
+use datafusion::logical_expr::{Distinct, LogicalPlanBuilder, MaterializedCtePlan};
 use datafusion::physical_plan::streaming::PartitionStream;
 use datafusion::physical_plan::{RecordBatchStream, displayable, execute_stream};
 use futures::{Stream, StreamExt};
@@ -29,6 +32,7 @@ use super::{
 };
 
 const BOUNDED: &str = "top_down_decorrelation_exact_domain";
+const EQUALITY: &str = "top_down_decorrelation_equality";
 const STREAMING: &str = "top_down_decorrelation_streaming_equality";
 
 fn enabled_context() -> DFResult<SessionContext> {
@@ -57,6 +61,14 @@ async fn analyzed(
                         {
                             route = Some(STREAMING);
                         }
+                        LogicalPlan::Join(join)
+                            if join.join_type == JoinType::LeftSemi
+                                && join.null_equality
+                                    == NullEquality::NullEqualsNothing
+                                && route.is_none() =>
+                        {
+                            route = Some(EQUALITY);
+                        }
                         _ => {}
                     }
                     Ok(TreeNodeRecursion::Continue)
@@ -69,15 +81,165 @@ async fn analyzed(
 }
 
 #[tokio::test]
-async fn bounded_exists_takes_exact_domain_route() -> DFResult<()> {
+async fn transitive_equalities_remove_the_domain() -> DFResult<()> {
     let ctx = enabled_context()?;
-    let sql = "SELECT o.k FROM (VALUES (1), (1), (2), (NULL)) o(k)
-        WHERE EXISTS (SELECT 1 FROM (VALUES (1), (1), (NULL)) i(k) WHERE i.k = o.k)";
-    let (_, route) = analyzed(&ctx, sql).await?;
-    assert_eq!(route, Some(BOUNDED));
+    let sql = "SELECT o.payload FROM (VALUES
+        (1, 1, 10), (1, 1, 10), (1, 2, 20), (2, 2, 30), (3, 3, 40),
+        (4, 4, 50), (NULL, NULL, 60), (5, 5, 70)) o(k, other, payload)
+        WHERE EXISTS (
+            SELECT 1 FROM (VALUES (1, 1, 0), (1, 1, 0), (99, 2, 0),
+                (3, 3, 9), (NULL, 4, 0), (NULL, NULL, 0), (5, NULL, 0)) i(a, k, p)
+            WHERE i.k = o.k AND i.a = i.k AND i.k = o.other AND i.p < o.k
+        )";
+    let (plan, route) = analyzed(&ctx, sql).await?;
+    assert_eq!(route, Some(EQUALITY));
+    let mut keys = Vec::new();
+    plan.apply(|node| {
+        if let LogicalPlan::Join(join) = node
+            && join.join_type == JoinType::LeftSemi
+        {
+            keys.extend(
+                join.on
+                    .iter()
+                    .map(|(left, right)| (left.to_string(), right.to_string())),
+            );
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert_eq!(
+        keys,
+        [
+            ("o.k".into(), "i.a".into()),
+            ("o.other".into(), "i.a".into())
+        ]
+    );
     let rows = ctx.sql(sql).await?.collect().await?;
     datafusion::assert_batches_sorted_eq!(
-        ["+---+", "| k |", "+---+", "| 1 |", "| 1 |", "+---+"],
+        [
+            "+---------+",
+            "| payload |",
+            "+---------+",
+            "| 10      |",
+            "| 10      |",
+            "+---------+"
+        ],
+        &rows
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unproven_equalities_do_not_supply_representatives() -> DFResult<()> {
+    let ctx = enabled_context()?;
+    for (predicate, route) in [
+        ("i.k = o.k OR i.p = o.k", Some(BOUNDED)),
+        ("i.k IS NOT DISTINCT FROM o.k", Some(BOUNDED)),
+        ("CAST(i.k AS BIGINT) = o.k", Some(BOUNDED)),
+        ("CAST(i.k AS INTEGER) = o.k", None),
+    ] {
+        let sql = format!(
+            "SELECT o.k FROM (VALUES (1), (NULL)) o(k)
+            WHERE EXISTS (SELECT 1 FROM (VALUES (1, 2), (NULL, NULL)) i(k, p)
+                WHERE {predicate})"
+        );
+        assert_eq!(analyzed(&ctx, &sql).await?.1, route, "{predicate}");
+    }
+    for sql in [
+        "SELECT o.id FROM (VALUES (1, 1), (2, 2)) o(k, id)
+            WHERE EXISTS (SELECT 1
+                FROM (VALUES (1), (2)) i(k) LEFT JOIN (VALUES (2)) r(k) ON i.k = r.k
+                WHERE i.k = o.k AND r.k IS NULL)",
+        "SELECT o.k FROM (VALUES (CAST('-0.0' AS DOUBLE)), (CAST('0.0' AS DOUBLE))) o(k)
+            WHERE EXISTS (SELECT 1 FROM (VALUES (CAST('0.0' AS DOUBLE))) i(k) WHERE i.k = o.k)",
+        "SELECT o.k FROM (VALUES (named_struct('part', CAST(NULL AS BIGINT)))) o(k)
+            WHERE EXISTS (SELECT 1 FROM (VALUES (named_struct('part', CAST(NULL AS BIGINT)))) i(k)
+                WHERE i.k = o.k)",
+    ] {
+        assert_eq!(analyzed(&ctx, sql).await?.1, None, "{sql}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn dataframe_null_safe_join_keeps_temporal_comparisons() -> DFResult<()> {
+    let intervals = |days, nanos| {
+        Arc::new(IntervalMonthDayNanoArray::from(vec![
+            Some(IntervalMonthDayNanoType::make_value(0, days, nanos)),
+            None,
+        ])) as ArrayRef
+    };
+    let sets = [
+        (
+            intervals(0, 240 * 60 * 60 * 1_000_000_000),
+            intervals(10, 0),
+            1,
+        ),
+        (
+            Arc::new(DurationSecondArray::from(vec![Some(1), None])) as ArrayRef,
+            Arc::new(DurationMillisecondArray::from(vec![Some(1000), None])) as ArrayRef,
+            2,
+        ),
+    ];
+    for default in ["false", "true"] {
+        let mut config = SessionConfig::new();
+        config.options_mut().set(DECORRELATION_OPTION, default)?;
+        let ctx = SessionContext::new_with_config(config);
+        for (left, right, expected) in &sets {
+            let left = ctx.read_batch(RecordBatch::try_from_iter([(
+                "left_key",
+                Arc::clone(left),
+            )])?)?;
+            let right = ctx.read_batch(RecordBatch::try_from_iter([(
+                "right_key",
+                Arc::clone(right),
+            )])?)?;
+            let plan = LogicalPlanBuilder::from(left.into_unoptimized_plan())
+                .join_detailed(
+                    right.into_unoptimized_plan(),
+                    JoinType::Inner,
+                    (vec!["left_key"], vec!["right_key"]),
+                    None,
+                    NullEquality::NullEqualsNull,
+                )?
+                .build()?;
+            let rows = ctx.execute_logical_plan(plan).await?.collect().await?;
+            assert_eq!(
+                rows.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                *expected
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn incomplete_proof_keeps_the_full_binding_tuple() -> DFResult<()> {
+    let ctx = enabled_context()?;
+    let sql = "SELECT o.payload FROM (VALUES (1, 5, 10), (1, 1, 20), (2, 5, 30)) o(k, cap, payload)
+        WHERE EXISTS (SELECT 1 FROM (VALUES (1, 3)) i(k, p)
+            WHERE i.k = o.k AND i.p < o.cap)";
+    let (plan, route) = analyzed(&ctx, sql).await?;
+    assert_eq!(route, Some(BOUNDED));
+    let mut key_count = None;
+    plan.apply(|node| {
+        if let LogicalPlan::Join(join) = node
+            && join.join_type == JoinType::LeftSemi
+        {
+            assert_eq!(join.null_equality, NullEquality::NullEqualsNull);
+            key_count = Some(join.on.len());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert_eq!(key_count, Some(2));
+    let rows = ctx.sql(sql).await?.collect().await?;
+    datafusion::assert_batches_eq!(
+        [
+            "+---------+",
+            "| payload |",
+            "+---------+",
+            "| 10      |",
+            "+---------+"
+        ],
         &rows
     );
     Ok(())
@@ -88,7 +250,7 @@ async fn exact_domain_keeps_qualified_duplicate_names_and_public_order() -> DFRe
     let ctx = enabled_context()?;
     let sql = "SELECT j.k, o.k, o.payload
         FROM (VALUES (1, 10), (2, 20)) o(k, payload) CROSS JOIN (VALUES (3)) j(k)
-        WHERE EXISTS (SELECT 1 FROM (VALUES (1), (2)) i(k) WHERE i.k = o.k)
+        WHERE EXISTS (SELECT 1 FROM (VALUES (1), (2)) i(k) WHERE i.k IS NOT DISTINCT FROM o.k)
         ORDER BY o.k DESC";
     let (plan, route) = analyzed(&ctx, sql).await?;
     assert_eq!(route, Some(BOUNDED));
@@ -161,13 +323,13 @@ async fn nested_exists_uses_parent_and_grandparent() -> DFResult<()> {
 }
 
 #[tokio::test]
-async fn generated_exact_domains_match_oracle() -> DFResult<()> {
+async fn generated_equality_elimination_matches_oracle() -> DFResult<()> {
     let ctx = enabled_context()?;
     for seed in SEEDS {
         let query = Inputs::generate(seed).query(Shape::Exists);
         assert_eq!(
             analyzed(&ctx, &query.sql()).await?.1,
-            Some(BOUNDED),
+            Some(EQUALITY),
             "seed {seed}"
         );
         let actual = native_sql(&ctx, &query).await;
