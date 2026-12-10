@@ -50,7 +50,7 @@ SELECT * FROM y;
 The `EXISTS` operator returns all rows where a
 _[correlated subquery](#correlated-subqueries)_ produces one or more matches for
 that row. `NOT EXISTS` returns all rows where a _correlated subquery_ produces
-zero matches for that row. Only _correlated subqueries_ are supported.
+zero matches for that row.
 
 ```sql
 [NOT] EXISTS (subquery)
@@ -77,6 +77,24 @@ WHERE EXISTS (
 RESET datafusion.optimizer.enable_top_down_decorrelation;
 ```
 
+With the experimental option enabled, a simple `EXISTS` can skip an unused
+scalar expression in its select list. The first query below returns `true`.
+The second raises a scalar cardinality error because `INTERSECT` compares the
+projected values.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT EXISTS (SELECT (SELECT v FROM (VALUES (1), (2)) AS s(v)));
+
+SELECT EXISTS (
+    SELECT (SELECT v FROM (VALUES (1), (2)) AS s(v))
+    INTERSECT SELECT 1
+);
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
 ### [ NOT ] IN
 
 The `IN` operator returns all rows where a given expression’s value can be found
@@ -91,6 +109,26 @@ expression [NOT] IN (subquery|list-literal)
 
 The tuple form compares each tuple element with the subquery column at the
 same position, so the subquery must return one column per element.
+
+The experimental top-down optimizer also handles supported bounded scalar,
+lateral and quantified subqueries. A scalar with no matching row returns NULL.
+A projected `IN`, `ANY` or `ALL` can return NULL when a comparison is UNKNOWN
+and no comparison decides the result. In this example `matched` is NULL for
+`k = 1` and false for `k = 2`, whose subquery is empty.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.k, o.k = ANY (
+    SELECT i.v
+    FROM (VALUES (1, CAST(NULL AS BIGINT))) AS i(k, v)
+    WHERE i.k = o.k
+) AS matched
+FROM (VALUES (1), (2)) AS o(k)
+ORDER BY o.k;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
 
 #### Examples
 

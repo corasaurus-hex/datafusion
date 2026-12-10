@@ -149,5 +149,53 @@ WHERE EXISTS (SELECT 1 FROM (VALUES (named_struct('part', CAST(NULL AS BIGINT)))
 ----
 1
 
+# EXISTS observes rows while INTERSECT observes its operands.
+query B
+SELECT EXISTS (SELECT (SELECT v FROM (VALUES (1), (2)) AS s(v)));
+----
+true
+
+statement error Scalar subquery returned more than one row
+SELECT EXISTS (
+    SELECT (SELECT v FROM (VALUES (1), (2)) AS s(v))
+    INTERSECT SELECT 1
+);
+
+query IB
+SELECT o.k, o.k = ANY (
+    SELECT i.v
+    FROM (VALUES (1, CAST(NULL AS BIGINT))) AS i(k, v)
+    WHERE i.k = o.k
+) AS matched
+FROM (VALUES (1), (2)) AS o(k)
+ORDER BY o.k;
+----
+1 NULL
+2 false
+
+# The right constructor runs for each binding, including NULL.
+query II rowsort
+SELECT o.k, r.v
+FROM (VALUES (1), (1), (NULL)) AS o(k)
+CROSS JOIN LATERAL (VALUES (o.k), (o.k + 1)) AS r(v);
+----
+1 1
+1 1
+1 2
+1 2
+NULL NULL
+NULL NULL
+
+query IB
+SELECT o.k, 1 NOT IN (
+    SELECT i.v FROM (VALUES (1, NULL), (2, 1)) AS i(k, v) WHERE i.k = o.k
+) AS absent
+FROM (VALUES (1), (2), (3)) AS o(k)
+ORDER BY o.k;
+----
+1 NULL
+2 false
+3 true
+
 statement ok
 RESET datafusion.optimizer.enable_top_down_decorrelation;

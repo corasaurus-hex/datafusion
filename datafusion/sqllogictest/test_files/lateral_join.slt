@@ -655,21 +655,37 @@ SELECT * FROM integers, LATERAL (SELECT SUM(i) AS s) t;
 ###########################################################
 # Section 6: Currently unsupported patterns
 #
-# These are valid queries that DataFusion cannot decorrelate yet.
-# The primary limitation is that outer references must appear
-# in WHERE clauses: outer references in SELECT expressions or
-# inside aggregate arguments are not yet supported.
+# These queries exercise the limits of the existing decorrelator.
+# The experimental optimizer also handles bounded SELECT expressions.
 ###########################################################
 
 # --- Outer reference in SELECT expression (not WHERE) ---
 
-# Simplest case: SELECT references outer table column
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 statement error OuterReferenceColumn
 SELECT * FROM (SELECT 42) t(a) CROSS JOIN LATERAL (SELECT t.a + 1) t2(b);
 
-# Outer ref in SELECT with multiple rows
 statement error OuterReferenceColumn
 SELECT * FROM (VALUES (42), (84)) t(a), LATERAL (SELECT t.a + 1) t2(b);
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query II
+SELECT * FROM (SELECT 42) t(a) CROSS JOIN LATERAL (SELECT t.a + 1) t2(b);
+----
+42 43
+
+query II rowsort
+SELECT * FROM (VALUES (42), (84)) t(a), LATERAL (SELECT t.a + 1) t2(b);
+----
+42 43
+84 85
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 # Outer ref inside aggregate expression argument
 statement error OuterReferenceColumn

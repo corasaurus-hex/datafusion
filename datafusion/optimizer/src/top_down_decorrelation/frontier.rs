@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use datafusion_common::arrow::datatypes::DataType;
 use datafusion_common::metadata::FieldMetadata;
 use datafusion_common::tree_node::{Transformed, TransformedResult};
-use datafusion_common::{ExprSchema, JoinType, NullEquality, internal_datafusion_err};
+use datafusion_common::{
+    ExprSchema, JoinType, NullEquality, ScalarValue, internal_datafusion_err,
+};
 use datafusion_expr::expr::BinaryExpr;
 use datafusion_expr::utils::{conjunction, split_conjunction};
 use datafusion_expr::{
@@ -17,6 +19,7 @@ use datafusion_expr::{
 
 use super::*;
 
+mod consumers;
 mod equality;
 
 pub(super) fn rewrite(plan: LogicalPlan, index: &BindingIndex) -> Result<LogicalPlan> {
@@ -24,11 +27,16 @@ pub(super) fn rewrite(plan: LogicalPlan, index: &BindingIndex) -> Result<Logical
         return Ok(plan);
     }
     let plan = Arc::new(plan);
-    let admission = if index
-        .dependencies
-        .iter()
-        .all(|dep| dep.consumer == (Consumer::Exists { negated: false }))
-        && finite(&plan, true, true)?
+    let admission = if index.dependencies.iter().all(|dep| match &dep.consumer {
+        Consumer::Exists { negated } => !negated,
+        Consumer::Single { at_most_one } => {
+            *at_most_one && !dep.accesses.is_empty() && dep.usage.guards.is_empty()
+        }
+        Consumer::Mark(_) => !dep.accesses.is_empty() && dep.usage.guards.is_empty(),
+        Consumer::Apply(kind) => {
+            matches!(kind, JoinType::Inner | JoinType::Left) && !dep.accesses.is_empty()
+        }
+    }) && finite(&plan, true, true)?
     {
         Admission::Bounded
     } else if let Some(join) = streaming_equality(&plan, index)? {
@@ -106,6 +114,17 @@ fn total(expr: &Expr, schema: &DFSchema, outer: bool) -> Result<bool> {
         Expr::Column(_) | Expr::Literal(_, _) => true,
         Expr::OuterReferenceColumn(field, _) => outer && exact_type(field.data_type()),
         Expr::Alias(alias) => total(&alias.expr, schema, outer)?,
+        Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::Plus,
+            right,
+        }) => {
+            // The ordinary SQL Int64 addition kernel wraps on overflow.
+            left.get_type(schema)? == DataType::Int64
+                && right.get_type(schema)? == DataType::Int64
+                && total(left, schema, outer)?
+                && total(right, schema, outer)?
+        }
         Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
             matches!(
                 op,
@@ -136,6 +155,13 @@ fn total(expr: &Expr, schema: &DFSchema, outer: bool) -> Result<bool> {
     })
 }
 
+fn unalias(mut expr: &Expr) -> &Expr {
+    while let Expr::Alias(alias) = expr {
+        expr = &alias.expr;
+    }
+    expr
+}
+
 #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
 fn finite(plan: &LogicalPlan, dependencies: bool, outside: bool) -> Result<bool> {
     match plan {
@@ -149,7 +175,43 @@ fn finite(plan: &LogicalPlan, dependencies: bool, outside: bool) -> Result<bool>
         LogicalPlan::EmptyRelation(_) | LogicalPlan::SubqueryAlias(_) => {}
         LogicalPlan::Projection(projection) => {
             for expr in &projection.expr {
-                if !total(expr, projection.input.schema(), dependencies)? {
+                if dependencies
+                    && let Some((subquery, consumer)) =
+                        Consumer::from_expr(unalias(expr))?
+                {
+                    match consumer {
+                        Consumer::Single { at_most_one: true }
+                            if subquery.subquery.schema().fields().len() == 1 => {}
+                        Consumer::Mark(mark)
+                            if matches!(
+                                mark.comparison,
+                                Operator::Eq
+                                    | Operator::NotEq
+                                    | Operator::Lt
+                                    | Operator::LtEq
+                                    | Operator::Gt
+                                    | Operator::GtEq
+                            ) && mark.left.len()
+                                == subquery.subquery.schema().fields().len() =>
+                        {
+                            for (expr, field) in
+                                mark.left.iter().zip(subquery.subquery.schema().fields())
+                            {
+                                if !total(expr, projection.input.schema(), true)?
+                                    || !exact_type(field.data_type())
+                                    || &expr.get_type(projection.input.schema())?
+                                        != field.data_type()
+                                {
+                                    return Ok(false);
+                                }
+                            }
+                        }
+                        _ => return Ok(false),
+                    }
+                    if !finite(&subquery.subquery, true, false)? {
+                        return Ok(false);
+                    }
+                } else if !total(expr, projection.input.schema(), dependencies)? {
                     return Ok(false);
                 }
             }
@@ -170,6 +232,18 @@ fn finite(plan: &LogicalPlan, dependencies: bool, outside: bool) -> Result<bool>
             // A shared left bag has no order guarantee. An explicit sort can
             // surround this rewrite but cannot be absorbed into that bag.
             return finite(&filter.input, dependencies, false);
+        }
+        LogicalPlan::Join(join)
+            if dependencies && lateral_subquery(&join.right).is_some() =>
+        {
+            let subquery = lateral_subquery(&join.right).expect("matched lateral join");
+            return Ok(matches!(join.join_type, JoinType::Inner | JoinType::Left)
+                && join.on.is_empty()
+                && join.filter.as_ref().is_none_or(|filter| {
+                    matches!(filter, Expr::Literal(ScalarValue::Boolean(Some(true)), _))
+                })
+                && finite(&join.left, true, false)?
+                && finite(&subquery.subquery, true, false)?);
         }
         LogicalPlan::Join(join)
             if join.join_type == JoinType::Inner
@@ -205,7 +279,7 @@ fn streaming_equality(plan: &LogicalPlan, index: &BindingIndex) -> Result<Option
     let [dependency] = index.dependencies.as_slice() else {
         return Ok(None);
     };
-    if dependency.consumer != (Consumer::Exists { negated: false }) {
+    if !matches!(dependency.consumer, Consumer::Exists { negated: false }) {
         return Ok(None);
     }
     let mut outer = plan;
@@ -425,13 +499,35 @@ impl<'a> Frontier<'a> {
                 Ok(result)
             }
             LogicalPlan::Projection(projection) => {
-                let result = child(self, &projection.input, 0)?;
-                let expressions = projection
-                    .expr
-                    .iter()
-                    .map(|expression| self.bind(expression, operator, &result))
-                    .collect::<Result<Vec<_>>>()?;
+                let mut result = child(self, &projection.input, 0)?;
+                let mut expressions = Vec::with_capacity(projection.expr.len());
+                let owners = self.owners.get(&operator).cloned().unwrap_or_default();
+                let mut owners = owners.into_iter().peekable();
+                for (slot, expression) in projection.expr.iter().enumerate() {
+                    if let Some(&id) = owners.peek()
+                        && self.index.dependencies[id].usage.root == slot
+                    {
+                        owners.next();
+                        let (rewritten, value) = self.projected_consumer(result, id)?;
+                        result = rewritten;
+                        expressions.push(value);
+                    } else {
+                        expressions.push(self.bind(expression, operator, &result)?);
+                    }
+                }
                 project(plan, expressions, &result)
+            }
+            LogicalPlan::Join(join) => {
+                let left = child(self, &join.left, 0)?;
+                let id = self
+                    .owners
+                    .get(&operator)
+                    .and_then(|ids| ids.first())
+                    .copied()
+                    .ok_or_else(|| {
+                        internal_datafusion_err!("missing lateral consumer")
+                    })?;
+                self.lateral(plan, join, left, id)
             }
             LogicalPlan::SubqueryAlias(alias) => {
                 let result = child(self, &alias.input, 0)?;
@@ -516,96 +612,6 @@ impl<'a> Frontier<'a> {
             .ok_or_else(|| {
                 internal_datafusion_err!("missing resolved outer reference {column}")
             })
-    }
-
-    fn exists(
-        &mut self,
-        original: &LogicalPlan,
-        left: RewrittenSubtree,
-        id: usize,
-    ) -> Result<RewrittenSubtree> {
-        if !self.processed.insert(id) {
-            return internal_err!(
-                "top-down decorrelation processed dependency {id} twice"
-            );
-        }
-        let dependency = &self.index.dependencies[id];
-        let mut slots = left.output.representatives.clone();
-        for binding in dependency
-            .accesses
-            .values()
-            .flatten()
-            .map(|access| access.binding)
-        {
-            let slot = left.output.visible.get(binding.slot).ok_or_else(|| {
-                internal_datafusion_err!(
-                    "binding {binding:?} is absent from its input schema"
-                )
-            })?;
-            slots.insert(binding, *slot);
-        }
-        let incoming = InputEdge::Dependent(id);
-        if slots.is_empty() {
-            let right = self.rewrite(&dependency.right.plan, incoming, None)?;
-            return checked(
-                original,
-                semi_join(
-                    left.plan,
-                    right.plan,
-                    Vec::new(),
-                    NullEquality::NullEqualsNothing,
-                )?,
-                left.output.representatives,
-            );
-        }
-        if left.output.representatives.is_empty()
-            && let Some(right) = self.linear_equality_right(id, &slots)?
-        {
-            let on = binding_keys(&left.plan, &right, &slots)?;
-            return checked(
-                original,
-                semi_join(left.plan, right.plan, on, NullEquality::NullEqualsNothing)?,
-                left.output.representatives,
-            );
-        }
-
-        let left_cte =
-            MaterializedCteBuilder::new(self.name(), Arc::unwrap_or_clone(left.plan));
-        let left_scan = Arc::new(LogicalPlan::from(left_cte.scan()));
-        let keys = slots
-            .values()
-            .map(|&slot| column_at(left_scan.schema(), slot).alias(self.name()))
-            .collect();
-        let keys = Arc::new(LogicalPlan::Projection(Projection::try_new(
-            keys,
-            Arc::clone(&left_scan),
-        )?));
-        let domain_cte = MaterializedCteBuilder::new(
-            self.name(),
-            LogicalPlan::Distinct(Distinct::All(keys)),
-        );
-        let domain_plan = Arc::new(LogicalPlan::from(domain_cte.scan()));
-        let domain_output = OutputMap::checked(
-            &DFSchema::empty(),
-            domain_plan.schema(),
-            Vec::new(),
-            slots.keys().copied().zip(0..).collect(),
-        )?;
-        let domain = Domain {
-            scan: RewrittenSubtree {
-                plan: domain_plan,
-                output: domain_output,
-            },
-        };
-        let right = self.rewrite(&dependency.right.plan, incoming, Some(&domain))?;
-        let on = binding_keys(&left_scan, &right, &slots)?;
-        // A domain column identifies an outer binding even when its value is NULL.
-        let semi = semi_join(left_scan, right.plan, on, NullEquality::NullEqualsNull)?;
-        checked(
-            original,
-            left_cte.build(domain_cte.build(semi)?.into())?.into(),
-            left.output.representatives,
-        )
     }
 }
 

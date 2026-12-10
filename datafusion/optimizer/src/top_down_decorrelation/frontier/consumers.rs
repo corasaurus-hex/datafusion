@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+use super::super::consumer::{Mark, RightRows};
+use super::*;
+use datafusion_expr::expr::Case;
+
+struct DependentInputs {
+    left: Arc<LogicalPlan>,
+    right: RewrittenSubtree,
+    slots: BTreeMap<Binding, usize>,
+    materialized: Vec<MaterializedCteBuilder>,
+}
+
+impl DependentInputs {
+    fn null_equality(&self) -> NullEquality {
+        if self.materialized.is_empty() {
+            NullEquality::NullEqualsNothing
+        } else {
+            NullEquality::NullEqualsNull
+        }
+    }
+}
+
+fn with_materialized(
+    mut plan: LogicalPlan,
+    materialized: Vec<MaterializedCteBuilder>,
+) -> Result<LogicalPlan> {
+    for cte in materialized.into_iter().rev() {
+        plan = cte.build(plan)?.into();
+    }
+    Ok(plan)
+}
+
+impl Frontier<'_> {
+    fn binding_slots(
+        &mut self,
+        left: &RewrittenSubtree,
+        id: usize,
+    ) -> Result<BTreeMap<Binding, usize>> {
+        if !self.processed.insert(id) {
+            return internal_err!(
+                "top-down decorrelation processed dependency {id} twice"
+            );
+        }
+        let dependency = &self.index.dependencies[id];
+        let mut slots = left.output.representatives.clone();
+        for binding in dependency
+            .accesses
+            .values()
+            .flatten()
+            .map(|access| access.binding)
+        {
+            let slot = left.output.visible.get(binding.slot).ok_or_else(|| {
+                internal_datafusion_err!(
+                    "binding {binding:?} is absent from its input schema"
+                )
+            })?;
+            slots.insert(binding, *slot);
+        }
+        Ok(slots)
+    }
+
+    fn dependent_inputs(
+        &mut self,
+        left: Arc<LogicalPlan>,
+        id: usize,
+        slots: BTreeMap<Binding, usize>,
+    ) -> Result<DependentInputs> {
+        let dependency = &self.index.dependencies[id];
+        let incoming = InputEdge::Dependent(id);
+        if slots.is_empty() {
+            let right = self.rewrite(&dependency.right.plan, incoming, None)?;
+            return Ok(DependentInputs {
+                left,
+                right,
+                slots,
+                materialized: Vec::new(),
+            });
+        }
+        let left_cte =
+            MaterializedCteBuilder::new(self.name(), Arc::unwrap_or_clone(left));
+        let left_scan = Arc::new(LogicalPlan::from(left_cte.scan()));
+        let keys = slots
+            .values()
+            .map(|&slot| column_at(left_scan.schema(), slot).alias(self.name()))
+            .collect();
+        let keys = Arc::new(LogicalPlan::Projection(Projection::try_new(
+            keys,
+            Arc::clone(&left_scan),
+        )?));
+        let domain_cte = MaterializedCteBuilder::new(
+            self.name(),
+            LogicalPlan::Distinct(Distinct::All(keys)),
+        );
+        let domain_plan = Arc::new(LogicalPlan::from(domain_cte.scan()));
+        let domain_output = OutputMap::checked(
+            &DFSchema::empty(),
+            domain_plan.schema(),
+            Vec::new(),
+            slots.keys().copied().zip(0..).collect(),
+        )?;
+        let domain = Domain {
+            scan: RewrittenSubtree {
+                plan: domain_plan,
+                output: domain_output,
+            },
+        };
+        let right = self.rewrite(&dependency.right.plan, incoming, Some(&domain))?;
+        Ok(DependentInputs {
+            left: left_scan,
+            right,
+            slots,
+            materialized: vec![left_cte, domain_cte],
+        })
+    }
+
+    pub(super) fn exists(
+        &mut self,
+        original: &LogicalPlan,
+        left: RewrittenSubtree,
+        id: usize,
+    ) -> Result<RewrittenSubtree> {
+        let slots = self.binding_slots(&left, id)?;
+        if !slots.is_empty()
+            && left.output.representatives.is_empty()
+            && let Some(right) = self.linear_equality_right(id, &slots)?
+        {
+            let on = binding_keys(&left.plan, &right, &slots)?;
+            return checked(
+                original,
+                semi_join(left.plan, right.plan, on, NullEquality::NullEqualsNothing)?,
+                left.output.representatives,
+            );
+        }
+        let inputs = self.dependent_inputs(left.plan, id, slots)?;
+        let on = binding_keys(&inputs.left, &inputs.right, &inputs.slots)?;
+        // A domain column identifies an outer binding even when its value is NULL.
+        let null_equality = inputs.null_equality();
+        let semi = semi_join(inputs.left, inputs.right.plan, on, null_equality)?;
+        checked(
+            original,
+            with_materialized(semi, inputs.materialized)?,
+            left.output.representatives,
+        )
+    }
+
+    pub(super) fn projected_consumer(
+        &mut self,
+        left: RewrittenSubtree,
+        id: usize,
+    ) -> Result<(RewrittenSubtree, Expr)> {
+        let slots = self.binding_slots(&left, id)?;
+        let inputs = self.dependent_inputs(left.plan, id, slots)?;
+        let dependency = &self.index.dependencies[id];
+        let (plan, value) = match &dependency.consumer {
+            Consumer::Single { at_most_one: true } => {
+                debug_assert_eq!(dependency.demand.rows, RightRows::SecondRow);
+                let null_equality = inputs.null_equality();
+                let right = alias_right(inputs.right, self.name())?;
+                let on = binding_keys(&inputs.left, &right, &inputs.slots)?;
+                let value_slot = inputs.left.schema().fields().len()
+                    + right.output.visible[dependency.demand.payload.start];
+                let joined = consumer_join(
+                    inputs.left,
+                    right.plan,
+                    JoinType::Left,
+                    on,
+                    None,
+                    null_equality,
+                )?;
+                let value = column_at(joined.schema(), value_slot);
+                (with_materialized(joined, inputs.materialized)?, value)
+            }
+            Consumer::Mark(mark) => {
+                debug_assert_eq!(dependency.demand.rows, RightRows::DecisiveComparison);
+                let right_slots = dependency.demand.payload.clone();
+                self.mark(
+                    inputs,
+                    mark,
+                    right_slots,
+                    dependency.owner.operator,
+                    &left.output,
+                )?
+            }
+            _ => return internal_err!("missing admitted projected consumer"),
+        };
+        Ok((
+            RewrittenSubtree {
+                plan: Arc::new(plan),
+                output: left.output,
+            },
+            value,
+        ))
+    }
+
+    fn mark(
+        &mut self,
+        inputs: DependentInputs,
+        mark: &Mark,
+        right_slots: std::ops::Range<usize>,
+        operator: OperatorId,
+        left_output: &OutputMap,
+    ) -> Result<(LogicalPlan, Expr)> {
+        let null_equality = inputs.null_equality();
+        let right_cte = MaterializedCteBuilder::new(
+            self.name(),
+            Arc::unwrap_or_clone(inputs.right.plan),
+        );
+        let right_scan = Arc::new(LogicalPlan::from(right_cte.scan()));
+        let first = alias_right(
+            RewrittenSubtree {
+                plan: Arc::clone(&right_scan),
+                output: inputs.right.output.clone(),
+            },
+            self.name(),
+        )?;
+        let second = alias_right(
+            RewrittenSubtree {
+                plan: right_scan,
+                output: inputs.right.output,
+            },
+            self.name(),
+        )?;
+        let mut left = RewrittenSubtree {
+            plan: inputs.left,
+            output: left_output.clone(),
+        };
+
+        let comparison = |this: &Self, right: &RewrittenSubtree| {
+            let clauses = mark
+                .left
+                .iter()
+                .zip(right_slots.clone())
+                .map(|(arg, slot)| {
+                    Ok(Expr::BinaryExpr(BinaryExpr::new(
+                        Box::new(this.bind(arg, operator, &left)?),
+                        mark.comparison,
+                        Box::new(column_at(
+                            right.plan.schema(),
+                            right.output.visible[slot],
+                        )),
+                    )))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            conjunction(clauses)
+                .ok_or_else(|| internal_datafusion_err!("missing comparison operands"))
+        };
+        // The binding key is matched null-safely. The separate SQL comparison
+        // can be UNKNOWN, even when both inputs belong to the same binding.
+        let (decisive, value) = mark.decisive(comparison(self, &first)?);
+        let unknown = Expr::IsNull(Box::new(comparison(self, &second)?));
+        let on = binding_keys(&left.plan, &first, &inputs.slots)?;
+        let found = consumer_join(
+            left.plan,
+            first.plan,
+            JoinType::LeftMark,
+            on,
+            Some(decisive),
+            null_equality,
+        )?;
+        let found_column = column_at(found.schema(), found.schema().fields().len() - 1);
+        left.plan = Arc::new(found);
+        let on = binding_keys(&left.plan, &second, &inputs.slots)?;
+        let marked = consumer_join(
+            left.plan,
+            second.plan,
+            JoinType::LeftMark,
+            on,
+            Some(unknown),
+            null_equality,
+        )?;
+        let unknown_column =
+            column_at(marked.schema(), marked.schema().fields().len() - 1);
+        let expression = Expr::Case(Case::new(
+            None,
+            vec![
+                (Box::new(found_column), Box::new(lit(value))),
+                (
+                    Box::new(unknown_column),
+                    Box::new(Expr::Literal(ScalarValue::Boolean(None), None)),
+                ),
+            ],
+            Some(Box::new(lit(!value))),
+        ));
+        let mut materialized = inputs.materialized;
+        materialized.push(right_cte);
+        Ok((with_materialized(marked, materialized)?, expression))
+    }
+
+    pub(super) fn lateral(
+        &mut self,
+        original: &LogicalPlan,
+        join: &Join,
+        left: RewrittenSubtree,
+        id: usize,
+    ) -> Result<RewrittenSubtree> {
+        let slots = self.binding_slots(&left, id)?;
+        let inputs = self.dependent_inputs(left.plan, id, slots)?;
+        debug_assert_eq!(self.index.dependencies[id].demand.rows, RightRows::All);
+        let null_equality = inputs.null_equality();
+        let right = if let LogicalPlan::SubqueryAlias(alias) = join.right.as_ref() {
+            alias_right(inputs.right, alias.alias.clone())?
+        } else {
+            inputs.right
+        };
+        let on = binding_keys(&inputs.left, &right, &inputs.slots)?;
+        let left_width = inputs.left.schema().fields().len();
+        let joined = consumer_join(
+            inputs.left,
+            right.plan,
+            join.join_type,
+            on,
+            None,
+            null_equality,
+        )?;
+        let expressions = left
+            .output
+            .visible
+            .iter()
+            .copied()
+            .chain(right.output.visible.iter().map(|slot| left_width + slot))
+            .map(|slot| column_at(joined.schema(), slot))
+            .collect();
+        let input = RewrittenSubtree {
+            plan: Arc::new(joined),
+            output: left.output,
+        };
+        let result = project(original, expressions, &input)?;
+        let plan =
+            with_materialized(Arc::unwrap_or_clone(result.plan), inputs.materialized)?;
+        checked(original, plan, result.output.representatives)
+    }
+}
+
+fn alias_right(
+    mut right: RewrittenSubtree,
+    alias: impl Into<TableReference>,
+) -> Result<RewrittenSubtree> {
+    right.plan = Arc::new(LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
+        right.plan, alias,
+    )?));
+    Ok(right)
+}
+
+fn consumer_join(
+    left: Arc<LogicalPlan>,
+    right: Arc<LogicalPlan>,
+    kind: JoinType,
+    on: Vec<(Expr, Expr)>,
+    filter: Option<Expr>,
+    null_equality: NullEquality,
+) -> Result<LogicalPlan> {
+    let filter = filter.or_else(|| on.is_empty().then(|| lit(true)));
+    Join::try_new(
+        left,
+        right,
+        on,
+        filter,
+        kind,
+        JoinConstraint::On,
+        null_equality,
+        false,
+    )
+    .map(LogicalPlan::Join)
+}

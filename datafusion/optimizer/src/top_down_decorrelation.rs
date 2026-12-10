@@ -4,6 +4,7 @@
 
 //! Scoped access analysis and top-down decorrelation.
 
+mod consumer;
 mod frontier;
 
 use std::collections::BTreeMap;
@@ -23,6 +24,8 @@ use datafusion_expr::{
 
 use crate::analyzer::AnalyzerRule;
 
+use consumer::{Consumer, ExpressionUse, RightDemand, SqlUseDemand};
+
 #[derive(Debug)]
 pub(crate) struct ObserveBindings;
 
@@ -37,7 +40,7 @@ impl ObserveBindings {
             let mut found = false;
             node.apply_expressions(|expr| {
                 found = expr.exists(|expr| {
-                    Ok(dependency(expr).is_some() || matches!(expr, Expr::OuterReferenceColumn(..)))
+                    Ok(subquery(expr).is_some() || matches!(expr, Expr::OuterReferenceColumn(..)))
                 })?;
                 Ok(if found { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
             })?;
@@ -52,9 +55,17 @@ impl AnalyzerRule for ObserveBindings {
     }
 
     fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
-        let analysis = BindingIndex::build(&plan)?;
+        let pruned = consumer::prune_unused_exists_payloads(plan.clone())?;
+        let analysis = BindingIndex::build_with_sql(&pruned, &plan)?;
         log::debug!("{analysis:?}");
-        frontier::rewrite(plan, &analysis)
+        let result = frontier::rewrite(pruned, &analysis)?;
+        OutputMap::checked(
+            plan.schema(),
+            result.schema(),
+            (0..plan.schema().fields().len()).collect(),
+            BTreeMap::new(),
+        )?;
+        Ok(result)
     }
 }
 
@@ -98,21 +109,12 @@ struct OperatorOccurrence {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Consumer {
-    Exists { negated: bool },
-    Scalar,
-    In,
-    Quantified,
-    Lateral,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Access {
     at: Evaluation,
     binding: Binding,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct OutputMap {
     visible: Vec<usize>,
     representatives: BTreeMap<Binding, usize>,
@@ -171,6 +173,8 @@ impl RewrittenSubtree {
 struct Dependency {
     owner: Evaluation,
     consumer: Consumer,
+    demand: RightDemand,
+    usage: ExpressionUse,
     right: RewrittenSubtree,
     accesses: BTreeMap<InputEdge, Vec<Access>>,
 }
@@ -217,7 +221,7 @@ struct BindingIndex {
     operators: Vec<OperatorOccurrence>,
     dependencies: Vec<Dependency>,
     evaluation_edges: Vec<Evaluation>,
-    sql: Vec<Arc<SqlBindingAnnotations>>,
+    sql_uses: Vec<Vec<SqlUseDemand>>,
     sql_references: HashMap<*const Field, SqlOuterReference>,
     unresolved: Vec<DataFusionError>,
     references: BTreeMap<OperatorId, HashMap<(*const Field, Column), Binding>>,
@@ -231,8 +235,9 @@ impl std::fmt::Debug for BindingIndex {
             .map(|dep| {
                 (
                     dep.owner,
-                    dep.consumer,
-                    dep.right.plan.schema().fields().len(),
+                    &dep.consumer,
+                    &dep.demand,
+                    &dep.usage,
                     &dep.right.output,
                     &dep.accesses,
                 )
@@ -248,15 +253,20 @@ impl std::fmt::Debug for BindingIndex {
             .field("dependencies", &dependencies)
             .field("evaluation_edges", &self.evaluation_edges)
             .field("unresolved", &self.unresolved)
-            .field("sql_annotations", &self.sql.len())
+            .field("sql_uses", &self.sql_uses)
             .finish()
     }
 }
 
 impl BindingIndex {
+    #[cfg(test)]
     fn build(plan: &LogicalPlan) -> Result<Self> {
+        Self::build_with_sql(plan, plan)
+    }
+
+    fn build_with_sql(plan: &LogicalPlan, original: &LogicalPlan) -> Result<Self> {
         let mut index = Self::default();
-        index.collect_sql(plan)?;
+        index.collect_sql(original)?;
         index.visit(plan, InputEdge::Root, &mut vec![])?;
         Ok(index)
     }
@@ -268,7 +278,9 @@ impl BindingIndex {
         if let LogicalPlan::Projection(projection) = plan
             && let Some(sql) = projection.sql_bindings()
         {
-            self.sql.push(Arc::clone(sql));
+            if !sql.uses.is_empty() {
+                self.sql_uses.push(consumer::bind_sql_uses(sql)?);
+            }
             self.sql_references.extend(
                 sql.references.iter().map(|reference| {
                     (Arc::as_ptr(&reference.reference), reference.clone())
@@ -280,7 +292,7 @@ impl BindingIndex {
         }
         plan.apply_expressions(|expr| {
             expr.apply(|expr| {
-                if let Some((subquery, _)) = dependency(expr) {
+                if let Some(subquery) = subquery(expr) {
                     self.collect_sql(&subquery.subquery)?;
                 }
                 Ok(TreeNodeRecursion::Continue)
@@ -320,13 +332,20 @@ impl BindingIndex {
         incoming: InputEdge,
         scopes: &mut Vec<Scope>,
     ) -> Result<()> {
-        let visit_expr = |index: &mut Self, expr, edge, inputs| {
+        let mut root = 0;
+        let mut visit_expr = |index: &mut Self, expr: &Expr, edge, inputs| {
+            let mut usage = ExpressionUse {
+                root,
+                ..Default::default()
+            };
+            root += 1;
             index.expression(
                 expr,
                 Evaluation { operator, edge },
                 incoming,
                 inputs,
                 scopes,
+                &mut usage,
             )
         };
         let children = plan.inputs();
@@ -339,7 +358,6 @@ impl BindingIndex {
             LogicalPlan::Join(join) => {
                 let left = Inputs::single(join.left.schema());
                 let right = Inputs::single(join.right.schema());
-                let mut visit_expr = visit_expr;
                 for (left_expr, right_expr) in &join.on {
                     visit_expr(self, left_expr, EvaluationEdge::Left, left)?;
                     visit_expr(self, right_expr, EvaluationEdge::Right, right)?;
@@ -359,7 +377,8 @@ impl BindingIndex {
                 if let Some(subquery) = lateral_subquery(&join.right) {
                     return self.dependent(
                         subquery,
-                        Consumer::Lateral,
+                        Consumer::Apply(join.join_type),
+                        ExpressionUse::default(),
                         Evaluation {
                             operator,
                             edge: EvaluationEdge::Left,
@@ -374,7 +393,6 @@ impl BindingIndex {
             LogicalPlan::AsOfJoin(join) => {
                 let left = Inputs::single(join.left.schema());
                 let right = Inputs::single(join.right.schema());
-                let mut visit_expr = visit_expr;
                 for (left_expr, right_expr) in &join.on {
                     visit_expr(self, left_expr, EvaluationEdge::Left, left)?;
                     visit_expr(self, right_expr, EvaluationEdge::Right, right)?;
@@ -389,16 +407,7 @@ impl BindingIndex {
             }
             _ => {
                 plan.apply_expressions(|expr| {
-                    self.expression(
-                        expr,
-                        Evaluation {
-                            operator,
-                            edge: EvaluationEdge::Input,
-                        },
-                        incoming,
-                        local,
-                        scopes,
-                    )?;
+                    visit_expr(self, expr, EvaluationEdge::Input, local)?;
                     Ok(TreeNodeRecursion::Continue)
                 })?;
             }
@@ -420,6 +429,7 @@ impl BindingIndex {
         Ok(())
     }
 
+    #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
     fn expression(
         &mut self,
         expr: &Expr,
@@ -427,43 +437,55 @@ impl BindingIndex {
         incoming: InputEdge,
         inputs: Inputs<'_>,
         scopes: &mut Vec<Scope>,
+        usage: &mut ExpressionUse,
     ) -> Result<()> {
-        if evaluation.edge != EvaluationEdge::Input {
+        if evaluation.edge != EvaluationEdge::Input && usage.path.is_empty() {
             self.evaluation_edges.push(evaluation);
         }
-        expr.apply(|expr| {
-            if let Some((subquery, consumer)) = dependency(expr) {
-                self.dependent(subquery, consumer, evaluation, inputs, scopes)?;
-            }
-            if let Expr::OuterReferenceColumn(field, column) = expr {
-                let annotated = self.sql_references.get(&Arc::as_ptr(field));
-                match resolve(field, column, scopes, annotated) {
-                    Ok((dependency, binding)) => {
-                        self.dependencies[dependency]
-                            .accesses
-                            .entry(incoming)
-                            .or_default()
-                            .push(Access {
-                                at: evaluation,
-                                binding,
-                            });
-                        self.references
-                            .entry(evaluation.operator)
-                            .or_default()
-                            .insert((Arc::as_ptr(field), column.clone()), binding);
-                    }
-                    Err(error) => self.unresolved.push(error),
+        if let Some((subquery, consumer)) = Consumer::from_expr(expr)? {
+            self.dependent(
+                subquery,
+                consumer,
+                usage.clone(),
+                evaluation,
+                inputs,
+                scopes,
+            )?;
+        }
+        if let Expr::OuterReferenceColumn(field, column) = expr {
+            let annotated = self.sql_references.get(&Arc::as_ptr(field));
+            match resolve(field, column, scopes, annotated) {
+                Ok((dependency, binding)) => {
+                    self.dependencies[dependency]
+                        .accesses
+                        .entry(incoming)
+                        .or_default()
+                        .push(Access {
+                            at: evaluation,
+                            binding,
+                        });
+                    self.references
+                        .entry(evaluation.operator)
+                        .or_default()
+                        .insert((Arc::as_ptr(field), column.clone()), binding);
                 }
+                Err(error) => self.unresolved.push(error),
             }
-            Ok(TreeNodeRecursion::Continue)
-        })?;
-        Ok(())
+        }
+        consumer::visit_children(expr, |child, ordinal, guard| {
+            usage.child(ordinal, guard);
+            let result =
+                self.expression(child, evaluation, incoming, inputs, scopes, usage);
+            usage.leave_child(guard.is_some());
+            result
+        })
     }
 
     fn dependent(
         &mut self,
         subquery: &Subquery,
         consumer: Consumer,
+        usage: ExpressionUse,
         owner: Evaluation,
         inputs: Inputs<'_>,
         scopes: &mut Vec<Scope>,
@@ -471,7 +493,9 @@ impl BindingIndex {
         let dependency = self.dependencies.len();
         self.dependencies.push(Dependency {
             owner,
+            demand: consumer.right_demand(subquery.subquery.schema().fields().len()),
             consumer,
+            usage,
             right: RewrittenSubtree::unchanged(&subquery.subquery)?,
             accesses: BTreeMap::new(),
         });
@@ -488,19 +512,12 @@ impl BindingIndex {
     }
 }
 
-fn dependency(expr: &Expr) -> Option<(&Subquery, Consumer)> {
+fn subquery(expr: &Expr) -> Option<&Subquery> {
     match expr {
-        Expr::Exists(exists) => Some((
-            &exists.subquery,
-            Consumer::Exists {
-                negated: exists.negated,
-            },
-        )),
-        Expr::ScalarSubquery(subquery) => Some((subquery, Consumer::Scalar)),
-        Expr::InSubquery(in_subquery) => Some((&in_subquery.subquery, Consumer::In)),
-        Expr::SetComparison(comparison) => {
-            Some((&comparison.subquery, Consumer::Quantified))
-        }
+        Expr::Exists(exists) => Some(&exists.subquery),
+        Expr::ScalarSubquery(subquery) => Some(subquery),
+        Expr::InSubquery(in_subquery) => Some(&in_subquery.subquery),
+        Expr::SetComparison(comparison) => Some(&comparison.subquery),
         _ => None,
     }
 }
@@ -667,7 +684,10 @@ mod tests {
         };
         assert!(Arc::ptr_eq(&first.right.plan, &second.right.plan));
         for (id, dependency) in [first, second].into_iter().enumerate() {
-            assert_eq!(dependency.consumer, Consumer::Exists { negated: false });
+            assert!(matches!(
+                dependency.consumer,
+                Consumer::Exists { negated: false }
+            ));
             let access = &dependency.accesses[&InputEdge::Dependent(id)][0];
             assert_eq!(
                 access.binding,

@@ -4,6 +4,8 @@
 
 #[path = "top_down_decorrelation/cases.rs"]
 mod cases;
+#[path = "top_down_decorrelation/consumers.rs"]
+mod consumers;
 #[path = "top_down_decorrelation/frontier.rs"]
 mod frontier;
 #[path = "top_down_decorrelation/oracle.rs"]
