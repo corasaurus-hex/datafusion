@@ -974,6 +974,10 @@ ORDER BY t1.id, sub.id;
 
 # A correlated filter above the window is still decorrelated. The window
 # numbers all t2 rows, then the filter keeps the rows of each t1 row.
+# Snapshot of the legacy optimizer plan.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query TT
 EXPLAIN SELECT t1.id, sub.id, sub.rn
 FROM t1, LATERAL (
@@ -1003,6 +1007,9 @@ physical_plan
 06)----------DataSourceExec: partitions=1, partition_sizes=[1]
 07)----DataSourceExec: partitions=1, partition_sizes=[1]
 
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+
 query III
 SELECT t1.id, sub.id, sub.rn
 FROM t1, LATERAL (
@@ -1018,6 +1025,10 @@ ORDER BY t1.id, sub.id;
 
 # A correlated filter below the window that reads only a `PARTITION BY` column
 # keeps or drops whole partitions, so it is pulled above the window.
+# Snapshot of the legacy optimizer plan.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query TT
 EXPLAIN SELECT t1.id, sub.id, sub.rn
 FROM t1, LATERAL (
@@ -1043,6 +1054,9 @@ physical_plan
 05)--------SortExec: expr=[t1_id@1 ASC NULLS LAST, id@0 ASC NULLS LAST], preserve_partitioning=[false]
 06)----------DataSourceExec: partitions=1, partition_sizes=[1]
 07)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 query III
 SELECT t1.id, sub.id, sub.rn

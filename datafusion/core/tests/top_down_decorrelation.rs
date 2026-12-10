@@ -16,6 +16,8 @@ mod joins;
 mod live_inner;
 #[path = "top_down_decorrelation/oracle.rs"]
 mod oracle;
+#[path = "top_down_decorrelation/ordered.rs"]
+mod ordered;
 #[path = "top_down_decorrelation/sets.rs"]
 mod sets;
 

@@ -512,6 +512,10 @@ Error during planning: Correlated scalar subquery must be aggregated to return a
 
 
 #non_aggregated_correlated_scalar_subquery_with_single_row
+# Snapshot of the legacy optimizer plan.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query TT
 explain SELECT t1_id, (SELECT t2_int FROM t2 WHERE t2.t2_int = t1.t1_int limit 1) as t2_int from t1
 ----
@@ -523,6 +527,9 @@ logical_plan
 05)--------Filter: t2.t2_int = outer_ref(t1.t1_int)
 06)----------TableScan: t2
 07)--TableScan: t1 projection=[t1_id, t1_int]
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 query TT
 explain SELECT t1_id from t1 where t1_int = (SELECT t2_int FROM t2 WHERE t2.t2_int = t1.t1_int limit 1)
@@ -684,6 +691,10 @@ statement ok
 RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 #support_order_by_correlated_columns
+# Snapshot of the legacy optimizer plan.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query TT
 explain SELECT t1_id, t1_name FROM t1 WHERE EXISTS (SELECT * FROM t2 WHERE t2_id >= t1_id order by t1_id)
 ----
@@ -695,6 +706,9 @@ logical_plan
 05)--------Filter: t2.t2_id >= outer_ref(t1.t1_id)
 06)----------TableScan: t2
 07)--TableScan: t1 projection=[t1_id, t1_name]
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 #exists_subquery_with_select_null
 query TT
@@ -708,6 +722,10 @@ logical_plan
 
 #exists_subquery_with_limit
 #de-correlated, limit is removed
+# Snapshot of the legacy optimizer plan.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query TT
 explain SELECT t1_id, t1_name FROM t1 WHERE EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id limit 1)
 ----
@@ -716,6 +734,9 @@ logical_plan
 02)--TableScan: t1 projection=[t1_id, t1_name]
 03)--SubqueryAlias: __correlated_sq_1
 04)----TableScan: t2 projection=[t2_id]
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 query IT rowsort
 SELECT t1_id, t1_name FROM t1 WHERE EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id limit 1)
@@ -753,6 +774,10 @@ SELECT t1_id, t1_name FROM t1 WHERE NOT EXISTS (SELECT * FROM t2 WHERE t2_id = t
 
 #exists_subquery_with_offset0
 #de-correlated, limit is removed
+# Snapshot of the legacy optimizer plan.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query TT
 explain SELECT t1_id, t1_name FROM t1 WHERE EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id limit 1 offset 0)
 ----
@@ -761,6 +786,9 @@ logical_plan
 02)--TableScan: t1 projection=[t1_id, t1_name]
 03)--SubqueryAlias: __correlated_sq_1
 04)----TableScan: t2 projection=[t2_id]
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 query IT rowsort
 SELECT t1_id, t1_name FROM t1 WHERE EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id limit 1 offset 0)
@@ -771,6 +799,10 @@ SELECT t1_id, t1_name FROM t1 WHERE EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id
 
 #exists_subquery_with_offset
 #not de-correlated, the offset could make the subquery empty
+# Snapshot of the legacy optimizer plan.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query TT
 explain SELECT t1_id, t1_name FROM t1 WHERE EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id offset 1)
 ----
@@ -783,12 +815,32 @@ logical_plan
 06)----------TableScan: t2
 07)--TableScan: t1 projection=[t1_id, t1_name]
 
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+
 # errors rather than returning wrong rows
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query error Physical plan does not support logical expression Exists
 SELECT t1_id, t1_name FROM t1 WHERE EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id offset 1)
 
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query IT rowsort
+SELECT t1_id, t1_name FROM t1 WHERE EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id offset 1)
+----
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+
 #not_exists_subquery_with_offset
 #not de-correlated, the offset could make the subquery empty
+# Snapshot of the legacy optimizer plan.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query TT
 explain SELECT t1_id, t1_name FROM t1 WHERE NOT EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id offset 1)
 ----
@@ -801,9 +853,29 @@ logical_plan
 06)----------TableScan: t2
 07)--TableScan: t1 projection=[t1_id, t1_name]
 
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+
 # errors rather than returning wrong rows
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query error Physical plan does not support logical expression Exists
 SELECT t1_id, t1_name FROM t1 WHERE NOT EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id offset 1)
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query IT rowsort
+SELECT t1_id, t1_name FROM t1 WHERE NOT EXISTS (SELECT * FROM t2 WHERE t2_id = t1_id offset 1)
+----
+11 a
+22 b
+33 c
+44 d
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 #exists_subquery_with_offset_in_disjunction
 #not de-correlated, errors rather than returning wrong rows
@@ -858,6 +930,10 @@ logical_plan
 
 #exists_subquery_with_limit_on_uncorrelated_branch
 #de-correlated, the limit is on an uncorrelated branch so it stays
+# Snapshot of the legacy optimizer plan.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query TT
 explain SELECT t1_id FROM t1 WHERE EXISTS (SELECT 1 FROM (SELECT * FROM t2 WHERE t2_id = t1_id) a JOIN (SELECT * FROM t3 ORDER BY t3_id LIMIT 1) b ON a.t2_int = b.t3_int)
 ----
@@ -873,6 +949,9 @@ logical_plan
 09)----------Projection: t3.t3_int
 10)------------Sort: t3.t3_id ASC NULLS LAST, fetch=1
 11)--------------TableScan: t3 projection=[t3_id, t3_int]
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 query I rowsort
 SELECT t1_id FROM t1 WHERE EXISTS (SELECT 1 FROM (SELECT * FROM t2 WHERE t2_id = t1_id) a JOIN (SELECT * FROM t3 ORDER BY t3_id LIMIT 1) b ON a.t2_int = b.t3_int)
@@ -892,6 +971,10 @@ SELECT t1_id FROM t1 WHERE EXISTS (SELECT 1 FROM (SELECT * FROM t2 WHERE t2_id =
 #the one row LIMIT 1 keeps can never exceed 1, so the subquery is always empty.
 #Dropping the limit counted the whole scan and this returned 33.
 #https://github.com/apache/datafusion/issues/26629
+# Snapshot of the legacy optimizer plan.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query TT
 explain SELECT t1_id FROM t1 WHERE EXISTS (SELECT 1 FROM (SELECT t2_id FROM t2 WHERE t2_int = t1_int LIMIT 1) s HAVING count(*) > 1)
 ----
@@ -909,7 +992,13 @@ logical_plan
 11)--------------------TableScan: t2
 12)----TableScan: t1 projection=[t1_id, t1_int]
 
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+
 # errors rather than returning wrong rows
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query error Physical plan does not support logical expression Exists
 SELECT t1_id FROM t1 WHERE EXISTS (SELECT 1 FROM (SELECT t2_id FROM t2 WHERE t2_int = t1_int LIMIT 1) s HAVING count(*) > 1)
 
@@ -922,13 +1011,44 @@ SELECT t1_id FROM t1 WHERE NOT EXISTS (SELECT 1 FROM (SELECT t2_id FROM t2 WHERE
 query error Physical plan does not support logical expression Exists
 SELECT t1_id FROM t1 WHERE EXISTS (SELECT 1 FROM (SELECT t2_id, t2_int FROM t2 WHERE t2_id = t1_id LIMIT 1) s WHERE s.t2_int > 2)
 
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query I rowsort
+SELECT t1_id FROM t1 WHERE EXISTS (SELECT 1 FROM (SELECT t2_id FROM t2 WHERE t2_int = t1_int LIMIT 1) s HAVING count(*) > 1)
+----
+
+query I rowsort
+SELECT t1_id FROM t1 WHERE NOT EXISTS (SELECT 1 FROM (SELECT t2_id FROM t2 WHERE t2_int = t1_int LIMIT 1) s HAVING count(*) > 1)
+----
+11
+22
+33
+44
+
+query I rowsort
+SELECT t1_id FROM t1 WHERE EXISTS (SELECT 1 FROM (SELECT t2_id, t2_int FROM t2 WHERE t2_id = t1_id LIMIT 1) s WHERE s.t2_int > 2)
+----
+11
+44
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+
 #exists_subquery_with_limit_below_aggregate
 #de-correlated, an aggregate without a grouping always returns its one row, so
 #the rows the limit held back cannot change whether the subquery is empty
+# Snapshot of the legacy optimizer plan.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query TT
 explain SELECT t1_id FROM t1 WHERE EXISTS (SELECT count(*) FROM (SELECT t2_id FROM t2 WHERE t2_id = t1_id LIMIT 1) s)
 ----
 logical_plan TableScan: t1 projection=[t1_id]
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 query I rowsort
 SELECT t1_id FROM t1 WHERE EXISTS (SELECT count(*) FROM (SELECT t2_id FROM t2 WHERE t2_id = t1_id LIMIT 1) s)
@@ -958,6 +1078,10 @@ SELECT t1_id FROM t1 WHERE EXISTS (SELECT s.t2_id FROM (SELECT t2_id FROM t2 WHE
 
 #in_correlated_subquery_with_limit
 #not de-correlated
+# Snapshot of the legacy optimizer plan.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query TT
 explain SELECT t1_id, t1_name FROM t1 WHERE t1_id in (SELECT t2_id FROM t2 where t1_name = t2_name limit 10)
 ----
@@ -969,6 +1093,9 @@ logical_plan
 05)--------Filter: outer_ref(t1.t1_name) = t2.t2_name
 06)----------TableScan: t2
 07)--TableScan: t1 projection=[t1_id, t1_name]
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 #in_non_correlated_subquery_with_limit
 #de-correlated, limit is kept
@@ -4190,8 +4317,31 @@ RESET datafusion.optimizer.enable_top_down_decorrelation;
 # `(j)` set it is 1 (k is not one of its columns) before the pull up, and 0
 # (k is now one of its columns in every set) after, so the subquery stays
 # correlated even though nothing above the aggregate reads `k` directly.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression ScalarSubquery
 SELECT gs_outer.k, (SELECT GROUPING(gs_inner.k) FROM gs_inner WHERE gs_inner.k = gs_outer.k GROUP BY GROUPING SETS ((gs_inner.k), (gs_inner.j)) LIMIT 1) FROM gs_outer;
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query II rowsort
+SELECT gs_outer.k, (
+    SELECT GROUPING(gs_inner.k) AS g
+    FROM gs_inner WHERE gs_inner.k = gs_outer.k
+    GROUP BY GROUPING SETS ((gs_inner.k), (gs_inner.j))
+    ORDER BY g DESC LIMIT 1
+) FROM gs_outer;
+----
+1 1
+2 1
+4 NULL
+5 1
+NULL NULL
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 # `GROUPING`/`GROUPING_ID` are rewritten by `ResolveGroupingFunction` into bit
 # tests on `__grouping_id` in a node above the aggregate before this rule
@@ -4297,8 +4447,26 @@ statement ok
 RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 # And a correlated scalar subquery.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression ScalarSubquery
 SELECT gs_outer.k, (SELECT count(*) FROM gs_inner WHERE gs_inner.k = gs_outer.k GROUP BY ROLLUP(gs_inner.k) LIMIT 1) FROM gs_outer;
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query II rowsort
+SELECT gs_outer.k, (SELECT count(*) FROM gs_inner WHERE gs_inner.k = gs_outer.k GROUP BY ROLLUP(gs_inner.k) LIMIT 1) FROM gs_outer;
+----
+1 1
+2 1
+4 0
+5 1
+NULL 0
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 # When every set already groups by the correlated column the pull up adds
 # nothing, so the subquery still decorrelates and keeps its results.
@@ -4825,6 +4993,10 @@ statement ok
 set datafusion.explain.logical_plan_only = true;
 
 # The correlated filter is below the window, so the window is partitioned by b.y.
+# Snapshot of the legacy optimizer plan.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query TT
 EXPLAIN SELECT win_outer.k FROM win_outer WHERE EXISTS (SELECT 1 FROM (SELECT b.id, row_number() OVER (ORDER BY b.id) AS rn FROM (SELECT * FROM win_inner WHERE win_inner.y = win_outer.k) AS b) AS w WHERE w.rn = 1);
 ----
@@ -4839,6 +5011,9 @@ logical_plan
 08)------------WindowAggr: windowExpr=[[row_number() PARTITION BY [b.y] ORDER BY [b.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS row_number() ORDER BY [b.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
 09)--------------SubqueryAlias: b
 10)----------------TableScan: win_inner projection=[id, y]
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 # The right answer is `1, 2`.
 query I
@@ -4870,6 +5045,10 @@ SELECT win_outer.k, (SELECT max(w.rn) FROM (SELECT row_number() OVER (ORDER BY w
 
 # A correlated filter above the window is still pulled up, because the window
 # input does not depend on the outer row.
+# Snapshot of the legacy optimizer plan.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query TT
 EXPLAIN SELECT win_outer.k FROM win_outer WHERE EXISTS (SELECT 1 FROM (SELECT win_inner.id, row_number() OVER (ORDER BY win_inner.id) AS rn FROM win_inner) AS w WHERE w.id = win_outer.k AND w.rn = 2);
 ----
@@ -4882,6 +5061,9 @@ logical_plan
 06)--------Filter: row_number() ORDER BY [win_inner.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW = UInt64(2)
 07)----------WindowAggr: windowExpr=[[row_number() ORDER BY [win_inner.id ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
 08)------------TableScan: win_inner projection=[id]
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 query I
 SELECT win_outer.k FROM win_outer WHERE EXISTS (SELECT 1 FROM (SELECT win_inner.id, row_number() OVER (ORDER BY win_inner.id) AS rn FROM win_inner) AS w WHERE w.id = win_outer.k AND w.rn = 2) ORDER BY win_outer.k;
@@ -4954,13 +5136,45 @@ statement error DataFusion error: This feature is not implemented: Physical plan
 SELECT win_outer.k, (SELECT max(w.rn) FROM (SELECT row_number() OVER (ORDER BY v.id) AS rn FROM (VALUES (1, 1.2), (2, 1.4)) AS v(id, f) WHERE CAST(v.f AS INT) = win_outer.k) AS w) AS m FROM win_outer ORDER BY win_outer.k;
 
 # A window over an aggregate with count bug handling stays correlated.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression ScalarSubquery
 SELECT win_outer.k, (SELECT count(*) OVER () FROM (SELECT count(*) AS c FROM win_inner WHERE win_inner.y = win_outer.k) AS a) AS m FROM win_outer ORDER BY win_outer.k;
 
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query II rowsort
+SELECT win_outer.k, (SELECT count(*) OVER () FROM (SELECT count(*) AS c FROM win_inner WHERE win_inner.y = win_outer.k) AS a) AS m FROM win_outer ORDER BY win_outer.k;
+----
+1 1
+2 1
+5 1
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+
 # A projection that drops the aggregate column keeps the count bug handling, so
 # the subquery stays correlated. The right answer is `(1, 1), (2, 1), (5, 1)`.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression ScalarSubquery
 SELECT win_outer.k, (SELECT count(*) OVER () FROM (SELECT 1 AS x FROM (SELECT count(*) AS c FROM win_inner WHERE win_inner.y = win_outer.k) AS a) AS b) AS m FROM win_outer ORDER BY win_outer.k;
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query II rowsort
+SELECT win_outer.k, (SELECT count(*) OVER () FROM (SELECT 1 AS x FROM (SELECT count(*) AS c FROM win_inner WHERE win_inner.y = win_outer.k) AS a) AS b) AS m FROM win_outer ORDER BY win_outer.k;
+----
+1 1
+2 1
+5 1
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 # Without the window, the constant keeps its value for an outer row without a match.
 query II
@@ -4982,6 +5196,9 @@ SELECT win_outer.k, (SELECT count(*) OVER () FROM (SELECT a.c FROM (SELECT count
 
 # The same for EXISTS, NOT EXISTS and IN, which do not track count bug handling.
 # The right answers are `1, 2, 5`, no rows, and `1, 2, 5`.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 statement error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT win_outer.k FROM win_outer WHERE EXISTS (SELECT count(*) OVER () FROM (SELECT count(*) AS c FROM win_inner WHERE win_inner.y = win_outer.k) AS a) ORDER BY win_outer.k;
 
@@ -4994,6 +5211,37 @@ SELECT win_outer.k FROM win_outer WHERE 1 IN (SELECT count(*) OVER () FROM (SELE
 # And for LATERAL.
 statement error DataFusion error: This feature is not implemented: Physical plan does not support undecorrelated Subquery
 SELECT win_outer.k, s.n FROM win_outer, LATERAL (SELECT count(*) OVER () AS n FROM (SELECT count(*) AS c FROM win_inner WHERE win_inner.y = win_outer.k) AS a) AS s ORDER BY win_outer.k;
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query I rowsort
+SELECT win_outer.k FROM win_outer WHERE EXISTS (SELECT count(*) OVER () FROM (SELECT count(*) AS c FROM win_inner WHERE win_inner.y = win_outer.k) AS a) ORDER BY win_outer.k;
+----
+1
+2
+5
+
+query I rowsort
+SELECT win_outer.k FROM win_outer WHERE NOT EXISTS (SELECT count(*) OVER () FROM (SELECT count(*) AS c FROM win_inner WHERE win_inner.y = win_outer.k) AS a) ORDER BY win_outer.k;
+----
+
+query I rowsort
+SELECT win_outer.k FROM win_outer WHERE 1 IN (SELECT count(*) OVER () FROM (SELECT count(*) AS c FROM win_inner WHERE win_inner.y = win_outer.k) AS a) ORDER BY win_outer.k;
+----
+1
+2
+5
+
+query II rowsort
+SELECT win_outer.k, s.n FROM win_outer, LATERAL (SELECT count(*) OVER () AS n FROM (SELECT count(*) AS c FROM win_inner WHERE win_inner.y = win_outer.k) AS a) AS s ORDER BY win_outer.k;
+----
+1 1
+2 1
+5 1
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 # An aggregate with `GROUP BY` returns no row for an outer row without a match,
 # so the window above it is partitioned.
@@ -6076,6 +6324,9 @@ statement ok
 RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 # The `LIMIT` of an `EXISTS` subquery is removed before its input is visited.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query error DataFusion error: This feature is not implemented: Physical plan does not support logical expression Exists
 SELECT t.a FROM t26692 t, t26692_2 AS s
 WHERE EXISTS (
@@ -6083,6 +6334,30 @@ WHERE EXISTS (
   CROSS JOIN t26692_2 AS s
   LIMIT 1
 );
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query I rowsort
+SELECT t.a FROM t26692 t, t26692_2 AS s
+WHERE EXISTS (
+  SELECT 1 FROM (SELECT * FROM t26692_2 AS s WHERE s.a = t.a) x
+  CROSS JOIN t26692_2 AS s
+  LIMIT 1
+);
+----
+1
+1
+1
+2
+2
+2
+3
+3
+3
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 # After a first pass keeps the subquery, the filters move below each `s`, so
 # the two `s` differ and the equal scans below them collide instead.

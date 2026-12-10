@@ -497,5 +497,134 @@ ORDER BY o.k;
 ----
 3
 
+# Window peers and GROUPS frames restart for each outer binding.
+query IIIII
+SELECT o.id, s.rid, s.rank, s.dense_rank, s.peer_sum
+FROM (VALUES (1, 1), (2, 1), (3, 2), (4, NULL)) o(id, k)
+CROSS JOIN LATERAL (
+  SELECT i.rid,
+         rank() OVER (ORDER BY i.sk DESC NULLS LAST) AS rank,
+         dense_rank() OVER (ORDER BY i.sk DESC NULLS LAST) AS dense_rank,
+         sum(i.v) OVER (
+           ORDER BY i.sk DESC NULLS LAST
+           GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW
+         ) AS peer_sum
+  FROM (VALUES (10, 1, 3, 5), (11, 1, 3, 7),
+               (12, 1, NULL, 1), (13, 2, 3, 20), (14, NULL, 3, 30)) i(rid, k, sk, v)
+  WHERE i.k IS NOT DISTINCT FROM o.k
+) s
+ORDER BY o.id, s.rid;
+----
+1 10 1 1 12
+1 11 1 1 12
+1 12 3 2 13
+2 10 1 1 12
+2 11 1 1 12
+2 12 3 2 13
+3 13 1 1 20
+4 14 1 1 30
+
+# DISTINCT ON chooses the first row for each binding and retains empty LEFT rows.
+query III
+SELECT o.id, s.p, s.rid
+FROM (VALUES (1, 1), (2, 1), (3, 2), (4, 3), (5, NULL)) o(id, k)
+LEFT JOIN LATERAL (
+  SELECT DISTINCT ON (i.p) i.p, i.rid
+  FROM (VALUES (10, 1, 0, 3), (11, 1, 0, 3), (12, 1, 0, NULL),
+               (13, 2, 0, 3), (14, 1, 1, 4), (15, NULL, 0, 3)) i(rid, k, p, sk)
+  WHERE i.k IS NOT DISTINCT FROM o.k
+  ORDER BY i.p, i.sk DESC NULLS LAST, i.rid
+) s ON TRUE
+ORDER BY o.id, s.p;
+----
+1 0 10
+1 1 14
+2 0 10
+2 1 14
+3 0 13
+4 NULL NULL
+5 0 15
+
+# The upper rank bound can exceed the positive signed integer range.
+query II
+SELECT o.k, s.v
+FROM (VALUES (1), (2)) o(k)
+LEFT JOIN LATERAL (
+  SELECT i.v
+  FROM (VALUES (1, 10), (1, 11)) i(k, v)
+  WHERE i.k = o.k
+  ORDER BY i.v
+  LIMIT 9223372036854775807 OFFSET 1
+) s ON TRUE
+ORDER BY o.k, s.v;
+----
+1 11
+2 NULL
+
+# A large offset cannot turn into a negative rank bound.
+query II
+SELECT o.k, s.v
+FROM (VALUES (1), (2)) o(k)
+LEFT JOIN LATERAL (
+  SELECT i.v
+  FROM (VALUES (1, 10), (1, 11)) i(k, v)
+  WHERE i.k = o.k
+  ORDER BY i.v
+  LIMIT 1 OFFSET 9223372036854775807
+) s ON TRUE
+ORDER BY o.k, s.v;
+----
+1 NULL
+2 NULL
+
+# OFFSET can remove the row produced by a static aggregate.
+query II
+SELECT o.id, s.s
+FROM (VALUES (1, 1), (2, 2), (3, NULL)) o(id, k)
+LEFT JOIN LATERAL (
+  SELECT sum(i.v) AS s
+  FROM (VALUES (1, 10), (1, 20), (NULL, 30)) i(k, v)
+  WHERE i.k IS NOT DISTINCT FROM o.k
+  ORDER BY 1 LIMIT 1 OFFSET 1
+) s ON TRUE
+ORDER BY o.id;
+----
+1 NULL
+2 NULL
+3 NULL
+
+# Slice the ordered DISTINCT ON output using the keys hidden by its projection.
+query III
+SELECT o.id, s.p, s.rid
+FROM (VALUES (1, 1), (2, 1), (3, 2), (4, 3), (5, NULL)) o(id, k)
+LEFT JOIN LATERAL (
+  SELECT DISTINCT ON (i.p) i.p, i.rid
+  FROM (VALUES (10, 1, 0, 3), (11, 1, 0, 3), (12, 1, 0, NULL),
+               (13, 2, 0, 3), (14, 1, 1, 4), (15, NULL, 0, 3)) i(rid, k, p, sk)
+  WHERE i.k IS NOT DISTINCT FROM o.k
+  ORDER BY i.p, i.sk DESC NULLS LAST, i.rid
+  LIMIT 1 OFFSET 1
+) s ON TRUE
+ORDER BY o.id;
+----
+1 1 14
+2 1 14
+3 NULL NULL
+4 NULL NULL
+5 NULL NULL
+
+# DISTINCT ON groups signed zeros together while ORDER BY retains their order.
+query II
+SELECT o.k, s.v
+FROM (VALUES (1)) o(k)
+CROSS JOIN LATERAL (
+  SELECT DISTINCT ON (i.p) i.v
+  FROM (VALUES (1, CAST(0.0 AS DOUBLE), 1), (1, CAST(-0.0 AS DOUBLE), 2)) i(k, p, v)
+  WHERE o.k = i.k
+  ORDER BY i.p, i.v
+) s;
+----
+1 2
+
 statement ok
 RESET datafusion.optimizer.enable_top_down_decorrelation;

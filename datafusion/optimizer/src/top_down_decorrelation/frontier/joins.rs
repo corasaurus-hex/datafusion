@@ -2,11 +2,8 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use std::sync::LazyLock;
-
-use datafusion_expr::expr::{Case, WindowFunction};
-use datafusion_expr::row_number::RowNumber;
-use datafusion_expr::{AsOfJoin, AsOfMatch, Window, WindowUDF};
+use datafusion_expr::expr::Case;
+use datafusion_expr::{AsOfJoin, AsOfMatch};
 
 use super::*;
 
@@ -413,7 +410,7 @@ impl Frontier<'_> {
         &mut self,
         input: RewrittenSubtree,
     ) -> Result<(MaterializedCteBuilder, RewrittenSubtree, Column)> {
-        let (numbered, key) = self.number_rows(input.plan)?;
+        let (numbered, key) = self.number_rows(input.plan, vec![], vec![])?;
         let cte = MaterializedCteBuilder::new(self.name(), numbered);
         let plan = Arc::new(LogicalPlan::from(cte.scan()));
         Ok((
@@ -424,21 +421,6 @@ impl Frontier<'_> {
             },
             key,
         ))
-    }
-
-    pub(super) fn number_rows(
-        &mut self,
-        input: Arc<LogicalPlan>,
-    ) -> Result<(LogicalPlan, Column)> {
-        static ROW_NUMBER: LazyLock<Arc<WindowUDF>> =
-            LazyLock::new(|| Arc::new(WindowUDF::from(RowNumber::new())));
-        let name = self.name();
-        let function = WindowFunction::new(Arc::clone(&ROW_NUMBER), vec![]);
-        let numbered = LogicalPlan::Window(Window::try_new(
-            vec![Expr::WindowFunction(Box::new(function)).alias(&name)],
-            input,
-        )?);
-        Ok((numbered, Column::from_name(name)))
     }
 
     fn join_output(

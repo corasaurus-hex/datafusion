@@ -100,7 +100,7 @@ impl Frontier<'_> {
                 },
                 left.schema().fields().len(),
             );
-            self.number_rows(left)?.0
+            self.number_rows(left, vec![], vec![])?.0
         } else {
             Arc::unwrap_or_clone(left)
         };

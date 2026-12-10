@@ -13,8 +13,8 @@ use datafusion_common::{
 use datafusion_expr::expr::BinaryExpr;
 use datafusion_expr::utils::{conjunction, split_conjunction};
 use datafusion_expr::{
-    Distinct, ExprSchemable, Filter, Join, JoinConstraint, Limit, MaterializedCteBuilder,
-    Operator, Projection, Sort, SubqueryAlias, Union, lit,
+    Distinct, ExprSchemable, Filter, Join, JoinConstraint, MaterializedCteBuilder,
+    Operator, Projection, SubqueryAlias, Union, lit,
 };
 
 use super::*;
@@ -23,6 +23,7 @@ pub(super) mod aggregate;
 mod consumers;
 mod equality;
 mod joins;
+pub(super) mod ordered;
 mod sets;
 
 pub(super) fn rewrite(
@@ -36,13 +37,16 @@ pub(super) fn rewrite(
     let plan = Arc::new(plan);
     let mut memory_scans = false;
     let mut admissible = true;
+    let mut ordered_dependency = false;
     let mut join_applies = BTreeSet::new();
     for (id, dep) in index.dependencies.iter().enumerate() {
         let aggregate = !dep.accesses.is_empty() && has_aggregate(&dep.right.plan)?;
         let set = !dep.accesses.is_empty() && sets::has_set(&dep.right.plan)?;
         let join = dep.owner.edge == EvaluationEdge::Pair
             || !dep.accesses.is_empty() && joins::has_join(&dep.right.plan)?;
-        memory_scans |= aggregate || set || join;
+        let ordered = !dep.accesses.is_empty() && ordered::has_ordered(&dep.right.plan)?;
+        memory_scans |= aggregate || set || join || ordered;
+        ordered_dependency |= ordered;
         if join
             && matches!(dep.consumer, Consumer::Apply(_))
             && dep.right.plan.exists(volatile_join_evaluation)?
@@ -50,7 +54,9 @@ pub(super) fn rewrite(
             join_applies.insert(id);
         }
         admissible &= match &dep.consumer {
-            Consumer::Exists { negated } => !negated || aggregate || set || join,
+            Consumer::Exists { negated } => {
+                !negated || aggregate || set || join || ordered
+            }
             Consumer::Single { at_most_one } => {
                 *at_most_one
                     && (dep.owner.edge == EvaluationEdge::Pair
@@ -70,6 +76,7 @@ pub(super) fn rewrite(
         memory_scans,
         fallible_operands: fully_demanded_lateral(&plan),
         join_operand: false,
+        ordered_dependency,
     };
     let admission = if admissible && finite(&plan, true, true, aggregate_admission)? {
         Admission::Bounded
@@ -181,7 +188,8 @@ pub(super) fn total(expr: &Expr, schema: &DFSchema, outer: bool) -> Result<bool>
                     | Operator::IsNotDistinctFrom
             ) && total(left, schema, outer)?
                 && total(right, schema, outer)?
-                && exact_type(&left.get_type(schema)?)
+                && (exact_type(&left.get_type(schema)?)
+                    || left.get_type(schema)? == DataType::Decimal128(20, 0))
                 && left.get_type(schema)? == right.get_type(schema)?
         }
         Expr::IsNull(expr) | Expr::IsNotNull(expr) | Expr::Not(expr) => {
@@ -194,7 +202,8 @@ pub(super) fn total(expr: &Expr, schema: &DFSchema, outer: bool) -> Result<bool>
                 && (&source == target
                     || matches!(cast.expr.as_ref(), Expr::Literal(value, _) if value.cast_to(target).is_ok())
                     || source == DataType::Null
-                    || matches!((&source, target), (DataType::Int32, DataType::Int64))
+                    || matches!((&source, target), (DataType::Int32, DataType::Int64)
+                        | (DataType::UInt64 | DataType::Int64, DataType::Decimal128(20, 0)))
                     // Every timezone-free i64 microsecond or nanosecond timestamp
                     // fits in an i32 count of days.
                     || matches!((&source, target), (
@@ -220,6 +229,7 @@ struct BoundedAdmission {
     memory_scans: bool,
     fallible_operands: bool,
     join_operand: bool,
+    ordered_dependency: bool,
 }
 
 impl BoundedAdmission {
@@ -284,7 +294,10 @@ fn finite(
                     )? {
                         return Ok(false);
                     }
-                } else if !(total(expr, projection.input.schema(), dependencies)?
+                } else if !(outside
+                    && aggregate_admission.ordered_dependency
+                    && independent_expression(expr)?
+                    || total(expr, projection.input.schema(), dependencies)?
                     || aggregate_admission.fallible_operands
                         && aggregate_admission.join_operand
                         && joins::volatile_scalar(
@@ -311,7 +324,8 @@ fn finite(
                             Consumer::Exists { .. } => true,
                             Consumer::Mark(mark) => {
                                 (has_aggregate(&subquery.subquery)?
-                                    || joins::has_join(&subquery.subquery)?)
+                                    || joins::has_join(&subquery.subquery)?
+                                    || ordered::has_ordered(&subquery.subquery)?)
                                     && finite_mark(
                                         &mark,
                                         subquery,
@@ -372,25 +386,62 @@ fn finite(
                 aggregate_admission,
             );
         }
-        LogicalPlan::Limit(_) | LogicalPlan::Sort(_) if outside => {
-            let mut safe = true;
-            let inputs = plan.inputs();
-            plan.apply_expressions(|expr| {
-                safe &= total(expr, inputs[0].schema(), false)?;
-                Ok(TreeNodeRecursion::Continue)
-            })?;
-            if !safe {
-                return Ok(false);
-            }
+        LogicalPlan::Window(window)
+            if ordered::finite_window(
+                window,
+                dependencies,
+                aggregate_admission.fallible_operands,
+            )? => {}
+        LogicalPlan::Distinct(Distinct::On(distinct))
+            if ordered::finite_distinct_on(distinct, dependencies)? => {}
+        LogicalPlan::Limit(limit)
+            if outside || ordered::slice_bounds(limit)?.is_some() =>
+        {
+            return finite(
+                &limit.input,
+                dependencies,
+                outside,
+                aggregate_admission.total(),
+            );
+        }
+        LogicalPlan::Sort(sort)
+            if (outside
+                && aggregate_admission.ordered_dependency
+                && ordered::independent_sort(&sort.expr)?)
+                || ordered::finite_sort(
+                    &sort.expr,
+                    sort.input.schema(),
+                    dependencies,
+                )? =>
+        {
+            let admission = if sort.fetch.is_some() {
+                aggregate_admission.total()
+            } else {
+                aggregate_admission
+            };
+            return finite(&sort.input, dependencies, outside, admission);
         }
         _ => return Ok(false),
     }
+    let outside = outside
+        && matches!(
+            plan,
+            LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_)
+        );
     for input in plan.inputs() {
         if !finite(input, dependencies, outside, aggregate_admission)? {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+// These expressions remain above the rewritten input and are not evaluated
+// while building a binding domain.
+fn independent_expression(expr: &Expr) -> Result<bool> {
+    Ok(!expr.exists(|expr| {
+        Ok(subquery(expr).is_some() || matches!(expr, Expr::OuterReferenceColumn(..)))
+    })?)
 }
 
 fn finite_mark(
@@ -423,13 +474,16 @@ fn finite_mark(
 }
 
 fn fully_demanded_lateral(mut plan: &LogicalPlan) -> bool {
-    while matches!(
-        plan,
-        LogicalPlan::Projection(_) | LogicalPlan::Sort(_) | LogicalPlan::SubqueryAlias(_)
-    ) {
-        plan = plan.inputs()[0];
+    loop {
+        match plan {
+            LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_) => {
+                plan = plan.inputs()[0];
+            }
+            LogicalPlan::Sort(sort) if sort.fetch.is_none() => plan = &sort.input,
+            LogicalPlan::Join(join) => return lateral_subquery(&join.right).is_some(),
+            _ => return false,
+        }
     }
-    matches!(plan, LogicalPlan::Join(join) if lateral_subquery(&join.right).is_some())
 }
 
 fn streaming_equality(plan: &LogicalPlan, index: &BindingIndex) -> Result<Option<Join>> {
@@ -815,14 +869,21 @@ impl<'a> Frontier<'a> {
                     representatives,
                 )
             }
-            LogicalPlan::Limit(Limit { input, .. })
-            | LogicalPlan::Sort(Sort { input, .. }) => {
-                let result = child(self, input, 0)?;
-                let rewritten = plan.with_new_exprs(
-                    plan.expressions(),
-                    vec![Arc::unwrap_or_clone(result.plan)],
-                )?;
-                checked(plan, rewritten, BTreeMap::new())
+            LogicalPlan::Window(window) => {
+                let input = child(self, &window.input, 0)?;
+                self.window(plan, window, operator, input)
+            }
+            LogicalPlan::Distinct(Distinct::On(distinct)) => {
+                let input = child(self, &distinct.input, 0)?;
+                self.distinct_on(plan, distinct, operator, input)
+            }
+            LogicalPlan::Sort(sort) => {
+                let input = child(self, &sort.input, 0)?;
+                self.sort(plan, sort, operator, input)
+            }
+            LogicalPlan::Limit(limit) => {
+                let input = child(self, &limit.input, 0)?;
+                self.slice(plan, limit, input)
             }
             _ => internal_err!("missing admitted top-down decorrelation operator"),
         }

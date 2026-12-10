@@ -7,7 +7,7 @@ use datafusion_common::tree_node::{Transformed, TransformedResult};
 use datafusion_expr::expr::{
     SetQuantifier, SqlExpressionClause, in_subquery_tuple_values,
 };
-use datafusion_expr::{Distinct, Operator, Projection, lit};
+use datafusion_expr::{Distinct, FetchType, Operator, Projection, lit};
 
 use super::*;
 
@@ -120,6 +120,14 @@ fn at_most_one(plan: &LogicalPlan) -> bool {
         LogicalPlan::Filter(filter) => at_most_one(&filter.input),
         LogicalPlan::SubqueryAlias(alias) => at_most_one(&alias.input),
         LogicalPlan::Aggregate(aggregate) => aggregate.group_expr.is_empty(),
+        LogicalPlan::Window(window) => at_most_one(&window.input),
+        LogicalPlan::Sort(sort) => {
+            sort.fetch.is_some_and(|fetch| fetch <= 1) || at_most_one(&sort.input)
+        }
+        LogicalPlan::Limit(limit) => {
+            matches!(limit.get_fetch_type(), Ok(FetchType::Literal(Some(0 | 1))))
+                || at_most_one(&limit.input)
+        }
         _ => false,
     }
 }

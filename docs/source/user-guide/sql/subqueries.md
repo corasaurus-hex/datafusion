@@ -541,6 +541,30 @@ ORDER BY o.id;
 RESET datafusion.optimizer.enable_top_down_decorrelation;
 ```
 
+In supported bounded correlated subqueries, window partitions, `DISTINCT ON`,
+and ordered slices operate on the rows for each outer binding. Window peer
+groups and frames follow the window's own `ORDER BY`. Here `LIMIT 1 OFFSET 1`
+selects the second row for each key. The inner sort puts missing scores last
+and breaks ties by row ID. A key with fewer than two matches keeps its outer
+row with a `NULL` result.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT o.k, s.id
+FROM (VALUES (1), (2), (3)) AS o(k)
+LEFT JOIN LATERAL (
+  SELECT i.id
+  FROM (VALUES (1, 10, 5), (1, 11, 5), (1, 12, NULL), (2, 20, 8)) AS i(k, id, score)
+  WHERE i.k = o.k
+  ORDER BY i.score DESC NULLS LAST, i.id
+  LIMIT 1 OFFSET 1
+) AS s ON TRUE
+ORDER BY o.k;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
 ### Non-correlated subqueries
 
 In a **non-correlated** subquery, the inner query _doesn't_ depend on the outer

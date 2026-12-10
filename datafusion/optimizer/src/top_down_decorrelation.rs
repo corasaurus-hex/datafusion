@@ -56,7 +56,8 @@ impl AnalyzerRule for ObserveBindings {
     }
 
     fn analyze(&self, plan: LogicalPlan, config: &ConfigOptions) -> Result<LogicalPlan> {
-        let pruned = consumer::prune_unused_exists_payloads(plan.clone())?;
+        let pruned = frontier::ordered::prune_zero_fetches(plan.clone())?;
+        let pruned = consumer::prune_unused_exists_payloads(pruned)?;
         let analysis = BindingIndex::build_with_sql(&pruned, &plan)?;
         log::debug!("{analysis:?}");
         let time_zone = config.execution.time_zone.as_ref().map(|tz| tz.as_str());
@@ -609,28 +610,37 @@ fn resolve(
         ))
     };
     if let Some(reference) = annotated {
+        // SQL can merge inherited bindings into the same lateral query frame.
+        // The source identifies its provider, and repeated scans with the same
+        // qualified source follow the binder's nearest-frame shadowing rule.
+        for scope in scopes.iter().rev() {
+            let mut fields =
+                scope
+                    .inputs()
+                    .fields()
+                    .filter(|(_, (relation, candidate))| {
+                        matches_name(*relation, candidate)
+                            && Arc::ptr_eq(candidate, &reference.source)
+                    });
+            if let Some((slot, (_, candidate))) = fields.next() {
+                if fields.next().is_some() {
+                    return Err(ambiguous());
+                }
+                return select(scope, slot, candidate);
+            }
+        }
+
         let scope = scopes
             .iter()
             .rev()
             .nth(reference.levels_out - 1)
             .ok_or_else(missing)?;
-        let fields = || {
-            scope
-                .inputs()
-                .fields()
-                .filter(|(_, (relation, candidate))| matches_name(*relation, candidate))
-        };
-        // The binder's column ordinal is valid when the evaluation input is
-        // unchanged. When rebasing reordered it, prefer the original provider
-        // field and otherwise require a unique matching name in that frame.
-        if let Some((slot, (_, candidate))) = fields().find(|(slot, (_, candidate))| {
-            *slot == reference.slot && Arc::ptr_eq(candidate, &reference.source)
-        }) {
-            return select(scope, slot, candidate);
-        }
-        let mut matches = fields();
-        let (slot, (_, candidate)) = matches.next().ok_or_else(missing)?;
-        if matches.next().is_some() {
+        let mut fields = scope
+            .inputs()
+            .fields()
+            .filter(|(_, (relation, candidate))| matches_name(*relation, candidate));
+        let (slot, (_, candidate)) = fields.next().ok_or_else(missing)?;
+        if fields.next().is_some() {
             return Err(ambiguous());
         }
         return select(scope, slot, candidate);

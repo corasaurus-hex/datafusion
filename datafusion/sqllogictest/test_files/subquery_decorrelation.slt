@@ -130,8 +130,25 @@ RESET datafusion.optimizer.enable_top_down_decorrelation;
 # 2 2
 # 3 3
 # 4 4
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query error Physical plan does not support logical expression ScalarSubquery
 SELECT t1.t1_int, (SELECT t1.t1_int FROM t2 LIMIT 1) AS c FROM t1;
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query II rowsort
+SELECT t1.t1_int, (SELECT t1.t1_int FROM t2 LIMIT 1) AS c FROM t1;
+----
+1 1
+2 2
+3 3
+4 4
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 # greater_than_all_over_expression_with_outer_column
 # Expected result: no rows
@@ -224,8 +241,24 @@ INSERT INTO orders VALUES (1),(2),(3);
 # 1 20
 # 2 40
 # 3 NULL
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query error Physical plan does not support logical expression ScalarSubquery
 SELECT o.id, (SELECT i.total FROM invoices i WHERE i.order_id = o.id ORDER BY i.id DESC LIMIT 1) AS last_total FROM orders o ORDER BY o.id;
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query II rowsort
+SELECT o.id, (SELECT i.total FROM invoices i WHERE i.order_id = o.id ORDER BY i.id DESC LIMIT 1) AS last_total FROM orders o ORDER BY o.id;
+----
+1 20
+2 40
+3 NULL
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 statement ok
 DROP TABLE invoices;
@@ -597,13 +630,25 @@ statement ok
 CREATE TABLE i(id INT, y INT) AS VALUES (1, 1), (2, 2);
 
 # in_with_window_and_repeated_in_predicate
-# Expected result:
-# 1
-# 2
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query I
 SELECT o.k FROM o WHERE o.k IN (SELECT i.y FROM i WHERE i.y = o.k QUALIFY row_number() OVER (ORDER BY i.id) = 1) ORDER BY o.k;
 ----
 1
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query I
+SELECT o.k FROM o WHERE o.k IN (SELECT i.y FROM i WHERE i.y = o.k QUALIFY row_number() OVER (ORDER BY i.id) = 1) ORDER BY o.k;
+----
+1
+2
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 statement ok
 DROP TABLE o;
@@ -787,8 +832,21 @@ CREATE TABLE b(k INT, v INT) AS VALUES (1, 100), (1, 200), (2, 300);
 
 # exists_with_limit_below_having
 # Expected result: no rows
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query error Physical plan does not support logical expression Exists
 SELECT a.k FROM a WHERE EXISTS (SELECT 1 FROM (SELECT b.k, b.v FROM b WHERE b.k = a.k LIMIT 1) sub HAVING COUNT(*) > 1) ORDER BY 1;
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query I rowsort
+SELECT a.k FROM a WHERE EXISTS (SELECT 1 FROM (SELECT b.k, b.v FROM b WHERE b.k = a.k LIMIT 1) sub HAVING COUNT(*) > 1) ORDER BY 1;
+----
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 statement ok
 DROP TABLE a;
@@ -1525,6 +1583,9 @@ RESET datafusion.optimizer.enable_top_down_decorrelation;
 # 2 2
 # 2 NULL
 # 3 1
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query error Physical plan does not support logical expression Exists
 SELECT t1.a, t1.b FROM t1 WHERE EXISTS (SELECT t2.a FROM t2 WHERE t2.a = t1.a ORDER BY 1);
 
@@ -1554,6 +1615,46 @@ SELECT t1.a, t1.b FROM t1 WHERE t1.b IN (SELECT t2.b FROM t2 WHERE t2.a = t1.a O
 # 3 1 NULL
 query error Physical plan does not support logical expression OuterReferenceColumn
 SELECT t1.a, t1.b, s.x FROM t1 CROSS JOIN LATERAL (SELECT t2.b AS x FROM t2 WHERE t2.a = t1.a ORDER BY t2.b NULLS LAST LIMIT 1) s;
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE EXISTS (SELECT t2.a FROM t2 WHERE t2.a = t1.a ORDER BY 1);
+----
+1 1
+1 1
+1 2
+2 2
+2 NULL
+3 1
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE t1.b IN (SELECT t2.b FROM t2 WHERE t2.a = t1.a ORDER BY 1);
+----
+1 1
+1 1
+2 2
+
+query II rowsort
+SELECT t1.a, t1.b FROM t1 WHERE t1.b IN (SELECT t2.b FROM t2 WHERE t2.a = t1.a ORDER BY t2.b NULLS LAST LIMIT 1);
+----
+1 1
+1 1
+2 2
+
+query III rowsort
+SELECT t1.a, t1.b, s.x FROM t1 CROSS JOIN LATERAL (SELECT t2.b AS x FROM t2 WHERE t2.a = t1.a ORDER BY t2.b NULLS LAST LIMIT 1) s;
+----
+1 1 1
+1 1 1
+1 2 1
+2 2 2
+2 NULL 2
+3 1 NULL
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 # left_lateral_count_with_correlated_inequality
 # Expected result:
