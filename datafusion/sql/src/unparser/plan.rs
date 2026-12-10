@@ -35,14 +35,21 @@ use datafusion_common::{
     tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion},
     utils::combine_limit,
 };
-use datafusion_expr::expr::{OUTER_REFERENCE_COLUMN_PREFIX, UNNEST_COLUMN_PREFIX};
+use datafusion_expr::expr::{
+    OUTER_REFERENCE_COLUMN_PREFIX, SqlOuterReference, UNNEST_COLUMN_PREFIX,
+};
+use datafusion_expr::set_operation::{SetOperation, SetOperationKind};
 use datafusion_expr::{
     Aggregate, AsOfJoin, BinaryExpr, Distinct, Expr, FetchType, JoinConstraint, JoinType,
     LogicalPlan, LogicalPlanBuilder, Operator, Projection, SkipType, Sort, SortExpr,
     TableScan, Unnest, UserDefinedLogicalNode, Window, expr::Alias,
 };
 use sqlparser::ast::{self, Ident, OrderByKind, SetExpr, TableAliasColumnDef};
-use std::{collections::HashSet, sync::Arc, vec};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    vec,
+};
 
 /// Convert a DataFusion [`LogicalPlan`] to [`ast::Statement`]
 ///
@@ -158,8 +165,88 @@ struct DerivedInputScope<'a> {
     schema: &'a DFSchema,
 }
 
+#[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+fn check_outer_references(
+    plan: &LogicalPlan,
+    scopes: &mut Vec<Arc<DFSchema>>,
+    annotations: &HashMap<usize, SqlOuterReference>,
+) -> Result<()> {
+    plan.apply(|node| {
+        let inputs = node.inputs();
+        let input_schema = match node {
+            LogicalPlan::Join(_) | LogicalPlan::AsOfJoin(_) => node.schema(),
+            _ => inputs.first().map_or_else(|| node.schema(), |input| input.schema()),
+        };
+        node.apply_expressions(|expr| {
+            expr.apply(|expr| {
+                let Expr::OuterReferenceColumn(field, column) = expr else {
+                    return Ok(TreeNodeRecursion::Continue);
+                };
+                if input_schema.maybe_index_of_column(column).is_some() {
+                    return not_impl_err!(
+                        "SQL cannot represent outer reference '{column}' shadowed by a local field"
+                    );
+                }
+                let mut matches = scopes.iter().rev().enumerate().filter_map(|(index, scope)| {
+                    let slot = scope.maybe_index_of_column(column)?;
+                    Some((index + 1, scope.qualified_field(slot).1))
+                });
+                let Some((nearest, source)) = matches.next() else {
+                    return Ok(TreeNodeRecursion::Continue);
+                };
+                if matches.next().is_some() {
+                    let matches_binding = annotations.get(&Arc::as_ptr(field).addr())
+                        .map_or_else(
+                            || Arc::ptr_eq(field, source),
+                            |binding| nearest == binding.levels_out && Arc::ptr_eq(&binding.source, source),
+                        );
+                    if !matches_binding {
+                        return not_impl_err!(
+                            "SQL cannot represent outer reference '{column}' shadowed by an enclosing field"
+                        );
+                    }
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })?;
+        scopes.push(Arc::clone(input_schema));
+        let result = node.apply_subqueries(|query| {
+            check_outer_references(query, scopes, annotations)?;
+            Ok(TreeNodeRecursion::Continue)
+        });
+        scopes.pop();
+        result?;
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(())
+}
+
 impl Unparser<'_> {
     pub fn plan_to_sql(&self, plan: &LogicalPlan) -> Result<ast::Statement> {
+        let mut scalar_occurrences = HashSet::new();
+        let mut outer_annotations = HashMap::new();
+        plan.apply_with_subqueries(|node| {
+            if let LogicalPlan::Projection(projection) = node
+                && let Some(bindings) = projection.sql_bindings()
+            {
+                for binding in &bindings.references {
+                    outer_annotations.insert(Arc::as_ptr(&binding.reference).addr(), binding.clone());
+                }
+            }
+            if let LogicalPlan::SubqueryAlias(alias) = node
+                && let Some(id) = alias.scalar_occurrence()
+                && !scalar_occurrences.insert(id)
+            {
+                return not_impl_err!("SQL cannot represent a reused scalar occurrence");
+            }
+            if let LogicalPlan::Extension(extension) = node
+                && extension.node.as_any().is::<datafusion_expr::table_function_expansion::TableFunctionExpansion>()
+            {
+                return not_impl_err!("SQL cannot represent row-dependent table-function expansion");
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        check_outer_references(plan, &mut Vec::new(), &outer_annotations)?;
         let mut plan = normalize_union_schema(plan)?;
         if !self.dialect.supports_qualify() {
             plan = rewrite_qualify(plan)?;
@@ -184,8 +271,12 @@ impl Unparser<'_> {
             | LogicalPlan::Values(_)
             | LogicalPlan::Distinct(_) => self.select_to_sql_statement(&plan),
             LogicalPlan::Dml(_) => self.dml_to_sql(&plan),
-            LogicalPlan::Extension(extension) => {
-                self.extension_to_statement(extension.node.as_ref())
+            LogicalPlan::Extension(ref extension) => {
+                if extension.node.as_any().is::<SetOperation>() {
+                    self.select_to_sql_statement(&plan)
+                } else {
+                    self.extension_to_statement(extension.node.as_ref())
+                }
             }
             LogicalPlan::Explain(_)
             | LogicalPlan::Analyze(_)
@@ -1868,6 +1959,46 @@ impl Unparser<'_> {
                 Ok(())
             }
             LogicalPlan::Extension(extension) => {
+                if let Some(set) = extension.node.as_any().downcast_ref::<SetOperation>()
+                {
+                    let op = match set.kind() {
+                        SetOperationKind::ExceptAll => ast::SetOperator::Except,
+                        SetOperationKind::IntersectAll => ast::SetOperator::Intersect,
+                        SetOperationKind::IntersectAllWithRequiredFields => {
+                            return not_impl_err!(
+                                "SQL cannot represent this INTERSECT ALL output nullability"
+                            );
+                        }
+                    };
+                    if select.already_projected() || query.is_none() {
+                        return self.derive_with_dialect_alias(
+                            "derived_set",
+                            plan,
+                            relation,
+                            false,
+                            vec![],
+                        );
+                    }
+                    let render_input = |input| {
+                        let ast::Statement::Query(query) =
+                            self.select_to_sql_statement(input)?
+                        else {
+                            return internal_err!(
+                                "Expected a query as a set-operation input"
+                            );
+                        };
+                        Ok(Box::new(SetExpr::Query(query)))
+                    };
+                    let (left, right) = set.sides();
+                    let body = SetExpr::SetOperation {
+                        op,
+                        set_quantifier: ast::SetQuantifier::All,
+                        left: render_input(left)?,
+                        right: render_input(right)?,
+                    };
+                    query.as_mut().unwrap().body(Box::new(body));
+                    return Ok(());
+                }
                 let mut query = query.as_mut();
                 self.extension_to_sql(
                     extension.node.as_ref(),

@@ -47,6 +47,7 @@ use datafusion_datasource_json::file_format::{
 use datafusion_datasource_parquet::file_format::{ParquetFormat, ParquetFormatFactory};
 use datafusion_expr::dml::InsertOp;
 use datafusion_expr::set_operation::{SetOperation, SetOperationKind};
+use datafusion_expr::table_function_expansion::TableFunctionExpansion;
 use datafusion_expr::{
     AggregateUDF, DmlStatement, FetchType, HigherOrderUDF, MaterializedCte,
     MaterializedCtePlan, MaterializedCteScan, Operator, RangePartitioning,
@@ -61,6 +62,9 @@ use datafusion_expr::{
         Extension, Filter, Join, Prepare, Projection, Repartition, Sort, SubqueryAlias,
         TableScan, TableScanBuilder, Values, Window,
     },
+};
+use datafusion_functions_table::table_function_expansion::proto::{
+    decode_options, encode_options, validate_schema,
 };
 use datafusion_proto_common::protobuf_common;
 
@@ -1307,6 +1311,48 @@ impl AsLogicalPlan for LogicalPlanNode {
                     .try_into_logical_plan(ctx, extension_codec)?;
                 SetOperation::plan(left, right, kind)
             }
+            LogicalPlanType::TableFunctionExpansion(expansion) => {
+                let protobuf::TableFunctionExpansionNode {
+                    input,
+                    schema,
+                    options,
+                    arguments,
+                    filter,
+                } = expansion.as_ref();
+                let (kind, ordinality, preserve_empty) =
+                    decode_options(options.as_ref())?;
+                let input = input
+                    .as_deref()
+                    .ok_or_else(|| {
+                        proto_error("TableFunctionExpansion was missing its input")
+                    })?
+                    .try_into_logical_plan(ctx, extension_codec)?;
+                let schema: DFSchema = convert_required!(schema)?;
+                validate_schema(
+                    kind,
+                    ordinality,
+                    preserve_empty,
+                    arguments.len(),
+                    input.schema().as_arrow(),
+                    schema.as_arrow(),
+                )?;
+                let args = arguments
+                    .iter()
+                    .map(|expr| from_proto::parse_expr(expr, ctx, extension_codec))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                let filter = filter
+                    .as_ref()
+                    .map(|expr| from_proto::parse_expr(expr, ctx, extension_codec))
+                    .transpose()?;
+                TableFunctionExpansion::try_from_encoded(
+                    kind,
+                    Arc::new(input),
+                    args,
+                    (ordinality, preserve_empty),
+                    filter,
+                    Arc::new(schema),
+                )
+            }
             LogicalPlanType::Extension(LogicalExtensionNode { node, inputs }) => {
                 let input_plans: Vec<LogicalPlan> = inputs
                     .iter()
@@ -2402,6 +2448,34 @@ impl AsLogicalPlan for LogicalPlanNode {
                 })
             }
             LogicalPlan::Extension(extension) => {
+                if let Some(expansion) =
+                    extension.node.as_any().downcast_ref::<TableFunctionExpansion>()
+                {
+                    if expansion.args().iter().chain(expansion.filter()).any(Expr::contains_outer) {
+                        return not_impl_err!(
+                            "Native protobuf cannot encode an unresolved lexical binding in a raw table-function expansion"
+                        );
+                    }
+                    let input = Self::try_from_logical_plan(extension.node.inputs()[0], extension_codec)?;
+                    let arguments = expansion.args().iter()
+                        .map(|expr| serialize_expr(expr, extension_codec))
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    let filter = expansion.filter()
+                        .map(|expr| serialize_expr(expr, extension_codec)).transpose()?;
+                    return Ok(LogicalPlanNode {
+                        logical_plan_type: Some(LogicalPlanType::TableFunctionExpansion(
+                            Box::new(protobuf::TableFunctionExpansionNode {
+                                input: Some(Box::new(input)),
+                                schema: Some(extension.node.schema().as_ref().try_into()?),
+                                options: Some(encode_options(
+                                    expansion.kind(), expansion.ordinality(), expansion.preserve_empty(),
+                                )),
+                                arguments,
+                                filter: filter.map(Box::new),
+                            }),
+                        )),
+                    });
+                }
                 if let Some(set) = extension.node.as_any().downcast_ref::<SetOperation>() {
                     use protobuf::set_operation_node::Kind;
                     let kind = match set.kind() {

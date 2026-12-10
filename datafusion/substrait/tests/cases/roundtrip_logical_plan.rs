@@ -1184,6 +1184,277 @@ fn outer_references(plan: &Plan) -> Vec<(u32, u32)> {
 }
 
 #[tokio::test]
+async fn roundtrip_nullable_correlated_not_in() -> Result<()> {
+    let config = SessionConfig::new()
+        .set_bool("datafusion.optimizer.enable_top_down_decorrelation", true);
+    let sender = SessionContext::new_with_config(config.clone());
+    let receiver = SessionContext::new_with_config(config);
+    let raw = sender
+        .sql(
+            "SELECT o.id, o.k NOT IN (
+               SELECT i.v FROM (VALUES (1,2), (1,NULL), (2,2)) i(k,v) WHERE i.k = o.id
+             ) AS result FROM (VALUES (1,2), (1,3), (2,3), (3,NULL)) o(id,k)
+             ORDER BY o.id, o.k",
+        )
+        .await?
+        .into_unoptimized_plan();
+    let wire = to_substrait_plan(&raw, &sender.state())?;
+    let decoded = from_substrait_plan(&receiver.state(), &wire).await?;
+    assert_eq!(raw.schema().as_arrow(), decoded.schema().as_arrow());
+    let rows = receiver
+        .execute_logical_plan(decoded)
+        .await?
+        .collect()
+        .await?;
+    datafusion::assert_batches_eq!(
+        [
+            "+----+--------+",
+            "| id | result |",
+            "+----+--------+",
+            "| 1  | false  |",
+            "| 1  |        |",
+            "| 2  | true   |",
+            "| 3  | true   |",
+            "+----+--------+",
+        ],
+        &rows
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_nested_capture_with_shadow_and_reordered_slots() -> Result<()> {
+    use datafusion::sql::unparser::Unparser;
+    use datafusion::sql::unparser::dialect::{DefaultDialect, MySqlDialect};
+
+    let config = SessionConfig::new()
+        .set_bool("datafusion.optimizer.enable_top_down_decorrelation", true);
+    let sender = SessionContext::new_with_config(config.clone());
+    let receiver = SessionContext::new_with_config(config);
+    let plan = sender
+        .sql(
+            "SELECT t.k, EXISTS (
+            SELECT 1 FROM (SELECT id,k FROM (VALUES (200,2)) p(id,k)) t
+            WHERE EXISTS (SELECT 1 FROM (VALUES (1)) n(v) WHERE n.v = t.k)
+         ) AS seen FROM (SELECT k,id FROM (VALUES (100,1)) p(id,k)) t",
+        )
+        .await?
+        .into_unoptimized_plan();
+    let LogicalPlan::Projection(projection) = &plan else {
+        panic!("expected projection: {plan}");
+    };
+    let outer_field = Arc::clone(projection.input.schema().qualified_field(0).1);
+    let before = to_substrait_plan(&plan, &sender.state())?;
+    assert_eq!(outer_references(&before), vec![(1, 1)]);
+    let decoded = from_substrait_plan(&receiver.state(), &before).await?;
+    let rows = receiver
+        .execute_logical_plan(decoded)
+        .await?
+        .collect()
+        .await?;
+    datafusion::assert_batches_eq!(
+        [
+            "+---+-------+",
+            "| k | seen  |",
+            "+---+-------+",
+            "| 1 | false |",
+            "+---+-------+"
+        ],
+        &rows
+    );
+
+    // A bound plan can still refer to the outer instance after aliases are
+    // introduced or reused by a plan transformation. SQL cannot spell this
+    // capture under the now-shadowed name, but the wire has an ordinal.
+    let plan = plan
+        .transform_up_with_subqueries(|node| {
+            let LogicalPlan::Projection(projection) = node else {
+                return Ok(Transformed::no(node));
+            };
+            let Some(bindings) = projection.sql_bindings() else {
+                return Ok(Transformed::no(LogicalPlan::Projection(projection)));
+            };
+            if bindings.references.is_empty() {
+                return Ok(Transformed::no(LogicalPlan::Projection(projection)));
+            }
+            let mut bindings = bindings.as_ref().clone();
+            assert_eq!(bindings.references.len(), 1);
+            let reference = &mut bindings.references[0];
+            reference.source = Arc::clone(&outer_field);
+            reference.slot = 0;
+            reference.levels_out = 2;
+            let mut projection =
+                datafusion::logical_expr::Projection::try_new_with_schema(
+                    projection.expr,
+                    projection.input,
+                    projection.schema,
+                )?;
+            projection.set_sql_bindings(bindings);
+            Ok(Transformed::yes(LogicalPlan::Projection(projection)))
+        })?
+        .data;
+
+    let wire = to_substrait_plan(&plan, &sender.state())?;
+    assert_eq!(outer_references(&wire), vec![(2, 0)]);
+    let legacy = SessionContext::new_with_config(
+        SessionConfig::new()
+            .set_bool("datafusion.optimizer.enable_top_down_decorrelation", false),
+    );
+    let err = from_substrait_plan(&legacy.state(), &wire)
+        .await
+        .unwrap_err();
+    datafusion::common::assert_contains!(
+        err.to_string(),
+        "shadowed field requires scope-preserving decorrelation"
+    );
+    let decoded = from_substrait_plan(&receiver.state(), &wire).await?;
+    assert_eq!(plan.schema().as_arrow(), decoded.schema().as_arrow());
+    let rows = receiver
+        .execute_logical_plan(decoded)
+        .await?
+        .collect()
+        .await?;
+    datafusion::assert_batches_eq!(
+        [
+            "+---+------+",
+            "| k | seen |",
+            "+---+------+",
+            "| 1 | true |",
+            "+---+------+"
+        ],
+        &rows
+    );
+
+    for unparser in [
+        Unparser::new(&DefaultDialect {}),
+        Unparser::new(&MySqlDialect {}),
+    ] {
+        let err = unparser.plan_to_sql(&plan).unwrap_err();
+        datafusion::common::assert_contains!(
+            err.to_string(),
+            "shadowed by an enclosing field"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_named_ancestor_capture_keeps_its_binding() -> Result<()> {
+    async fn session() -> Result<SessionContext> {
+        let ctx = SessionContext::new_with_config(
+            SessionConfig::new()
+                .set_bool("datafusion.optimizer.enable_top_down_decorrelation", true),
+        );
+        ctx.sql(
+            "CREATE TABLE wire_outer AS SELECT *
+             FROM (VALUES (1,1,true), (2,2,false), (3,7,true), (4,NULL,true)) p(id,k,requested)",
+        ).await?;
+        Ok(ctx)
+    }
+
+    let sender = session().await?;
+    let receiver = session().await?;
+    let frame = sender
+        .sql(
+            "SELECT o.id, EXISTS (
+            SELECT 1 FROM wire_outer m WHERE m.id < 3 AND EXISTS (
+                SELECT 1 FROM wire_outer n WHERE n.k = m.k AND n.id = o.id
+            )
+         ) AS found FROM (SELECT k,id FROM wire_outer) o ORDER BY o.id",
+        )
+        .await?;
+    let expected = [
+        "+----+-------+",
+        "| id | found |",
+        "+----+-------+",
+        "| 1  | true  |",
+        "| 2  | true  |",
+        "| 3  | false |",
+        "| 4  | false |",
+        "+----+-------+",
+    ];
+    let original = frame.clone().collect().await?;
+    datafusion::assert_batches_eq!(expected, &original);
+    let wire = to_substrait_plan(frame.logical_plan(), &sender.state())?;
+    let decoded = from_substrait_plan(&receiver.state(), &wire).await?;
+    assert_eq!(
+        decoded.schema().as_arrow(),
+        frame.logical_plan().schema().as_arrow()
+    );
+    let rows = receiver
+        .execute_logical_plan(decoded)
+        .await?
+        .collect()
+        .await?;
+    datafusion::assert_batches_eq!(expected, &rows);
+    Ok(())
+}
+
+#[tokio::test]
+async fn required_substrait_scalar_occurrence_fields_are_checked() -> Result<()> {
+    use substrait::proto::expression::{RexType, subquery::SubqueryType};
+
+    let ctx = SessionContext::new_with_config(
+        SessionConfig::new()
+            .set_bool("datafusion.optimizer.enable_top_down_decorrelation", true),
+    );
+    let plan = ctx
+        .sql("SELECT (SELECT random()) AS v")
+        .await?
+        .into_unoptimized_plan();
+    let wire = to_substrait_plan(&plan, &ctx.state())?;
+    for (field, message) in [
+        ("id", "Missing scalar occurrence ID"),
+        ("alias", "Missing scalar occurrence alias"),
+        ("input", "Missing scalar occurrence input"),
+        ("required", "required Substrait plan enhancement"),
+    ] {
+        let mut malformed = wire.clone();
+        let Some(plan_rel::RelType::Root(root)) = &mut malformed.relations[0].rel_type
+        else {
+            panic!("expected root")
+        };
+        let Some(RelType::Project(project)) = &mut root.input.as_mut().unwrap().rel_type
+        else {
+            panic!("expected project")
+        };
+        let Some(RexType::Subquery(query)) = &mut project.expressions[0].rex_type else {
+            panic!("expected scalar expression")
+        };
+        let Some(SubqueryType::Scalar(scalar)) = &mut query.subquery_type else {
+            panic!("expected scalar")
+        };
+        let Some(RelType::ExtensionSingle(extension)) =
+            &mut scalar.input.as_mut().unwrap().rel_type
+        else {
+            panic!("expected occurrence extension")
+        };
+        match field {
+            "id" => extension.detail.as_mut().unwrap().value = vec![0x12, 1, b'a'].into(),
+            "alias" => extension.detail.as_mut().unwrap().value = vec![8, 1].into(),
+            "input" => extension.input = None,
+            "required" => {
+                let mut enhancement = extension.detail.clone().unwrap();
+                enhancement.type_url =
+                    "type.googleapis.com/datafusion.substrait.future.Required".into();
+                malformed.advanced_extensions =
+                    Some(substrait::proto::extensions::AdvancedExtension {
+                        enhancement: Some(enhancement),
+                        ..Default::default()
+                    });
+            }
+            _ => unreachable!(),
+        }
+        let err = from_substrait_plan(&ctx.state(), &malformed)
+            .await
+            .unwrap_err();
+        datafusion::common::assert_contains!(err.to_string(), message);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn roundtrip_correlated_exists() -> Result<()> {
     let ctx = create_context().await?;
     let plan = ctx

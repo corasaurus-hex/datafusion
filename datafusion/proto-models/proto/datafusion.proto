@@ -54,6 +54,7 @@ message LogicalPlanNode {
     MaterializedCteScanNode materialized_cte_scan = 37;
     ScalarOccurrenceNode scalar_occurrence = 38;
     SetOperationNode set_operation = 39;
+    TableFunctionExpansionNode table_function_expansion = 40;
   }
 }
 
@@ -68,6 +69,27 @@ message SetOperationNode {
   LogicalPlanNode left = 1;
   LogicalPlanNode right = 2;
   Kind kind = 3;
+}
+
+message TableFunctionExpansionOptions {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    GENERATE_SERIES = 1;
+    RANGE = 2;
+    UNNEST = 3;
+  }
+
+  Kind kind = 1;
+  optional bool ordinality = 2;
+  optional bool preserve_empty = 3;
+}
+
+message TableFunctionExpansionNode {
+  LogicalPlanNode input = 1;
+  datafusion_common.DfSchema schema = 2;
+  TableFunctionExpansionOptions options = 3;
+  repeated LogicalExprNode arguments = 4;
+  LogicalExprNode filter = 5;
 }
 
 message LogicalExtensionNode {
@@ -947,7 +969,23 @@ message PhysicalPlanNode {
     MaterializedCteExecNode materialized_cte = 44;
     MaterializedCteScanExecNode materialized_cte_scan = 45;
     ScalarDemandExecNode scalar_demand = 46;
+    TableFunctionExpansionExecNode table_function_expansion = 47;
   }
+}
+
+message TableFunctionExpansionExecNode {
+  message Projection {
+    repeated uint64 indices = 1;
+    datafusion_common.Schema schema = 2;
+  }
+
+  PhysicalPlanNode input = 1;
+  datafusion_common.Schema schema = 2;
+  TableFunctionExpansionOptions options = 3;
+  repeated PhysicalExprNode arguments = 4;
+  PhysicalExprNode filter = 5;
+  Projection projection = 6;
+  optional uint64 fetch = 7;
 }
 
 message PartitionColumn {

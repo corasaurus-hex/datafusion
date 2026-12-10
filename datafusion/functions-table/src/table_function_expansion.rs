@@ -4,6 +4,7 @@
 
 use std::{fmt, sync::Arc};
 
+use crate::generate_series::GenerateSeriesTable;
 use arrow::array::{
     Array, ArrayRef, AsArray, FixedSizeListArray, Int64Array, LargeListArray,
     LargeListViewArray, ListArray, ListViewArray, RecordBatch, RecordBatchOptions,
@@ -17,7 +18,6 @@ use datafusion_execution::TaskContext;
 use datafusion_expr::table_function_expansion::{
     TableFunctionExpansion, TableFunctionKind,
 };
-use datafusion_functions_table::generate_series::GenerateSeriesTable;
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
 use datafusion_physical_plan::execution_plan::{
@@ -33,8 +33,18 @@ use datafusion_physical_plan::{
 use futures::TryStreamExt;
 use parking_lot::RwLock;
 
+#[cfg(feature = "proto")]
+pub mod proto;
+
+/// Physical executor for row-dependent native table functions.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
 #[derive(Debug, Clone)]
-pub(super) struct TableFunctionExpansionExec {
+pub struct TableFunctionExpansionExec {
     input: Arc<dyn ExecutionPlan>,
     kind: TableFunctionKind,
     args: Vec<Arc<dyn PhysicalExpr>>,
@@ -48,7 +58,9 @@ pub(super) struct TableFunctionExpansionExec {
 }
 
 impl TableFunctionExpansionExec {
-    pub(super) fn new(
+    /// Create an expansion from its planned argument and filter expressions.
+    #[doc(hidden)]
+    pub fn new(
         logical: &TableFunctionExpansion,
         input: Arc<dyn ExecutionPlan>,
         schema: SchemaRef,
@@ -116,6 +128,14 @@ impl ExecutionPlan for TableFunctionExpansionExec {
             input,
             ..self.as_ref().clone()
         }))
+    }
+
+    #[cfg(feature = "proto")]
+    fn try_to_proto(
+        &self,
+        ctx: &datafusion_physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<datafusion_proto_models::protobuf::PhysicalPlanNode>> {
+        Ok(Some(self.to_proto(ctx)?))
     }
 
     fn apply_expressions(

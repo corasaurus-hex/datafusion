@@ -105,10 +105,9 @@ use datafusion_physical_plan::operator_statistics::StatisticsRegistry;
 use datafusion_physical_plan::placeholder_row::PlaceholderRowExec;
 use datafusion_physical_plan::recursive_query::RecursiveQueryExec;
 pub(crate) mod demand;
-mod table_function_expansion;
 use datafusion_expr::table_function_expansion::TableFunctionExpansion;
+use datafusion_functions_table::table_function_expansion::TableFunctionExpansionExec;
 use demand::{PrefixSubquery, PrefixSubqueryExec, ScalarCaptureExec};
-use table_function_expansion::TableFunctionExpansionExec;
 
 use datafusion_physical_plan::scalar_subquery::{
     ScalarSubqueryExec, ScalarSubqueryLink, schedule_scalar_demands,

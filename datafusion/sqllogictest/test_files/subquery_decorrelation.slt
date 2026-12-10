@@ -29,8 +29,24 @@ CREATE TABLE t3(t3_id INT PRIMARY KEY, t3_name TEXT, t3_int INT) AS VALUES
 # 11
 # 22
 # 44
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query error Schema error: No field named t1\.t1_id
 SELECT t1.t1_id FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.t2_id = t1.t1_id AND EXISTS (SELECT 1 FROM t3 WHERE t3.t3_id > t1.t1_id));
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query I rowsort
+SELECT t1.t1_id FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.t2_id = t1.t1_id AND EXISTS (SELECT 1 FROM t3 WHERE t3.t3_id > t1.t1_id));
+----
+11
+22
+44
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 # exists_depth_2_correlation_one_level_each
 query I rowsort
@@ -390,8 +406,22 @@ INSERT INTO t2 VALUES (1);
 # exists_grandparent_reference_at_deepest_level
 # Expected result:
 # 1
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query error Schema error: No field named t0\.g
 SELECT g FROM t0 WHERE EXISTS (SELECT 1 FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.c = t0.g)) ORDER BY g;
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query I
+SELECT g FROM t0 WHERE EXISTS (SELECT 1 FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.c = t0.g)) ORDER BY g;
+----
+1
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 statement ok
 DROP TABLE t0;

@@ -94,6 +94,45 @@ impl TableFunctionExpansion {
         .into_plan()
     }
 
+    /// Reconstruct an expansion whose input and arguments already share a scope.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn try_from_encoded(
+        kind: TableFunctionKind,
+        input: Arc<LogicalPlan>,
+        args: Vec<Expr>,
+        options: (bool, bool),
+        filter: Option<Expr>,
+        schema: DFSchemaRef,
+    ) -> Result<LogicalPlan> {
+        use crate::ExprSchemable;
+        for arg in &args {
+            arg.get_type(input.schema())?;
+        }
+        if let Some(predicate) = &filter
+            && predicate.get_type(&schema)? != DataType::Boolean
+        {
+            return datafusion_common::plan_err!(
+                "TableFunctionExpansion filter must be Boolean"
+            );
+        }
+        let (ordinality, preserve_empty) = options;
+        Ok(Self {
+            kind,
+            input,
+            args,
+            ordinality,
+            filter,
+            preserve_empty,
+            schema,
+        }
+        .into_plan())
+    }
+
     fn into_plan(self) -> LogicalPlan {
         LogicalPlan::Extension(Extension {
             node: Arc::new(self),

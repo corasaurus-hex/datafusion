@@ -36,10 +36,16 @@ pub(super) fn rewrite(
         if !index.volatile_ctes.is_empty() {
             return sharing::unsupported_cte();
         }
+        if index.shadowed_capture {
+            return unsupported_shadowed_capture();
+        }
         return sharing::inline_correlated_ctes(plan);
     }
     let plan = Arc::new(plan);
-    let mut memory_scans = false;
+    // A legacy name lookup can cross scopes even for an otherwise simple
+    // EXISTS. A bounded memory scan supplies the same finite input proof
+    // used by the aggregate, set and join paths.
+    let mut memory_scans = index.ancestor_capture;
     let mut admissible = true;
     let mut ordered_dependency = false;
     let mut shared_dependency = false;
@@ -148,6 +154,9 @@ pub(super) fn rewrite(
                 })
                 .data()?,
         ),
+        Admission::Original if index.shadowed_capture => {
+            return unsupported_shadowed_capture();
+        }
         Admission::Original if !cte_applies.is_empty() => {
             return sharing::unsupported_cte();
         }
@@ -170,6 +179,12 @@ pub(super) fn rewrite(
         BTreeMap::new(),
     )?;
     Ok(Arc::unwrap_or_clone(result))
+}
+
+fn unsupported_shadowed_capture<T>() -> Result<T> {
+    datafusion_common::not_impl_err!(
+        "No scope-preserving plan for a shadowed outer reference"
+    )
 }
 
 enum Admission {

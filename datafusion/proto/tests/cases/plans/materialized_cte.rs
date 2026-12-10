@@ -234,3 +234,146 @@ async fn one_decode_context_rejects_a_second_materialized_cte_with_the_same_id()
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn reads_pinned_apache_materialized_cte_projections() -> Result<()> {
+    use datafusion::logical_expr::{LogicalPlan, MaterializedCtePlan};
+    use datafusion_proto::bytes::logical_plan_from_bytes;
+
+    async fn assert_count(
+        ctx: &SessionContext,
+        count: i64,
+        plan: Arc<dyn ExecutionPlan>,
+    ) -> Result<()> {
+        let batches = collect(plan, ctx.task_ctx()).await?;
+        assert_eq!(
+            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+            1
+        );
+        let batch = batches.iter().find(|batch| batch.num_rows() == 1).unwrap();
+        assert_eq!(
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            count
+        );
+        let schema = batch.schema();
+        let (name, nullable) = if count == 9 {
+            ("total", true)
+        } else {
+            ("n", false)
+        };
+        assert_eq!(
+            schema.field(0),
+            &Field::new(name, DataType::Int64, nullable)
+        );
+        Ok(())
+    }
+
+    macro_rules! check_fixture {
+        ($name:literal, $expected:expr, $projections:expr) => {{
+            let ctx = context();
+            for (stage, bytes) in [
+                (
+                    "raw",
+                    include_bytes!(concat!(
+                        "../../testdata/apache-materialized-cte/",
+                        $name,
+                        "-raw.bin"
+                    ))
+                    .as_slice(),
+                ),
+                (
+                    "optimized",
+                    include_bytes!(concat!(
+                        "../../testdata/apache-materialized-cte/",
+                        $name,
+                        "-optimized.bin"
+                    ))
+                    .as_slice(),
+                ),
+            ] {
+                let decoded = logical_plan_from_bytes(bytes, &ctx.task_ctx())?;
+                if stage == "optimized" {
+                    let mut projections = Vec::new();
+                    decoded.apply_with_subqueries(|node| {
+                        if let LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(
+                            scan,
+                        )) = node
+                        {
+                            projections.push(scan.projection().map(<[usize]>::to_vec));
+                        }
+                        Ok(TreeNodeRecursion::Continue)
+                    })?;
+                    projections.sort();
+                    assert_eq!(projections, $projections);
+                }
+                let physical = ctx
+                    .execute_logical_plan(decoded)
+                    .await?
+                    .create_physical_plan()
+                    .await?;
+                assert_count(&ctx, $expected, physical).await?;
+            }
+            let physical = physical_plan_from_bytes(
+                include_bytes!(concat!(
+                    "../../testdata/apache-materialized-cte/",
+                    $name,
+                    "-physical.bin"
+                )),
+                &ctx.task_ctx(),
+            )?;
+            let mut projections = scan_projections(&physical)?;
+            projections.sort();
+            assert_eq!(projections, $projections);
+            assert_count(&ctx, $expected, physical).await?;
+
+            #[cfg(feature = "json")]
+            {
+                use datafusion_proto::bytes::{
+                    logical_plan_from_json, physical_plan_from_json,
+                };
+                for json in [
+                    include_str!(concat!(
+                        "../../testdata/apache-materialized-cte/",
+                        $name,
+                        "-raw.json"
+                    )),
+                    include_str!(concat!(
+                        "../../testdata/apache-materialized-cte/",
+                        $name,
+                        "-optimized.json"
+                    )),
+                ] {
+                    let decoded = logical_plan_from_json(json, &ctx.task_ctx())?;
+                    let physical = ctx
+                        .execute_logical_plan(decoded)
+                        .await?
+                        .create_physical_plan()
+                        .await?;
+                    assert_count(&ctx, $expected, physical).await?;
+                }
+
+                let physical = physical_plan_from_json(
+                    include_str!(concat!(
+                        "../../testdata/apache-materialized-cte/",
+                        $name,
+                        "-physical.json"
+                    )),
+                    &ctx.task_ctx(),
+                )?;
+                let mut projections = scan_projections(&physical)?;
+                projections.sort();
+                assert_eq!(projections, $projections);
+                assert_count(&ctx, $expected, physical).await?;
+            }
+        }};
+    }
+
+    check_fixture!("two-readers", 9, vec![None, Some(vec![0])]);
+    check_fixture!("empty-projection", 3, vec![Some(vec![])]);
+    Ok(())
+}

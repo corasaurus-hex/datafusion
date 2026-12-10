@@ -22,7 +22,8 @@ pub fn to_substrait_plan(
     // Generate PlanRel(s)
     // Note: Only 1 relation tree is currently supported
 
-    let mut producer: DefaultSubstraitProducer = DefaultSubstraitProducer::new(state);
+    let mut producer = DefaultSubstraitProducer::new(state);
+    producer.index_sql_references(plan)?;
     let plan_rels = vec![PlanRel {
         rel_type: Some(plan_rel::RelType::Root(RelRoot {
             input: Some(*producer.handle_plan(plan)?),

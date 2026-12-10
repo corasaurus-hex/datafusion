@@ -248,6 +248,8 @@ struct BindingIndex {
     references: BTreeMap<OperatorId, HashMap<(*const Field, Column), Binding>>,
     volatile_ctes: BTreeMap<OperatorId, usize>,
     float_captures: Vec<(Binding, Evaluation)>,
+    ancestor_capture: bool,
+    shadowed_capture: bool,
 }
 
 impl std::fmt::Debug for BindingIndex {
@@ -491,6 +493,17 @@ impl BindingIndex {
             let annotated = self.sql_references.get(&Arc::as_ptr(field));
             match resolve(field, column, scopes, annotated) {
                 Ok((dependency, binding)) => {
+                    let mut intervening = scopes
+                        .iter()
+                        .rev()
+                        .take_while(|scope| scope.dependency != dependency)
+                        .peekable();
+                    self.ancestor_capture |= intervening.peek().is_some();
+                    self.shadowed_capture |= intervening.any(|scope| {
+                        scope.inputs().fields().any(|(_, (qualifier, candidate))| {
+                            outer_name_matches(column, qualifier, candidate)
+                        })
+                    });
                     // An ancestor capture makes every intervening scope
                     // dependent, even when it contributes no local values.
                     for scope in scopes.iter().rev() {
@@ -608,18 +621,25 @@ fn lateral_subquery(plan: &LogicalPlan) -> Option<&Subquery> {
     }
 }
 
+fn outer_name_matches(
+    column: &Column,
+    relation: Option<&TableReference>,
+    field: &FieldRef,
+) -> bool {
+    field.name() == &column.name
+        && column.relation.as_ref().is_none_or(|expected| {
+            relation.is_some_and(|relation| expected.resolved_eq(relation))
+        })
+}
+
 fn resolve(
     field: &FieldRef,
     column: &Column,
     scopes: &[Scope],
     annotated: Option<&SqlOuterReference>,
 ) -> Result<(usize, Binding)> {
-    let matches_name = |relation: Option<&TableReference>, candidate: &FieldRef| {
-        candidate.name() == &column.name
-            && column.relation.as_ref().is_none_or(|relation_needed| {
-                relation.is_some_and(|relation| relation_needed.resolved_eq(relation))
-            })
-    };
+    let matches_name =
+        |relation, field: &FieldRef| outer_name_matches(column, relation, field);
     let ambiguous = || {
         schema_datafusion_err!(SchemaError::AmbiguousReference {
             field: Box::new(column.clone())
@@ -647,6 +667,28 @@ fn resolve(
         ))
     };
     if let Some(reference) = annotated {
+        // A wire reference can distinguish two instances of the same named
+        // table even when both expose the same Arrow field pointer.
+        if let Some(scope) = reference
+            .levels_out
+            .checked_sub(1)
+            .and_then(|depth| scopes.iter().rev().nth(depth))
+        {
+            let mut fields =
+                scope
+                    .inputs()
+                    .fields()
+                    .filter(|(_, (relation, candidate))| {
+                        matches_name(*relation, candidate)
+                            && Arc::ptr_eq(candidate, &reference.source)
+                    });
+            if let Some((slot, (_, candidate))) = fields.next() {
+                if fields.next().is_some() {
+                    return Err(ambiguous());
+                }
+                return select(scope, slot, candidate);
+            }
+        }
         // SQL can merge inherited bindings into the same lateral query frame.
         // The source identifies its provider, and repeated scans with the same
         // qualified source follow the binder's nearest-frame shadowing rule.
@@ -670,7 +712,7 @@ fn resolve(
         let scope = scopes
             .iter()
             .rev()
-            .nth(reference.levels_out - 1)
+            .nth(reference.levels_out.checked_sub(1).ok_or_else(missing)?)
             .ok_or_else(missing)?;
         let mut fields = scope
             .inputs()

@@ -23,7 +23,7 @@ use datafusion::common::{
     DFSchema, ScalarValue, TableReference, not_impl_err, substrait_err,
 };
 use datafusion::execution::{FunctionRegistry, SessionState};
-use datafusion::logical_expr::expr::LambdaVariable;
+use datafusion::logical_expr::expr::{LambdaVariable, SqlOuterReference};
 use datafusion::logical_expr::{Expr, Extension, LogicalPlan, SubqueryAlias};
 use prost::Message;
 use std::collections::{HashMap, VecDeque};
@@ -599,6 +599,9 @@ impl SubstraitConsumer for DefaultSubstraitConsumer<'_> {
             let Some(id) = occurrence.id else {
                 return substrait_err!("Missing scalar occurrence ID");
             };
+            if occurrence.alias.is_empty() {
+                return substrait_err!("Missing scalar occurrence alias");
+            }
             let Some(input) = &rel.input else {
                 return substrait_err!("Missing scalar occurrence input");
             };
@@ -653,6 +656,8 @@ impl SubstraitConsumer for DefaultSubstraitConsumer<'_> {
 #[derive(Debug, Clone, Default)]
 pub struct SubstraitConsumerContext {
     outer_schemas: Vec<Arc<DFSchema>>,
+    legacy_outer_scopes: bool,
+    outer_references: Arc<Mutex<Vec<SqlOuterReference>>>,
     lambda_parameters: VecDeque<Vec<FieldRef>>,
     next_lambda_parameter: usize,
     extensions: ContextExtensions,
@@ -660,6 +665,16 @@ pub struct SubstraitConsumerContext {
 }
 
 impl SubstraitConsumerContext {
+    pub(crate) fn for_session(state: &SessionState) -> Self {
+        Self {
+            legacy_outer_scopes: !state
+                .config_options()
+                .optimizer
+                .enable_top_down_decorrelation,
+            ..Self::default()
+        }
+    }
+
     /// Derives a child scope with an application-specific value, keyed by its type.
     ///
     /// Children inherit these values, including through lambda and subquery scopes.
@@ -682,6 +697,7 @@ impl SubstraitConsumerContext {
     pub fn with_outer_schema(&self, schema: Arc<DFSchema>) -> Self {
         let mut child = self.clone();
         child.outer_schemas.push(schema);
+        child.outer_references = Arc::default();
         child
     }
 
@@ -695,6 +711,44 @@ impl SubstraitConsumerContext {
             .len()
             .checked_sub(steps_out)
             .map(|index| Arc::clone(&self.outer_schemas[index]))
+    }
+
+    pub(crate) fn scoped_outer_reference(
+        &self,
+        column: &datafusion::common::Column,
+        source: &FieldRef,
+        field_idx: usize,
+        steps_out: usize,
+    ) -> datafusion::common::Result<FieldRef> {
+        let matches =
+            |schema: &Arc<DFSchema>| schema.maybe_index_of_column(column).is_some();
+        let mut scopes = self.outer_schemas.iter().rev();
+        if scopes.by_ref().take(steps_out - 1).any(matches) {
+            if self.legacy_outer_scopes {
+                return not_impl_err!(
+                    "Substrait outer reference '{column}' to a shadowed field requires scope-preserving decorrelation"
+                );
+            }
+        } else if !scopes.skip(1).any(matches) {
+            return Ok(Arc::clone(source));
+        }
+        // Two occurrences of a named table can expose the same Arrow field.
+        // Give this reference its own identity and retain the wire's scope ordinal.
+        let reference = Arc::new(source.as_ref().clone());
+        self.outer_references
+            .lock()
+            .unwrap()
+            .push(SqlOuterReference {
+                reference: Arc::clone(&reference),
+                source: Arc::clone(source),
+                slot: field_idx,
+                levels_out: steps_out,
+            });
+        Ok(reference)
+    }
+
+    pub(crate) fn take_outer_references(&self) -> Vec<SqlOuterReference> {
+        std::mem::take(&mut *self.outer_references.lock().unwrap())
     }
 
     /// Derives a child lambda scope and returns its assigned parameter names.

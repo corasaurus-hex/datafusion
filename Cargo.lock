@@ -2399,12 +2399,15 @@ dependencies = [
  "async-trait",
  "datafusion-catalog",
  "datafusion-common",
+ "datafusion-execution",
  "datafusion-expr",
  "datafusion-physical-expr",
  "datafusion-physical-plan",
  "datafusion-proto-common",
  "datafusion-proto-models",
+ "futures",
  "parking_lot 0.13.0",
+ "tokio",
 ]
 
 [[package]]

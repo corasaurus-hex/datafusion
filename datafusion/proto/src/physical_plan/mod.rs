@@ -34,6 +34,7 @@ use datafusion_execution::{FunctionRegistry, TaskContext};
 use datafusion_expr::physical_planning_context::ScalarSubqueryResults;
 use datafusion_expr::{AggregateUDF, HigherOrderUDF, ScalarUDF, WindowUDF};
 use datafusion_functions_table::generate_series;
+use datafusion_functions_table::table_function_expansion::TableFunctionExpansionExec;
 use datafusion_physical_expr_common::physical_expr::proto_decode::PhysicalExprDecodeCtx;
 use datafusion_physical_expr_common::physical_expr::proto_encode::PhysicalExprEncodeCtx;
 use datafusion_physical_plan::aggregates::AggregateExec;
@@ -1326,6 +1327,9 @@ pub trait PhysicalPlanNodeExt: Sized {
             PhysicalPlanType::Buffer(_) => {
                 BufferExec::try_from_proto(self.node(), &decode_ctx)
             }
+            PhysicalPlanType::TableFunctionExpansion(expansion) => {
+                TableFunctionExpansionExec::try_from_proto(expansion, &decode_ctx)
+            }
             PhysicalPlanType::ScalarDemand(_) => {
                 ScalarDemandExec::try_from_proto(self.node(), &decode_ctx)
             }
@@ -1621,10 +1625,15 @@ impl PhysicalExtensionCodec for DefaultPhysicalExtensionCodec {
 
     fn try_encode(
         &self,
-        _node: Arc<dyn ExecutionPlan>,
+        node: Arc<dyn ExecutionPlan>,
         _buf: &mut Vec<u8>,
         _proto_converter: &dyn PhysicalProtoConverterExtension,
     ) -> Result<()> {
+        if node.name() == "PrefixSubqueryExec" {
+            return not_impl_err!(
+                "Native physical protobuf cannot encode live prefix subquery demand"
+            );
+        }
         not_impl_err!("PhysicalExtensionCodec is not provided")
     }
 }

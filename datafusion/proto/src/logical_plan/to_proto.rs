@@ -247,6 +247,16 @@ pub fn serialize_expr(
                 "Proto serialization error: Scalar Variable not supported".to_string(),
             ));
         }
+        Expr::ScalarFunction(function)
+            if function
+                .func
+                .inner()
+                .is::<datafusion_expr::dependent_scalar::DependentScalar>() =>
+        {
+            return Err(Error::General(
+                "Native logical protobuf cannot encode dependent scalar demand".into(),
+            ));
+        }
         Expr::ScalarFunction(ScalarFunction { func, args }) => {
             let mut buf = Vec::new();
             let _ = codec.try_encode_udf(func, &mut buf);

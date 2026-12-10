@@ -1181,3 +1181,136 @@ async fn test_tpch_unparser_roundtrip() {
     set_stack_allocation_size(8 * 1024 * 1024);
     run_roundtrip_tests("TPC-H", tpch_queries(), tpch_test_context).await;
 }
+
+#[tokio::test]
+async fn rejects_repeated_scalar_occurrence() -> Result<()> {
+    use datafusion::prelude::SessionConfig;
+    use datafusion_expr::{LogicalPlan, LogicalPlanBuilder};
+
+    let ctx = SessionContext::new_with_config(
+        SessionConfig::new()
+            .set_bool("datafusion.optimizer.enable_top_down_decorrelation", true),
+    );
+    let plan = ctx
+        .sql("SELECT (SELECT random()) AS sample")
+        .await?
+        .into_unoptimized_plan();
+    let LogicalPlan::Projection(projection) = &plan else {
+        panic!("expected projection: {plan}");
+    };
+    let sample = projection.expr[0].clone().unalias();
+    let shared = LogicalPlanBuilder::from(Arc::clone(&projection.input))
+        .project([sample.clone().alias("a"), sample.alias("b")])?
+        .build()?;
+    for unparser in [
+        Unparser::new(&DefaultDialect {}),
+        Unparser::new(&MySqlDialect {}),
+    ] {
+        let error = unparser.plan_to_sql(&shared).unwrap_err();
+        datafusion_common::assert_contains!(
+            error.to_string(),
+            "reused scalar occurrence"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_optimized_dependent_scalar_demand() -> Result<()> {
+    use datafusion::prelude::SessionConfig;
+
+    let ctx = SessionContext::new_with_config(
+        SessionConfig::new()
+            .set_bool("datafusion.optimizer.enable_top_down_decorrelation", true),
+    );
+    let optimized = ctx
+        .sql(
+            "SELECT CASE WHEN o.active THEN
+                 (SELECT i.v FROM (VALUES (1, 2), (1, 3)) i(k, v) WHERE i.k = o.k)
+                 ELSE 7 END AS v FROM (VALUES (1, FALSE), (2, TRUE)) o(k, active)",
+        )
+        .await?
+        .into_optimized_plan()?;
+    datafusion_common::assert_contains!(
+        optimized.display_indent().to_string(),
+        "__datafusion_dependent_scalar"
+    );
+    let error = plan_to_sql(&optimized).unwrap_err();
+    datafusion_common::assert_contains!(error.to_string(), "dependent scalar demand");
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_set_operation_multiplicities_in_each_dialect() -> Result<()> {
+    use datafusion::prelude::SessionConfig;
+    for (unparser, dialect) in [
+        (Unparser::new(&DefaultDialect {}), "generic"),
+        (Unparser::new(&MySqlDialect {}), "MySQL"),
+    ] {
+        let ctx = SessionContext::new_with_config(
+            SessionConfig::new().set_str("datafusion.sql_parser.dialect", dialect),
+        );
+        ctx.sql("CREATE TABLE left_values AS SELECT * FROM (VALUES (1), (1), (NULL), (2)) t(k)").await?;
+        ctx.sql("CREATE TABLE right_values AS SELECT * FROM (VALUES (1), (NULL), (NULL), (7)) t(k)").await?;
+        let plan = ctx
+            .sql("SELECT k FROM left_values EXCEPT ALL SELECT k FROM right_values")
+            .await?
+            .into_unoptimized_plan();
+        let sql = unparser.plan_to_sql(&plan)?.to_string();
+        let actual = ctx.sql(&sql).await?.collect().await?;
+        assert_eq!(actual[0].schema().as_ref(), plan.schema().as_arrow());
+        datafusion::assert_batches_sorted_eq!(
+            ["+---+", "| k |", "+---+", "| 1 |", "| 2 |", "+---+"],
+            &actual
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_nested_outer_scope_in_each_sql_dialect() -> Result<()> {
+    use datafusion::prelude::SessionConfig;
+    for (unparser, dialect) in [
+        (Unparser::new(&DefaultDialect {}), "generic"),
+        (Unparser::new(&MySqlDialect {}), "MySQL"),
+    ] {
+        let ctx = SessionContext::new_with_config(
+            SessionConfig::new()
+                .set_str("datafusion.sql_parser.dialect", dialect)
+                .set_bool("datafusion.optimizer.enable_top_down_decorrelation", true),
+        );
+        ctx.sql("CREATE TABLE payloads AS SELECT * FROM (VALUES (1,10), (2,20), (3,30)) t(id,k)").await?;
+        let plan = ctx
+            .sql(
+                "SELECT o.id, EXISTS (
+                SELECT 1 FROM payloads m
+                WHERE m.id < 3 AND EXISTS (
+                    SELECT 1 FROM payloads n
+                    WHERE n.k = m.k AND n.id = o.id
+                )
+             ) AS found FROM (SELECT k,id FROM payloads) o ORDER BY o.id",
+            )
+            .await?
+            .into_unoptimized_plan();
+        let rendered = unparser.plan_to_sql(&plan)?.to_string();
+        let parsed = ctx.sql(&rendered).await?;
+        assert_eq!(
+            parsed.logical_plan().schema().as_arrow(),
+            plan.schema().as_arrow()
+        );
+        let actual = parsed.collect().await?;
+        datafusion::assert_batches_eq!(
+            [
+                "+----+-------+",
+                "| id | found |",
+                "+----+-------+",
+                "| 1  | true  |",
+                "| 2  | true  |",
+                "| 3  | false |",
+                "+----+-------+"
+            ],
+            &actual
+        );
+    }
+    Ok(())
+}

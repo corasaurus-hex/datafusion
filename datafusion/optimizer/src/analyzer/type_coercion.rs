@@ -185,18 +185,32 @@ fn analyze_internal(
         plan
     };
 
-    let mut expr_rewrite =
-        TypeCoercionRewriter::new(&schema).with_session_time_zone(session_time_zone);
+    // Expansion arguments see the input, while ON also sees generated columns.
+    let expansion_filter_scope = match &plan {
+        LogicalPlan::Extension(extension) => extension
+            .node
+            .as_any()
+            .downcast_ref::<datafusion_expr::table_function_expansion::TableFunctionExpansion>()
+            .filter(|expansion| expansion.filter().is_some())
+            .map(|expansion| {
+                let mut scope = extension.node.schema().as_ref().clone();
+                scope.merge(external_schema);
+                (expansion.args().len(), scope)
+            }),
+        _ => None,
+    };
 
     let name_preserver = NamePreserver::new(&plan);
-    let mut coerce_expr = |expr: Expr| {
+    let coerce_expr = |expr: Expr, scope: &DFSchema| {
+        let mut expr_rewrite =
+            TypeCoercionRewriter::new(scope).with_session_time_zone(session_time_zone);
         let original_name = name_preserver.save(&expr);
 
         // A lambda variable carries the field recorded when the plan was built, which
         // need not be the one its function derives from the arguments. Resolve them
         // before coercing, so lambda bodies are coerced against the types they receive.
         let expr = if expr.exists(|e| Ok(matches!(e, Expr::HigherOrderFunction(_))))? {
-            expr.resolve_lambda_variables(&schema)?.data
+            expr.resolve_lambda_variables(scope)?.data
         } else {
             expr
         };
@@ -205,18 +219,28 @@ fn analyze_internal(
             .map(|transformed| transformed.update_data(|e| original_name.restore(e)))
     };
 
+    let mut index = 0;
     // apply coercion rewrite all expressions in the plan individually
     plan.map_expressions(|expr| {
+        let scope = expansion_filter_scope
+            .as_ref()
+            .filter(|(predicate_index, _)| *predicate_index == index)
+            .map_or(&schema, |(_, scope)| scope);
+        index += 1;
         // Preserve the names of grouping set members, not of the grouping set itself.
         // An aliased grouping set is no longer recognized as a grouping set.
         if let Expr::GroupingSet(_) = &expr {
-            expr.map_children(&mut coerce_expr)
+            expr.map_children(|child| coerce_expr(child, scope))
         } else {
-            coerce_expr(expr)
+            coerce_expr(expr, scope)
         }
     })?
     // some plans need extra coercion after their expressions are coerced
-    .map_data(|plan| expr_rewrite.coerce_plan(plan))?
+    .map_data(|plan| {
+        TypeCoercionRewriter::new(&schema)
+            .with_session_time_zone(session_time_zone)
+            .coerce_plan(plan)
+    })?
     // recompute the schema after the expressions have been rewritten as the types may have changed
     .map_data(|plan| plan.recompute_schema())
 }

@@ -282,22 +282,49 @@ impl Frontier<'_> {
         left_output: &OutputMap,
     ) -> Result<(LogicalPlan, Expr)> {
         let null_equality = inputs.null_equality();
-        let right_cte = MaterializedCteBuilder::new(
-            self.name(),
-            Arc::unwrap_or_clone(inputs.right.plan),
-        );
+        let mut right = inputs.right;
+        let mut projection = right
+            .plan
+            .schema()
+            .iter()
+            .map(|field| Expr::Column(Column::from(field)))
+            .collect::<Vec<_>>();
+        let mut renamed = false;
+        // A name-only lookup during filter pushdown must not treat a needle
+        // from the left input as the similarly named value from the right.
+        for slot in right_slots.clone() {
+            let slot = right.output.visible[slot];
+            let name = right.plan.schema().field(slot).name();
+            if inputs
+                .left
+                .schema()
+                .fields()
+                .iter()
+                .any(|field| field.name() == name)
+            {
+                projection[slot] = projection[slot].clone().alias(self.name());
+                renamed = true;
+            }
+        }
+        if renamed {
+            right.plan = Arc::new(LogicalPlan::Projection(Projection::try_new(
+                projection, right.plan,
+            )?));
+        }
+        let right_cte =
+            MaterializedCteBuilder::new(self.name(), Arc::unwrap_or_clone(right.plan));
         let right_scan = Arc::new(LogicalPlan::from(right_cte.scan()));
         let first = alias_right(
             RewrittenSubtree {
                 plan: Arc::clone(&right_scan),
-                output: inputs.right.output.clone(),
+                output: right.output.clone(),
             },
             self.name(),
         )?;
         let second = alias_right(
             RewrittenSubtree {
                 plan: right_scan,
-                output: inputs.right.output,
+                output: right.output,
             },
             self.name(),
         )?;

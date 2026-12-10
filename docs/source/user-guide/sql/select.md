@@ -708,6 +708,20 @@ ORDER BY o.id, u.ordinal;
 RESET datafusion.optimizer.enable_top_down_decorrelation;
 ```
 
+#### Plan transport
+
+Native Protobuf can serialize optimized logical and physical plans for
+row-dependent `generate_series`, `range`, and `UNNEST`. The optimized plan
+records which input row supplies the function arguments. The physical plan
+also records ordinality, the `ON` predicate, `LEFT` padding, and any output
+projection or limit on the expansion. A reader needs support for the
+table-function expansion node.
+
+Raw plans with unresolved outer bindings in function arguments, Substrait plans
+with row-dependent expansion, and SQL unparsing of those expansion nodes return
+unsupported diagnostics. Native serialization also rejects an internally lowered
+dependent scalar when its guarded evaluation cannot be restored by the reader.
+
 #### Limitations
 
 The following patterns are not yet supported:
