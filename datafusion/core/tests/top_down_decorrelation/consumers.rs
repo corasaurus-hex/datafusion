@@ -297,3 +297,445 @@ async fn volatile_case_base_and_coalesce_prefix_remain_single_evaluations() -> D
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn inactive_independent_scalar_skips_the_build() -> DFResult<()> {
+    let ctx = enabled()?;
+    let sql = "SELECT CASE WHEN active THEN
+        (SELECT v FROM (VALUES (1), (2)) s(v)) ELSE 7 END AS v
+        FROM (VALUES (FALSE), (NULL)) f(active)";
+    let rows = run(&ctx, sql).await?;
+    datafusion::assert_batches_eq!(
+        ["+---+", "| v |", "+---+", "| 7 |", "| 7 |", "+---+"],
+        &rows
+    );
+    Ok(())
+}
+
+fn ticket(ctx: &SessionContext) -> Arc<std::sync::atomic::AtomicUsize> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let counter = Arc::new(AtomicUsize::new(0));
+    let udf_calls = Arc::clone(&counter);
+    ctx.register_udf(create_udf(
+        "ticket",
+        vec![],
+        DataType::Int64,
+        Volatility::Volatile,
+        Arc::new(move |_| {
+            let n = udf_calls.fetch_add(1, Ordering::Relaxed) + 1;
+            Ok(ColumnarValue::Scalar(ScalarValue::Int64(Some(n as i64))))
+        }),
+    ));
+    counter
+}
+
+#[tokio::test]
+async fn independent_volatile_occurrences_survive_optimizer_and_cache_by_slot()
+-> DFResult<()> {
+    use std::sync::atomic::Ordering;
+    let ctx = enabled()?;
+    let calls = ticket(&ctx);
+    let queries = [
+        (
+            "SELECT (SELECT ticket()) = (SELECT ticket()) AS same",
+            vec!["false"],
+            2,
+        ),
+        (
+            "SELECT (SELECT ticket()) AS a, (SELECT ticket()) AS b FROM (VALUES (1), (2), (3), (4)) v(n)",
+            vec!["1 2", "1 2", "1 2", "1 2"],
+            2,
+        ),
+        (
+            "SELECT (SELECT ticket()) AS a, CASE WHEN n < 0 THEN (SELECT ticket()) ELSE 7 END AS b FROM (VALUES (1), (2), (3), (4)) v(n)",
+            vec!["1 7", "1 7", "1 7", "1 7"],
+            1,
+        ),
+    ];
+    for (sql, expected, count) in queries {
+        calls.store(0, Ordering::Relaxed);
+        let state = ctx.state();
+        let raw = state.create_logical_plan(sql).await?;
+        if sql.contains("AS same") {
+            let inspect = |stage: &str, plan: &LogicalPlan| {
+                let mut scalars = Vec::new();
+                for expr in plan.expressions() {
+                    expr.apply(|expr| {
+                        if matches!(expr, LogicalExpr::ScalarSubquery(_)) {
+                            scalars.push(expr.clone());
+                        }
+                        Ok(TreeNodeRecursion::Continue)
+                    })
+                    .unwrap();
+                }
+                assert_eq!(scalars.len(), 2, "{stage}");
+                assert_ne!(scalars[0], scalars[1], "{stage}");
+            };
+            inspect("raw", &raw);
+            let analyzed = state.analyzer().execute_and_check(
+                raw.clone(),
+                state.config_options(),
+                |plan, rule| inspect(rule.name(), plan),
+            )?;
+            let _ = state
+                .optimizer()
+                .optimize(analyzed, &state, |plan, rule| inspect(rule.name(), plan))?;
+        }
+        let actual = run(&ctx, sql).await?;
+        let formatted = actual
+            .iter()
+            .flat_map(|batch| {
+                (0..batch.num_rows()).map(|row| {
+                    batch
+                        .columns()
+                        .iter()
+                        .map(|col| {
+                            ScalarValue::try_from_array(col, row).unwrap().to_string()
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut formatted = formatted;
+        // Parallel independent demands have no specified left-to-right order.
+        if expected[0] == "1 2" && formatted.first().is_some_and(|row| row == "2 1") {
+            for row in &mut formatted {
+                assert_eq!(row, "2 1");
+                *row = "1 2".into();
+            }
+        }
+        assert_eq!(formatted, expected, "{sql}\n{}", raw.display_indent());
+        assert_eq!(calls.load(Ordering::Relaxed), count, "{sql}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn volatile_aggregate_and_window_slots_have_separate_values() -> DFResult<()> {
+    use std::sync::atomic::Ordering;
+    let ctx = enabled()?;
+    let calls = ticket(&ctx);
+    let input = "FROM (VALUES (1)) AS input(k)";
+    for (sql, aggregate, expected) in [
+        (
+            format!(
+                "SELECT MAX((SELECT ticket())) AS a, MAX((SELECT ticket())) AS b {input}"
+            ),
+            true,
+            2,
+        ),
+        (
+            format!(
+                "SELECT MAX((SELECT ticket())) OVER () AS a, MAX((SELECT ticket())) OVER () AS b {input}"
+            ),
+            false,
+            2,
+        ),
+        (
+            format!("SELECT MAX((SELECT ticket())) AS a {input} ORDER BY a"),
+            true,
+            1,
+        ),
+        (
+            format!("SELECT MAX((SELECT ticket())) OVER () AS a {input} ORDER BY a"),
+            false,
+            1,
+        ),
+    ] {
+        calls.store(0, Ordering::Relaxed);
+        let raw = ctx.state().create_logical_plan(&sql).await?;
+        assert!(
+            raw.exists(|plan| Ok(match plan {
+                LogicalPlan::Aggregate(agg) if aggregate =>
+                    agg.aggr_expr.len() == expected,
+                LogicalPlan::Window(window) if !aggregate =>
+                    window.window_expr.len() == expected,
+                _ => false,
+            }))?,
+            "{}",
+            raw.display_indent()
+        );
+        let rows = run(&ctx, &sql).await?;
+        let mut values: Vec<_> = rows[0]
+            .columns()
+            .iter()
+            .map(|col| col.as_any().downcast_ref::<Int64Array>().unwrap().value(0))
+            .collect();
+        values.sort_unstable();
+        assert_eq!(values, (1..=expected as i64).collect::<Vec<_>>(), "{sql}");
+        assert_eq!(calls.load(Ordering::Relaxed), expected, "{sql}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn guarded_correlated_scalars_check_only_active_bindings() -> DFResult<()> {
+    let ctx = enabled()?;
+    let right = "(SELECT CAST(i.v AS BIGINT) FROM (VALUES (1, '5'), (2, 'bad')) i(k,v) WHERE i.k = o.k)";
+    let sql = format!("SELECT o.k, CASE WHEN o.active THEN {right} ELSE 7 END AS v
+        FROM (VALUES (1, TRUE), (2, FALSE), (2, NULL), (3, TRUE), (1, TRUE)) o(k, active)");
+    let frame = ctx.sql(&sql).await?;
+    let plan = frame.clone().create_physical_plan().await?;
+    let plan = datafusion::physical_plan::displayable(plan.as_ref())
+        .indent(false)
+        .to_string();
+    assert!(
+        plan.contains("ScalarDemandExec") && plan.contains("ScalarCaptureExec"),
+        "{plan}"
+    );
+    let rows = frame.collect().await?;
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+---+---+",
+            "| k | v |",
+            "+---+---+",
+            "| 1 | 5 |",
+            "| 1 | 5 |",
+            "| 2 | 7 |",
+            "| 2 | 7 |",
+            "| 3 |   |",
+            "+---+---+"
+        ],
+        &rows
+    );
+    let fail = sql.replace("(2, FALSE)", "(2, TRUE)");
+    assert!(
+        run(&ctx, &fail)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("bad")
+    );
+
+    let right =
+        "(SELECT i.v FROM (VALUES (1, 5), (2, 9), (2, 9)) i(k,v) WHERE i.k = o.k)";
+    let sql = format!(
+        "SELECT CASE WHEN o.active THEN {right} ELSE 7 END
+        FROM (VALUES (2, TRUE)) o(k,active)"
+    );
+    assert!(
+        run(&ctx, &sql)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("more than one row")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn sort_keeps_a_capture_omitted_from_select() -> DFResult<()> {
+    let ctx = enabled()?;
+    let batches = run(
+        &ctx,
+        "SELECT o.id FROM (VALUES (1, 7, TRUE), (2, 8, FALSE), (3, 9, TRUE)) o(id, k, active)
+         ORDER BY CASE WHEN o.active THEN
+             (SELECT i.v FROM (VALUES (7, 5), (8, 1), (8, 2), (9, 3)) i(k, v)
+              WHERE i.k = o.k) ELSE 10 END",
+    )
+    .await?;
+    datafusion::assert_batches_eq!(
+        [
+            "+----+", "| id |", "+----+", "| 3  |", "| 1  |", "| 2  |", "+----+"
+        ],
+        &batches
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn volatile_correlated_scalar_runs_per_selected_outer_occurrence() -> DFResult<()> {
+    use std::sync::atomic::Ordering;
+    let ctx = enabled()?;
+    let calls = ticket(&ctx);
+    let sql = "SELECT CASE WHEN active THEN (SELECT ticket() + o.k) ELSE 7 END AS v
+        FROM (VALUES (0, TRUE), (0, TRUE), (0, FALSE), (0, NULL)) o(k,active)";
+    let rows = run(&ctx, sql).await?;
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+---+", "| v |", "+---+", "| 1 |", "| 2 |", "| 7 |", "| 7 |", "+---+"
+        ],
+        &rows
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn demand_stays_with_aggregate_window_and_order_inputs() -> DFResult<()> {
+    let ctx = enabled()?;
+    let right = "(SELECT v FROM (VALUES (1), (2)) AS i(v))";
+    let source = "FROM (VALUES (1,FALSE),(2,NULL)) o(id,active)";
+    for (sql, expected) in [
+        (
+            format!("SELECT SUM(CASE WHEN active THEN {right} ELSE 7 END) AS v {source}"),
+            vec![Some(14)],
+        ),
+        (
+            format!("SELECT SUM({right}) FILTER (WHERE active) AS v {source}"),
+            vec![None],
+        ),
+        (
+            format!(
+                "SELECT SUM(CASE WHEN active THEN {right} ELSE 7 END) OVER () AS v {source}"
+            ),
+            vec![Some(14), Some(14)],
+        ),
+        (
+            format!(
+                "SELECT id {source} ORDER BY CASE WHEN active THEN {right} ELSE id END"
+            ),
+            vec![Some(1), Some(2)],
+        ),
+    ] {
+        let rows = run(&ctx, &sql).await?;
+        let mut output = Vec::new();
+        for batch in &rows {
+            output.extend(
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .iter(),
+            );
+        }
+        assert_eq!(output, expected, "{sql}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn volatile_lateral_values_keep_active_constructor_occurrences() -> DFResult<()> {
+    use std::sync::atomic::Ordering;
+    let ctx = enabled()?;
+    let calls = ticket(&ctx);
+    let sql = "SELECT o.k, r.v
+        FROM (SELECT k FROM (VALUES (0, TRUE), (0, TRUE), (5, FALSE), (6, NULL)) outer_rows(k, active)
+              WHERE active) o
+        CROSS JOIN LATERAL (VALUES (o.k + ticket()), (o.k + ticket())) r(v)";
+    let analyzed_plan = analyzed(&ctx, sql).await?;
+    assert!(
+        analyzed_plan
+            .exists(|node| Ok(matches!(node, LogicalPlan::MaterializedCte(_))))?,
+        "{}",
+        analyzed_plan.display_indent()
+    );
+    let rows = run(&ctx, sql).await?;
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+---+---+",
+            "| k | v |",
+            "+---+---+",
+            "| 0 | 1 |",
+            "| 0 | 2 |",
+            "| 0 | 3 |",
+            "| 0 | 4 |",
+            "+---+---+"
+        ],
+        &rows
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn independent_demand_reuses_one_result_across_partitions_and_resets()
+-> DFResult<()> {
+    use arrow::datatypes::{Field, Schema};
+    use datafusion::datasource::MemTable;
+    use datafusion::physical_plan::{
+        ExecutionPlanProperties, collect, execution_plan::reset_plan_states,
+    };
+    use std::sync::atomic::Ordering;
+
+    let ctx = enabled()?;
+    let counter = ticket(&ctx);
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "active",
+        DataType::Boolean,
+        false,
+    )]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(BooleanArray::from(vec![true, true]))],
+    )?;
+    ctx.register_table(
+        "active_rows",
+        Arc::new(MemTable::try_new(
+            schema,
+            vec![vec![batch.clone()], vec![batch]],
+        )?),
+    )?;
+    let frame = ctx.sql("SELECT CASE WHEN active THEN (SELECT ticket()) ELSE -1 END AS value FROM active_rows").await?;
+    let task = Arc::new(frame.task_ctx());
+    let first = frame.create_physical_plan().await?;
+    assert!(first.output_partitioning().partition_count() > 1);
+    let mut plan = first;
+    for run in 1..=2 {
+        let batches = collect(Arc::clone(&plan), Arc::clone(&task)).await?;
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 4);
+        assert!(batches.iter().all(|b| {
+            b.column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .iter()
+                .all(|v| v == Some(run))
+        }));
+        assert_eq!(counter.load(Ordering::Relaxed), run as usize);
+        plan = reset_plan_states(plan)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn equivalent_total_scalar_still_has_one_physical_result_slot() -> DFResult<()> {
+    let ctx = enabled()?;
+    let frame = ctx
+        .sql(
+            "SELECT (SELECT MAX(k) FROM (VALUES (1),(2)) i(k)) AS a,
+        (SELECT MAX(k) FROM (VALUES (1),(2)) i(k)) AS b",
+        )
+        .await?;
+    let plan = frame.clone().create_physical_plan().await?;
+    let plan = datafusion::physical_plan::displayable(plan.as_ref())
+        .indent(false)
+        .to_string();
+    assert!(plan.contains("ScalarSubqueryExec: subqueries=1"), "{plan}");
+    let rows = frame.collect().await?;
+    datafusion::assert_batches_eq!(
+        [
+            "+---+---+",
+            "| a | b |",
+            "+---+---+",
+            "| 2 | 2 |",
+            "+---+---+"
+        ],
+        &rows
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn coalesce_aliases_share_the_same_demand_contract() -> DFResult<()> {
+    use std::sync::atomic::Ordering;
+    let ctx = enabled()?;
+    let calls = ticket(&ctx);
+    for (index, name) in ["coalesce", "nvl", "ifnull"].into_iter().enumerate() {
+        let rows = run(
+            &ctx,
+            &format!(
+                "SELECT {name}(ticket(), (SELECT v FROM (VALUES (1), (2)) i(v))) AS v"
+            ),
+        )
+        .await?;
+        assert_eq!(
+            ScalarValue::try_from_array(rows[0].column(0), 0)?,
+            ScalarValue::Int64(Some(index as i64 + 1))
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), index + 1);
+    }
+    Ok(())
+}

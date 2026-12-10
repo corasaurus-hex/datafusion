@@ -43,6 +43,7 @@ use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use datafusion_common::display::ToStringifiedPlan;
 use datafusion_common::file_options::file_type::FileType;
 use datafusion_common::metadata::FieldMetadata;
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{
     Column, Constraints, DFSchema, DFSchemaRef, FunctionalDependencies, NullEquality,
     Result, ScalarValue, TableReference, ToDFSchema, UnnestOptions, exec_err,
@@ -972,6 +973,22 @@ impl LogicalPlanBuilder {
                     .cloned(),
             );
 
+            sort.expr.apply(|expr| {
+                if let Expr::ScalarSubquery(subquery) = expr {
+                    // A sort can demand a capture its SELECT list did not project.
+                    missing_cols.extend(subquery.outer_ref_columns.iter().filter_map(
+                        |capture| match capture {
+                            Expr::OuterReferenceColumn(_, column)
+                                if !schema.has_column(column) =>
+                            {
+                                Some(column.clone())
+                            }
+                            _ => None,
+                        },
+                    ));
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
             Ok(())
         })?;
 

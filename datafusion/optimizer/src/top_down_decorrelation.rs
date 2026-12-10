@@ -5,6 +5,7 @@
 //! Scoped access analysis and top-down decorrelation.
 
 mod consumer;
+mod demand;
 mod frontier;
 
 use std::collections::BTreeMap;
@@ -58,7 +59,8 @@ impl AnalyzerRule for ObserveBindings {
         let pruned = consumer::prune_unused_exists_payloads(plan.clone())?;
         let analysis = BindingIndex::build_with_sql(&pruned, &plan)?;
         log::debug!("{analysis:?}");
-        let result = frontier::rewrite(pruned, &analysis)?;
+        let result =
+            demand::lower_guarded_dependents(frontier::rewrite(pruned, &analysis)?)?;
         OutputMap::checked(
             plan.schema(),
             result.schema(),

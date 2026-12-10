@@ -805,11 +805,9 @@ impl LogicalPlan {
                 join_constraint,
             )?)),
             LogicalPlan::Subquery(_) => Ok(self),
-            LogicalPlan::SubqueryAlias(SubqueryAlias {
-                input,
-                alias,
-                schema: _,
-            }) => SubqueryAlias::try_new(input, alias).map(LogicalPlan::SubqueryAlias),
+            LogicalPlan::SubqueryAlias(alias) => alias
+                .with_input(Arc::clone(&alias.input))
+                .map(LogicalPlan::SubqueryAlias),
             LogicalPlan::Limit(_) => Ok(self),
             LogicalPlan::Ddl(_) => Ok(self),
             // A `Cte` takes the schema of its continuation, and does not store
@@ -1169,10 +1167,11 @@ impl LogicalPlan {
                     spans: spans.clone(),
                 }))
             }
-            LogicalPlan::SubqueryAlias(SubqueryAlias { alias, .. }) => {
+            LogicalPlan::SubqueryAlias(alias) => {
                 self.assert_no_expressions(expr)?;
                 let input = self.only_input(inputs)?;
-                SubqueryAlias::try_new(Arc::new(input), alias.clone())
+                alias
+                    .with_input(Arc::new(input))
                     .map(LogicalPlan::SubqueryAlias)
             }
             LogicalPlan::Limit(Limit { skip, fetch, .. }) => {
@@ -2938,6 +2937,7 @@ pub struct SubqueryAlias {
     pub alias: TableReference,
     /// The schema with qualified field names
     pub schema: DFSchemaRef,
+    pub(crate) scalar_occurrence: Option<u64>,
 }
 
 impl SubqueryAlias {
@@ -2993,13 +2993,78 @@ impl SubqueryAlias {
             input: plan,
             alias,
             schema,
+            scalar_occurrence: None,
         })
+    }
+
+    /// Rebuilds an alias, preserving its scalar occurrence if present.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn with_input(&self, input: Arc<LogicalPlan>) -> Result<Self> {
+        let mut alias = Self::try_new(input, self.alias.clone())?;
+        alias.scalar_occurrence = self.scalar_occurrence;
+        Ok(alias)
+    }
+
+    /// Whether this alias retains an observable scalar occurrence for which a
+    /// semantic wire representation is required.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn has_scalar_occurrence(&self) -> bool {
+        self.scalar_occurrence.is_some()
+    }
+
+    /// Returns the native wire identity, if this alias owns a scalar occurrence.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn scalar_occurrence(&self) -> Option<u64> {
+        self.scalar_occurrence
+    }
+
+    /// Remaps a wire identity into this process using the map for its decoded plan.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn with_decoded_scalar_occurrence(
+        mut self,
+        wire_id: u64,
+        remapped: &mut HashMap<u64, u64>,
+    ) -> Self {
+        self.scalar_occurrence = Some(
+            *remapped
+                .entry(wire_id)
+                .or_insert_with(next_scalar_occurrence),
+        );
+        self
     }
 }
 
 // Manual implementation needed because of `schema` field. Comparison excludes this field.
 impl PartialOrd for SubqueryAlias {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        let occurrence = self.scalar_occurrence.cmp(&other.scalar_occurrence);
+        if occurrence != Ordering::Equal {
+            return Some(occurrence);
+        }
         match self.input.partial_cmp(&other.input) {
             Some(Ordering::Equal) => self.alias.partial_cmp(&other.alias),
             cmp => cmp,
@@ -5165,7 +5230,38 @@ impl NormalizeEq for Subquery {
     }
 }
 
+fn next_scalar_occurrence() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 impl Subquery {
+    /// Gives an effectful SQL scalar its own evaluation identity before expression
+    /// collectors compare otherwise identical plans. The ordinary relation alias
+    /// carries the identity through rewrites and transport.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn with_scalar_occurrence(mut self) -> Result<Self> {
+        if self.has_scalar_occurrence() {
+            return Ok(self);
+        }
+        let mut alias = SubqueryAlias::try_new(self.subquery, "__datafusion_scalar")?;
+        alias.scalar_occurrence = Some(next_scalar_occurrence());
+        self.subquery = Arc::new(LogicalPlan::SubqueryAlias(alias));
+        Ok(self)
+    }
+
+    pub(crate) fn has_scalar_occurrence(&self) -> bool {
+        matches!(self.subquery.as_ref(), LogicalPlan::SubqueryAlias(alias)
+            if alias.has_scalar_occurrence())
+    }
+
     pub fn try_from_expr(plan: &Expr) -> Result<&Subquery> {
         match plan {
             Expr::ScalarSubquery(it) => Ok(it),

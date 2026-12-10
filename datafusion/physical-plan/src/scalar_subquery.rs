@@ -14,14 +14,24 @@
 use std::fmt;
 use std::sync::Arc;
 
-use datafusion_common::tree_node::TreeNodeRecursion;
+use datafusion_common::HashSet;
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{Result, ScalarValue, Statistics, exec_err, internal_err};
 use datafusion_execution::TaskContext;
 use datafusion_expr::physical_planning_context::{ScalarSubqueryResults, SubqueryIndex};
 use datafusion_physical_expr::PhysicalExpr;
+use datafusion_physical_expr::scalar_subquery::ScalarSubqueryExpr;
+
+mod demand;
+#[cfg(not(feature = "proto"))]
+use demand::ScalarDemandExec;
+#[cfg(feature = "proto")]
+#[doc(hidden)]
+pub use demand::ScalarDemandExec;
+use demand::{DemandCache, with_scope};
+pub use demand::{active_scalar_capture, schedule_scalar_demands};
 
 use crate::execution_plan::{CardinalityEffect, ExecutionPlan, PlanProperties};
-use crate::joins::utils::{OnceAsync, OnceFut};
 use crate::statistics::{ChildStats, StatisticsArgs};
 use crate::stream::RecordBatchStreamAdapter;
 use crate::{
@@ -61,11 +71,9 @@ pub struct ScalarSubqueryLink {
 /// node. [`ScalarSubqueryExpr`] nodes embedded in the main input's expressions
 /// hold the same container and read from it by index.
 ///
-/// All subqueries are evaluated eagerly when the first output partition is
-/// requested, before any rows from the main input are produced.
-///
-/// TODO: Consider overlapping computation of the subqueries with evaluating the
-/// main query.
+/// In plans with an asynchronous demand edge, only subqueries referenced
+/// outside such an edge run at startup. The edge requests its other scalars
+/// using the rows that reach the relevant expression.
 ///
 /// [`ScalarSubqueryExpr`]: datafusion_physical_expr::scalar_subquery::ScalarSubqueryExpr
 #[derive(Debug)]
@@ -74,13 +82,15 @@ pub struct ScalarSubqueryExec {
     input: Arc<dyn ExecutionPlan>,
     /// Subquery plans and their result indexes.
     subqueries: Vec<ScalarSubqueryLink>,
-    /// Shared one-time async computation of subquery results.
-    subquery_future: Arc<OnceAsync<()>>,
+    /// Shared execution-local cache. Pending computations are held by their
+    /// consumers so a dropped output stream can cancel subquery work.
+    subquery_cache: Arc<DemandCache>,
     /// Shared results container; the corresponding `ScalarSubqueryExpr`
     /// nodes in the input plan hold the same underlying container.
     results: ScalarSubqueryResults,
     /// Cached plan properties (copied from input).
     cache: Arc<PlanProperties>,
+    eager: Option<HashSet<SubqueryIndex>>,
 }
 
 impl ScalarSubqueryExec {
@@ -90,13 +100,57 @@ impl ScalarSubqueryExec {
         results: ScalarSubqueryResults,
     ) -> Self {
         let cache = Arc::clone(input.properties());
+        let subquery_cache = Arc::new(DemandCache::new(subqueries.len()));
         Self {
             input,
             subqueries,
-            subquery_future: Arc::default(),
+            subquery_cache,
             results,
             cache,
+            eager: None,
         }
+    }
+
+    /// Creates the execution scope for async demand, retaining native evaluation
+    /// for links also referenced outside an async expression boundary.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn with_demand(mut self) -> Result<Self> {
+        let mut eager = HashSet::new();
+        let mut has_demand = false;
+        self.input.apply(|plan| {
+            let deferred = plan.is::<ScalarDemandExec>();
+            plan.apply_expressions(&mut |expr| {
+                expr.apply(|expr| {
+                    if let Some(scalar) = expr.downcast_ref::<ScalarSubqueryExpr>()
+                        && scalar.results() == &self.results
+                    {
+                        if scalar.index().as_usize() >= self.subqueries.len() {
+                            return internal_err!(
+                                "scalar subquery index {} is out of bounds",
+                                scalar.index().as_usize()
+                            );
+                        }
+                        if deferred {
+                            has_demand = true;
+                        } else {
+                            eager.insert(scalar.index());
+                        }
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })
+            })?;
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        if has_demand {
+            self.eager = Some(eager);
+        }
+        Ok(self)
     }
 
     pub fn input(&self) -> &Arc<dyn ExecutionPlan> {
@@ -170,11 +224,12 @@ impl ExecutionPlan for ScalarSubqueryExec {
                 index: sq.index,
             })
             .collect();
-        Ok(Arc::new(ScalarSubqueryExec::new(
-            input,
-            subqueries,
-            self.results.clone(),
-        )))
+        let exec = ScalarSubqueryExec::new(input, subqueries, self.results.clone());
+        if self.eager.is_some() {
+            Ok(Arc::new(exec.with_demand()?))
+        } else {
+            Ok(Arc::new(exec))
+        }
     }
 
     fn with_new_children(
@@ -192,9 +247,10 @@ impl ExecutionPlan for ScalarSubqueryExec {
         Ok(Arc::new(ScalarSubqueryExec {
             input: Arc::clone(&self.input),
             subqueries: self.subqueries.clone(),
-            subquery_future: Arc::default(),
+            subquery_cache: Arc::new(DemandCache::new(self.subqueries.len())),
             results: self.results.clone(),
             cache: Arc::clone(&self.cache),
+            eager: self.eager.clone(),
         }))
     }
 
@@ -203,21 +259,34 @@ impl ExecutionPlan for ScalarSubqueryExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        let subqueries = self.subqueries.clone();
+        let mut subqueries = self.subqueries.clone();
         let results = self.results.clone();
-        let planning_ctx = Arc::clone(&context);
-        let mut subquery_future = self.subquery_future.try_once(move || {
-            Ok(async move { execute_subqueries(subqueries, results, planning_ctx).await })
-        })?;
+        let subquery_cache = Arc::clone(&self.subquery_cache);
+        let context = if let Some(eager) = &self.eager {
+            let context = with_scope(
+                &context,
+                results.clone(),
+                subqueries.clone().into(),
+                Arc::clone(&subquery_cache),
+            );
+            subqueries.retain(|link| eager.contains(&link.index));
+            if subqueries.is_empty() {
+                return self.input.execute(partition, context);
+            }
+            context
+        } else {
+            context
+        };
         let input = Arc::clone(&self.input);
         let schema = self.schema();
 
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             schema,
             futures::stream::once(async move {
-                // Execute all subqueries exactly once, even when multiple
-                // partitions call execute() concurrently.
-                wait_for_subqueries(&mut subquery_future).await?;
+                let futures = subqueries.iter().map(|link| {
+                    subquery_cache.get(link, Arc::clone(&context), Some(results.clone()))
+                });
+                futures::future::try_join_all(futures).await?;
 
                 // Now that the subqueries have finished execution, we can
                 // safely execute the main input
@@ -278,8 +347,10 @@ impl ExecutionPlan for ScalarSubqueryExec {
         let Self {
             input,
             subqueries,
-            // Execution-time one-shot future, created on `execute()`.
-            subquery_future: _,
+            // Derived from the scalar references in the input on decode.
+            eager: _,
+            // Execution-time cache, rebuilt empty on decode.
+            subquery_cache: _,
             // Runtime results container, rebuilt (empty) on decode and shared
             // with the input's `ScalarSubqueryExpr` nodes.
             results: _,
@@ -346,36 +417,14 @@ impl ScalarSubqueryExec {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        Ok(Arc::new(Self::new(input, subqueries, results)))
+        let has_demand = input.exists(|plan| Ok(plan.is::<ScalarDemandExec>()))?;
+        let exec = Self::new(input, subqueries, results);
+        Ok(Arc::new(if has_demand {
+            exec.with_demand()?
+        } else {
+            exec
+        }))
     }
-}
-
-/// Wait for the subquery execution future to complete.
-async fn wait_for_subqueries(fut: &mut OnceFut<()>) -> Result<()> {
-    std::future::poll_fn(|cx| fut.get_shared(cx)).await?;
-    Ok(())
-}
-
-async fn execute_subqueries(
-    subqueries: Vec<ScalarSubqueryLink>,
-    results: ScalarSubqueryResults,
-    context: Arc<TaskContext>,
-) -> Result<()> {
-    // Evaluate subqueries in parallel; wait for them all to finish evaluation
-    // before returning.
-    let futures = subqueries.iter().map(|sq| {
-        let plan = Arc::clone(&sq.plan);
-        let ctx = Arc::clone(&context);
-        let results = results.clone();
-        let index = sq.index;
-        async move {
-            let value = execute_scalar_subquery(plan, ctx).await?;
-            results.set(index, value)?;
-            Ok(()) as Result<()>
-        }
-    });
-    futures::future::try_join_all(futures).await?;
-    Ok(())
 }
 
 /// Execute a single subquery plan and extract the scalar value.

@@ -2779,6 +2779,9 @@ SELECT x FROM sq_main ORDER BY x + (SELECT max(v) FROM sq_values);
 
 # ScalarSubqueryExec should not add an extra repartition above an ordered main
 # input. The main child should be SortPreservingMergeExec directly.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query TT
 EXPLAIN SELECT i
 FROM generate_series(1, 10) AS t(i)
@@ -2811,6 +2814,46 @@ physical_plan
 10)--------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
 11)----------ProjectionExec: expr=[value@0 as j]
 12)------------LazyMemoryExec: partitions=1, batch_generators=[generate_series: start=1, end=10, batch_size=8192]
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query TT
+EXPLAIN SELECT i
+FROM generate_series(1, 10) AS t(i)
+WHERE i > (
+  SELECT avg(j) FROM generate_series(1, 10) AS u(j)
+)
+ORDER BY i;
+----
+logical_plan
+01)Sort: t.i ASC NULLS LAST
+02)--SubqueryAlias: t
+03)----Projection: generate_series().value AS i
+04)------Filter: CAST(generate_series().value AS Float64) > (<subquery>)
+05)--------Subquery:
+06)----------Aggregate: groupBy=[[]], aggr=[[avg(CAST(u.j AS Float64))]]
+07)------------SubqueryAlias: u
+08)--------------Projection: generate_series().value AS j
+09)----------------TableScan: generate_series() projection=[value]
+10)--------TableScan: generate_series() projection=[value]
+physical_plan
+01)ScalarSubqueryExec: subqueries=1
+02)--SortPreservingMergeExec: [i@0 ASC NULLS LAST]
+03)----ProjectionExec: expr=[value@0 as i]
+04)------FilterExec: __scalar_demand_0@1, projection=[value@0]
+05)--------ScalarDemandExec: exprs=1
+06)----------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+07)------------LazyMemoryExec: partitions=1, batch_generators=[generate_series: start=1, end=10, batch_size=8192]
+08)--AggregateExec: mode=Final, gby=[], aggr=[avg(u.j)]
+09)----CoalescePartitionsExec
+10)------AggregateExec: mode=Partial, gby=[], aggr=[avg(u.j)]
+11)--------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
+12)----------ProjectionExec: expr=[value@0 as j]
+13)------------LazyMemoryExec: partitions=1, batch_generators=[generate_series: start=1, end=10, batch_size=8192]
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 query I
 SELECT i
@@ -2884,9 +2927,13 @@ SELECT x, sum(x + (SELECT max(v) FROM sq_values)) OVER () AS win_sum FROM sq_mai
 10 36
 20 36
 
-# Duplicate uncorrelated scalar subqueries only appear in the query plan once
+# Sharing separate scalar expressions requires an input repeatability proof.
+# This table scan retains separate occurrences with top-down decorrelation enabled.
 statement ok
 set datafusion.explain.logical_plan_only = false;
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
 
 query TT
 explain SELECT (SELECT max(v) FROM sq_values) + (SELECT max(v) FROM sq_values) AS doubled;
@@ -2905,6 +2952,33 @@ physical_plan
 04)------PlaceholderRowExec
 05)--AggregateExec: mode=Single, gby=[], aggr=[max(sq_values.v)]
 06)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query TT
+explain SELECT (SELECT max(v) FROM sq_values) + (SELECT max(v) FROM sq_values) AS doubled;
+----
+logical_plan
+01)Projection: (<subquery>) + (<subquery>) AS doubled
+02)--Subquery:
+03)----Aggregate: groupBy=[[]], aggr=[[max(sq_values.v)]]
+04)------TableScan: sq_values projection=[v]
+05)--Subquery:
+06)----Aggregate: groupBy=[[]], aggr=[[max(sq_values.v)]]
+07)------TableScan: sq_values projection=[v]
+08)--EmptyRelation: rows=1
+physical_plan
+01)ScalarSubqueryExec: subqueries=2
+02)--ProjectionExec: expr=[scalar_subquery(<pending>) + scalar_subquery(<pending>) as doubled]
+03)----PlaceholderRowExec
+04)--AggregateExec: mode=Single, gby=[], aggr=[max(sq_values.v)]
+05)----DataSourceExec: partitions=1, partition_sizes=[1]
+06)--AggregateExec: mode=Single, gby=[], aggr=[max(sq_values.v)]
+07)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 statement ok
 RESET datafusion.explain.logical_plan_only;
@@ -4733,6 +4807,9 @@ physical_plan
 
 # Two different subqueries are both constant, but not known to be equal, so a
 # UNION of them is not constant and the sort stays.
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = false;
+
 query TT
 EXPLAIN SELECT m FROM (
   SELECT (SELECT max(a) FROM t26572) AS m FROM t26572
@@ -4773,6 +4850,55 @@ physical_plan
 17)------AggregateExec: mode=Partial, gby=[], aggr=[min(t26572.a)]
 18)--------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
 19)----------DataSourceExec: partitions=1, partition_sizes=[2]
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+query TT
+EXPLAIN SELECT m FROM (
+  SELECT (SELECT max(a) FROM t26572) AS m FROM t26572
+  UNION ALL
+  SELECT (SELECT min(a) FROM t26572) AS m FROM t26572
+) ORDER BY m;
+----
+logical_plan
+01)Sort: m ASC NULLS LAST
+02)--Union
+03)----Projection: (<subquery>) AS m
+04)------Subquery:
+05)--------Aggregate: groupBy=[[]], aggr=[[max(t26572.a)]]
+06)----------TableScan: t26572 projection=[a]
+07)------TableScan: t26572 projection=[]
+08)----Projection: (<subquery>) AS m
+09)------Subquery:
+10)--------Aggregate: groupBy=[[]], aggr=[[min(t26572.a)]]
+11)----------TableScan: t26572 projection=[a]
+12)------TableScan: t26572 projection=[]
+physical_plan
+01)ScalarSubqueryExec: subqueries=2
+02)--SortPreservingMergeExec: [m@0 ASC NULLS LAST]
+03)----UnionExec
+04)------ProjectionExec: expr=[__scalar_demand_0@0 as m]
+05)--------ScalarDemandExec: exprs=1
+06)----------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+07)------------DataSourceExec: partitions=1, partition_sizes=[2]
+08)------ProjectionExec: expr=[__scalar_demand_0@0 as m]
+09)--------ScalarDemandExec: exprs=1
+10)----------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+11)------------DataSourceExec: partitions=1, partition_sizes=[2]
+12)--AggregateExec: mode=Final, gby=[], aggr=[max(t26572.a)]
+13)----CoalescePartitionsExec
+14)------AggregateExec: mode=Partial, gby=[], aggr=[max(t26572.a)]
+15)--------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+16)----------DataSourceExec: partitions=1, partition_sizes=[2]
+17)--AggregateExec: mode=Final, gby=[], aggr=[min(t26572.a)]
+18)----CoalescePartitionsExec
+19)------AggregateExec: mode=Partial, gby=[], aggr=[min(t26572.a)]
+20)--------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+21)----------DataSourceExec: partitions=1, partition_sizes=[2]
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;
 
 query I
 SELECT m FROM (

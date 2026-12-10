@@ -3,6 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
+use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{DFSchema, Diagnostic, Result, Span, Spans, plan_err};
 use datafusion_expr::expr::{Exists, InSubquery, SetComparison, SetQuantifier};
 use datafusion_expr::{Expr, LogicalPlan, Subquery};
@@ -111,11 +112,23 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             "Select only one column in the subquery",
         )?;
 
-        Ok(Expr::ScalarSubquery(Subquery {
+        let scalar = Subquery {
             subquery: Arc::new(sub_plan),
             outer_ref_columns,
             spans,
-        }))
+        };
+        let scalar = if self
+            .context_provider
+            .options()
+            .optimizer
+            .enable_top_down_decorrelation
+            && !repeatable_scalar(&scalar.subquery)?
+        {
+            scalar.with_scalar_occurrence()?
+        } else {
+            scalar
+        };
+        Ok(Expr::ScalarSubquery(scalar))
     }
 
     fn validate_single_column(
@@ -198,4 +211,27 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             quantifier,
         )))
     }
+}
+
+// A provider or an extension can perform observable work while producing rows.
+fn repeatable_scalar(plan: &LogicalPlan) -> Result<bool> {
+    let mut repeatable = true;
+    plan.apply_with_subqueries(|plan| {
+        if matches!(
+            plan,
+            LogicalPlan::TableScan(_)
+                | LogicalPlan::Extension(_)
+                | LogicalPlan::RecursiveQuery(_)
+                | LogicalPlan::Statement(_)
+                | LogicalPlan::Dml(_)
+                | LogicalPlan::Copy(_)
+        ) || plan.expressions().iter().any(Expr::is_volatile)
+        {
+            repeatable = false;
+            Ok(TreeNodeRecursion::Stop)
+        } else {
+            Ok(TreeNodeRecursion::Continue)
+        }
+    })?;
+    Ok(repeatable)
 }

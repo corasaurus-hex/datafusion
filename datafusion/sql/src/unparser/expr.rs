@@ -36,7 +36,8 @@ use datafusion_common::{
     internal_datafusion_err, internal_err, not_impl_err, plan_err,
 };
 use datafusion_expr::{
-    Between, BinaryExpr, Case, Cast, Expr, GroupingSet, Like, Operator, TryCast,
+    Between, BinaryExpr, Case, Cast, Expr, GroupingSet, Like, LogicalPlan, Operator,
+    TryCast,
     expr::{Alias, Exists, InList, ScalarFunction, SetQuantifier, Sort, WindowFunction},
 };
 use sqlparser::ast::helpers::attached_token::AttachedToken;
@@ -453,7 +454,15 @@ impl Unparser<'_> {
                 }))
             }
             Expr::ScalarSubquery(subq) => {
-                let sub_statement = self.plan_to_sql(subq.subquery.as_ref())?;
+                let plan = match subq.subquery.as_ref() {
+                    LogicalPlan::SubqueryAlias(alias)
+                        if alias.has_scalar_occurrence() =>
+                    {
+                        alias.input.as_ref()
+                    }
+                    plan => plan,
+                };
+                let sub_statement = self.plan_to_sql(plan)?;
                 let ast::Statement::Query(sub_query) = sub_statement else {
                     return plan_err!(
                         "Subquery must be a Query, but found {sub_statement:?}"

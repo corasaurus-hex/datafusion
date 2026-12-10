@@ -690,11 +690,38 @@ mod tests {
             "unexpected error: {err}"
         );
 
-        // A subquery base with nothing volatile in it is still emitted.
-        let pure_sql = "SELECT CASE (SELECT max(a) FROM data) WHEN 2 THEN 20 ELSE 99 END FROM data WHERE a = 1";
+        let pure_sql = "SELECT CASE (SELECT max(a) FROM (VALUES (1), (2)) t(a)) WHEN 2 THEN 20 ELSE 99 END FROM data WHERE a = 1";
         let plan = ctx.sql(pure_sql).await?.into_optimized_plan()?;
         to_substrait_plan(&plan, &ctx.state())?;
 
+        let provider_sql = "SELECT CASE (SELECT max(a) FROM data) WHEN 2 THEN 20 ELSE 99 END FROM data WHERE a = 1";
+        let plan = ctx.sql(provider_sql).await?.into_optimized_plan()?;
+        to_substrait_plan(&plan, &ctx.state())?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn distinct_scalar_occurrences_survive_roundtrip() -> Result<()> {
+        let ctx = create_context().await?;
+        ctx.sql("SET datafusion.optimizer.enable_top_down_decorrelation = true")
+            .await?;
+        let calls = Arc::new(AtomicUsize::new(0));
+        ctx.register_udf(ScalarUDF::from(CallCounter::new(Arc::clone(&calls))));
+        let plan = ctx
+            .sql("SELECT CASE WHEN (SELECT call_counter()) = (SELECT call_counter()) THEN 0 ELSE 1 END AS v")
+            .await?
+            .into_unoptimized_plan();
+
+        let encoded = to_substrait_plan(&plan, &ctx.state())?;
+        let decoded = from_substrait_plan(&ctx.state(), &encoded).await?;
+        let rows = ctx.execute_logical_plan(decoded).await?.collect().await?;
+
+        datafusion::assert_batches_eq!(
+            ["+---+", "| v |", "+---+", "| 1 |", "+---+"],
+            &rows
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
         Ok(())
     }
 

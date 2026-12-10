@@ -162,6 +162,8 @@ pub fn parse_expr(
 ) -> Result<Expr, Error> {
     use protobuf::{logical_expr_node::ExprType, window_expr_node};
 
+    let scoped = super::scalar_occurrence_decode_context(ctx);
+    let ctx = scoped.as_deref().unwrap_or(ctx);
     let expr_type = proto
         .expr_type
         .as_ref()

@@ -11,7 +11,7 @@ use crate::planner::{ContextProvider, PlannerContext, SqlToRel};
 use crate::query::{attach_sql_bindings, to_order_by_exprs_with_select};
 use crate::utils::{
     CheckColumnsMustReferenceAggregatePurpose, CheckColumnsSatisfyExprsPurpose,
-    DedupedProjection, check_columns_satisfy_exprs, extract_aliases, rebase_expr,
+    DedupedProjection, check_columns_satisfy_exprs, extract_aliases,
     references_volatile_alias, resolve_aliases_to_exprs, resolve_columns,
     resolve_positions_to_exprs, rewrite_recursive_unnest_bottom_up,
     rewrite_recursive_unnests_bottom_up, substitute_top_level_alias,
@@ -20,7 +20,9 @@ use crate::utils::{
 
 use arrow::datatypes::DataType;
 use datafusion_common::error::DataFusionErrorBuilder;
-use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_common::tree_node::{
+    Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
+};
 use datafusion_common::{
     Column, DFSchema, DFSchemaRef, DataFusionError, HashMap, Result, not_impl_err,
     plan_err,
@@ -504,25 +506,29 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 .chain(on_exprs_post_aggr.iter()),
         );
 
+        let named_windows =
+            name_effectful_slot_collisions(&window_func_exprs, plan.schema());
+
         // Process window functions after aggregation as they can reference
         // aggregate functions in their body
         let plan = if window_func_exprs.is_empty() {
             plan
         } else {
-            let plan = LogicalPlanBuilder::window_plan(plan, window_func_exprs.clone())?;
+            let plan = LogicalPlanBuilder::window_plan(plan, named_windows.clone())?;
 
             // Re-write the projection
             select_exprs_post_aggr = select_exprs_post_aggr
                 .iter()
-                .map(|expr| rebase_expr(expr, &window_func_exprs, &plan))
+                .map(|expr| rebase_slots(expr, &window_func_exprs, &named_windows, &plan))
                 .collect::<Result<Vec<Expr>>>()?;
 
             order_by_rex = order_by_rex
                 .into_iter()
                 .map(|sort_expr| {
-                    Ok(sort_expr.with_expr(rebase_expr(
+                    Ok(sort_expr.with_expr(rebase_slots(
                         &sort_expr.expr,
                         &window_func_exprs,
+                        &named_windows,
                         &plan,
                     )?))
                 })
@@ -530,7 +536,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
 
             on_exprs_post_aggr = on_exprs_post_aggr
                 .iter()
-                .map(|expr| rebase_expr(expr, &window_func_exprs, &plan))
+                .map(|expr| rebase_slots(expr, &window_func_exprs, &named_windows, &plan))
                 .collect::<Result<Vec<Expr>>>()?;
 
             plan
@@ -558,8 +564,16 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 .collect::<Result<Vec<Expr>>>()?;
 
             // Rewrite the qualify expression to reference columns from the window plan
-            let qualify_expr_post_window =
-                rebase_expr(&qualify_expr, &windows_projection_exprs, &plan)?;
+            let named_windows = named_windows
+                .iter()
+                .map(|expr| resolve_columns(expr, &plan))
+                .collect::<Result<Vec<_>>>()?;
+            let qualify_expr_post_window = rebase_slots(
+                &qualify_expr,
+                &windows_projection_exprs,
+                &named_windows,
+                &plan,
+            )?;
 
             // Validate that the qualify expression can be resolved from the window plan schema
             self.validate_schema_satisfies_exprs(
@@ -1408,9 +1422,10 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         // create the aggregate plan
         let options =
             LogicalPlanBuilderOptions::new().with_add_implicit_group_by_exprs(true);
+        let named_aggregates = name_effectful_slot_collisions(aggr_exprs, input.schema());
         let plan = LogicalPlanBuilder::from(input.clone())
             .with_options(options)
-            .aggregate(group_by_exprs.to_vec(), aggr_exprs.to_vec())?
+            .aggregate(group_by_exprs.to_vec(), named_aggregates.clone())?
             .build()?;
         let group_by_exprs = if let LogicalPlan::Aggregate(agg) = &plan {
             &agg.group_expr
@@ -1443,7 +1458,13 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 _ => aggr_projection_exprs.push(expr.clone()),
             }
         }
+        let mut named_projection_exprs = aggr_projection_exprs.clone();
         aggr_projection_exprs.extend_from_slice(aggr_exprs);
+        named_projection_exprs.extend(named_aggregates);
+        let named_projection_exprs = named_projection_exprs
+            .iter()
+            .map(|expr| resolve_columns(expr, input))
+            .collect::<Result<Vec<Expr>>>()?;
 
         // now attempt to resolve columns and replace with fully-qualified columns
         let aggr_projection_exprs = aggr_projection_exprs
@@ -1453,7 +1474,7 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
 
         // next we replace any expressions that are not a column with a column referencing
         // an output column from the aggregate schema
-        let column_exprs_post_aggr = aggr_projection_exprs
+        let column_exprs_post_aggr = named_projection_exprs
             .iter()
             .map(|expr| expr_as_column_expr(expr, input))
             .collect::<Result<Vec<Expr>>>()?;
@@ -1461,7 +1482,9 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         // next we re-write the projection
         let select_exprs_post_aggr = select_exprs
             .iter()
-            .map(|expr| rebase_expr(expr, &aggr_projection_exprs, input))
+            .map(|expr| {
+                rebase_slots(expr, &aggr_projection_exprs, &named_projection_exprs, input)
+            })
             .collect::<Result<Vec<Expr>>>()?;
 
         // finally, we have some validation that the re-written projection can be resolved
@@ -1477,8 +1500,12 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         // Rewrite the HAVING expression to use the columns produced by the
         // aggregation.
         let having_expr_post_aggr = if let Some(having_expr) = having_expr_opt {
-            let having_expr_post_aggr =
-                rebase_expr(having_expr, &aggr_projection_exprs, input)?;
+            let having_expr_post_aggr = rebase_slots(
+                having_expr,
+                &aggr_projection_exprs,
+                &named_projection_exprs,
+                input,
+            )?;
 
             check_columns_satisfy_exprs(
                 &column_exprs_post_aggr,
@@ -1496,8 +1523,12 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         // Rewrite the QUALIFY expression to use the columns produced by the
         // aggregation.
         let qualify_expr_post_aggr = if let Some(qualify_expr) = qualify_expr_opt {
-            let qualify_expr_post_aggr =
-                rebase_expr(qualify_expr, &aggr_projection_exprs, input)?;
+            let qualify_expr_post_aggr = rebase_slots(
+                qualify_expr,
+                &aggr_projection_exprs,
+                &named_projection_exprs,
+                input,
+            )?;
 
             check_columns_satisfy_exprs(
                 &column_exprs_post_aggr,
@@ -1519,8 +1550,12 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         let order_by_post_aggr = order_by_exprs
             .iter()
             .map(|sort_expr| {
-                let rewritten_expr =
-                    rebase_expr(&sort_expr.expr, &aggr_projection_exprs, input)?;
+                let rewritten_expr = rebase_slots(
+                    &sort_expr.expr,
+                    &aggr_projection_exprs,
+                    &named_projection_exprs,
+                    input,
+                )?;
 
                 // A SELECT alias in ORDER BY names that output column, also
                 // inside an expression (`ORDER BY 10 - price`). The SELECT
@@ -1582,7 +1617,9 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         // grouping column or a raw aggregate expression in ON is resolved.
         let on_exprs_post_aggr = on_exprs
             .iter()
-            .map(|expr| rebase_expr(expr, &aggr_projection_exprs, input))
+            .map(|expr| {
+                rebase_slots(expr, &aggr_projection_exprs, &named_projection_exprs, input)
+            })
             .collect::<Result<Vec<Expr>>>()?;
         check_columns_satisfy_exprs(
             &all_valid_exprs,
@@ -1889,4 +1926,47 @@ fn collect_unnest_null_handling(expr_groups: &[Vec<Expr>]) -> Result<NullHandlin
     } else {
         NullHandling::Drop
     })
+}
+
+// A rendered expression name can be shared by distinct scalar occurrences. Give
+// the later aggregate/window result its own referenceable physical slot name.
+fn name_effectful_slot_collisions(exprs: &[Expr], input: &DFSchema) -> Vec<Expr> {
+    let mut used: datafusion_common::HashSet<String> =
+        input.field_names().into_iter().collect();
+    let mut reserved = used.clone();
+    reserved.extend(exprs.iter().map(|expr| expr.schema_name().to_string()));
+    let mut next = 0;
+    exprs
+        .iter()
+        .map(|expr| {
+            let collision = !used.insert(expr.schema_name().to_string());
+            if collision && expr.contains_scalar_subquery() && expr.is_volatile() {
+                loop {
+                    let name = format!("__datafusion_scalar_slot_{next}");
+                    next += 1;
+                    if reserved.insert(name.clone()) {
+                        return expr.clone().alias(name);
+                    }
+                }
+            }
+            expr.clone()
+        })
+        .collect()
+}
+
+fn rebase_slots(
+    expr: &Expr,
+    original: &[Expr],
+    named: &[Expr],
+    plan: &LogicalPlan,
+) -> Result<Expr> {
+    expr.clone()
+        .transform_down(|expr| {
+            if let Some(i) = original.iter().position(|original| original == &expr) {
+                Ok(Transformed::yes(expr_as_column_expr(&named[i], plan)?))
+            } else {
+                Ok(Transformed::no(expr))
+            }
+        })
+        .data()
 }

@@ -35,6 +35,8 @@ mod udwf;
 
 pub mod arguments;
 pub mod conditional_expressions;
+#[doc(hidden)]
+pub mod dependent_scalar;
 pub mod execution_props;
 pub mod expr;
 pub mod expr_fn;

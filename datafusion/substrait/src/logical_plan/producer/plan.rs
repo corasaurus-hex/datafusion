@@ -5,9 +5,12 @@
 use crate::logical_plan::producer::{
     DefaultSubstraitProducer, SubstraitProducer, to_substrait_named_struct,
 };
+use crate::logical_plan::{SCALAR_OCCURRENCE_TYPE, ScalarOccurrence};
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::{LogicalPlan, SubqueryAlias};
-use substrait::proto::{Plan, PlanRel, Rel, RelRoot, plan_rel};
+use pbjson_types::Any;
+use prost::Message;
+use substrait::proto::{ExtensionSingleRel, Plan, PlanRel, Rel, RelRoot, plan_rel, rel};
 use substrait::version;
 
 /// Convert DataFusion LogicalPlan to Substrait Plan
@@ -45,7 +48,25 @@ pub fn from_subquery_alias(
     producer: &mut impl SubstraitProducer,
     alias: &SubqueryAlias,
 ) -> datafusion::common::Result<Box<Rel>> {
-    // Do nothing if encounters SubqueryAlias
-    // since there is no corresponding relation type in Substrait
-    producer.handle_plan(alias.input.as_ref())
+    let input = producer.handle_plan(alias.input.as_ref())?;
+    let Some(id) = alias.scalar_occurrence() else {
+        return Ok(input);
+    };
+    // Losing the occurrence can make a decoder merge separate observable calls.
+    let occurrence = ScalarOccurrence {
+        id: Some(id),
+        alias: alias.alias.to_string(),
+    };
+    Ok(Box::new(Rel {
+        rel_type: Some(rel::RelType::ExtensionSingle(Box::new(
+            ExtensionSingleRel {
+                common: None,
+                input: Some(input),
+                detail: Some(Any {
+                    type_url: SCALAR_OCCURRENCE_TYPE.to_owned(),
+                    value: occurrence.encode_to_vec().into(),
+                }),
+            },
+        ))),
+    }))
 }

@@ -197,5 +197,30 @@ ORDER BY o.k;
 2 false
 3 true
 
+# A skipped scalar must not evaluate its build or check its cardinality.
+query I
+SELECT CASE WHEN o.active THEN (SELECT v FROM (VALUES (1), (2)) AS i(v)) ELSE 7 END
+FROM (VALUES (FALSE), (NULL)) AS o(active);
+----
+7
+7
+
+query II rowsort
+SELECT o.k, CASE WHEN o.active THEN (
+    SELECT CAST(i.v AS BIGINT) FROM (VALUES (1, '5'), (2, 'bad')) AS i(k, v) WHERE i.k = o.k
+) ELSE 7 END
+FROM (VALUES (1, TRUE), (2, FALSE), (2, NULL), (3, TRUE)) AS o(k, active);
+----
+1 5
+2 7
+2 7
+3 NULL
+
+statement error Scalar subquery returned more than one row
+SELECT CASE WHEN o.active THEN (
+    SELECT i.v FROM (VALUES (1, 5), (2, 9), (2, 9)) AS i(k, v) WHERE i.k = o.k
+) ELSE 7 END
+FROM (VALUES (1, TRUE), (2, TRUE)) AS o(k, active);
+
 statement ok
 RESET datafusion.optimizer.enable_top_down_decorrelation;

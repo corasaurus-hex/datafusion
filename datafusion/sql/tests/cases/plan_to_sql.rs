@@ -104,6 +104,12 @@ fn roundtrip_expr(table: TableReference, sql: &str) -> Result<String> {
 /// and aliases nested under a top-level alias, which replaces their names.
 fn normalize_aliases(plan: LogicalPlan) -> Result<LogicalPlan> {
     plan.transform_up_with_subqueries(|plan| {
+        // A fresh parse assigns fresh identities to the same scalar syntax sites.
+        if let LogicalPlan::SubqueryAlias(alias) = &plan
+            && alias.has_scalar_occurrence()
+        {
+            return Ok(Transformed::yes(alias.input.as_ref().clone()));
+        }
         plan.map_expressions(|expr| {
             let Expr::Alias(alias) = expr else {
                 return Ok(Transformed::no(expr));

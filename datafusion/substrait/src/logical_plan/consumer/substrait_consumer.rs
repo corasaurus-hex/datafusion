@@ -13,6 +13,7 @@ use crate::extensions::Extensions;
 use crate::logical_plan::consumer::{
     field_from_substrait_type_without_names, from_lambda,
 };
+use crate::logical_plan::{SCALAR_OCCURRENCE_TYPE, ScalarOccurrence};
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion::catalog::TableProvider;
@@ -23,9 +24,10 @@ use datafusion::common::{
 };
 use datafusion::execution::{FunctionRegistry, SessionState};
 use datafusion::logical_expr::expr::LambdaVariable;
-use datafusion::logical_expr::{Expr, Extension, LogicalPlan};
+use datafusion::logical_expr::{Expr, Extension, LogicalPlan, SubqueryAlias};
+use prost::Message;
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use substrait::proto::expression as substrait_expression;
 use substrait::proto::expression::{
     Enum, FieldReference, IfThen, Literal, MultiOrList, Nested, ScalarFunction,
@@ -587,6 +589,26 @@ impl SubstraitConsumer for DefaultSubstraitConsumer<'_> {
         let Some(ext_detail) = &rel.detail else {
             return substrait_err!("Unexpected empty detail in ExtensionSingleRel");
         };
+        if ext_detail.type_url == SCALAR_OCCURRENCE_TYPE {
+            let occurrence = match ScalarOccurrence::decode(ext_detail.value.clone()) {
+                Ok(occurrence) => occurrence,
+                Err(error) => {
+                    return substrait_err!("Invalid scalar occurrence: {error}");
+                }
+            };
+            let Some(id) = occurrence.id else {
+                return substrait_err!("Missing scalar occurrence ID");
+            };
+            let Some(input) = &rel.input else {
+                return substrait_err!("Missing scalar occurrence input");
+            };
+            let input = Arc::new(self.consume_rel(input, context).await?);
+            let alias = SubqueryAlias::try_new(input, occurrence.alias)?;
+            let mut identities = context.scalar_occurrences.lock().unwrap();
+            return Ok(LogicalPlan::SubqueryAlias(
+                alias.with_decoded_scalar_occurrence(id, &mut identities),
+            ));
+        }
         let plan = self
             .state
             .serializer_registry()
@@ -634,6 +656,7 @@ pub struct SubstraitConsumerContext {
     lambda_parameters: VecDeque<Vec<FieldRef>>,
     next_lambda_parameter: usize,
     extensions: ContextExtensions,
+    scalar_occurrences: Arc<Mutex<HashMap<u64, u64>>>,
 }
 
 impl SubstraitConsumerContext {

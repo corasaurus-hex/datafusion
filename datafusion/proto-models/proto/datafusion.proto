@@ -52,6 +52,7 @@ message LogicalPlanNode {
     AsOfJoinNode as_of_join = 35;
     MaterializedCteNode materialized_cte = 36;
     MaterializedCteScanNode materialized_cte_scan = 37;
+    ScalarOccurrenceNode scalar_occurrence = 38;
   }
 }
 
@@ -482,6 +483,12 @@ message SubqueryAliasNode {
   reserved 2; // Was string alias
   LogicalPlanNode input = 1;
   TableReference alias = 3;
+}
+
+message ScalarOccurrenceNode {
+  SubqueryAliasNode alias = 1;
+  // Decimal identity local to one encoded plan or expression.
+  string id = 2;
 }
 
 // logical expressions
@@ -925,6 +932,7 @@ message PhysicalPlanNode {
     DataSinkExecNode data_sink = 43;
     MaterializedCteExecNode materialized_cte = 44;
     MaterializedCteScanExecNode materialized_cte_scan = 45;
+    ScalarDemandExecNode scalar_demand = 46;
   }
 }
 
@@ -1833,6 +1841,11 @@ message BufferExecNode {
 message ScalarSubqueryExecNode {
   PhysicalPlanNode input = 1;
   repeated PhysicalPlanNode subqueries = 2;
+}
+
+message ScalarDemandExecNode {
+  PhysicalPlanNode input = 1;
+  repeated PhysicalExprNode exprs = 2;
 }
 
 message MaterializedCteExecNode {

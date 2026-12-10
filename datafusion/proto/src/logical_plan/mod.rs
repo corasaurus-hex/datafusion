@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Debug;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::protobuf::{
     ColumnUnnestListItem, ColumnUnnestListRecursion, CteWorkTableScanNode,
@@ -78,6 +78,26 @@ use prost::bytes::BufMut;
 pub mod file_formats;
 pub mod from_proto;
 pub mod to_proto;
+
+// The wire IDs are local to each payload. Two independent decodes of the same
+// bytes must not cause an optimizer to share observable work across plans.
+#[derive(Debug, Default)]
+struct DecodedScalarOccurrences(Mutex<HashMap<u64, u64>>);
+
+fn scalar_occurrence_decode_context(ctx: &TaskContext) -> Option<Box<TaskContext>> {
+    let config = ctx.session_config();
+    if config.get_extension::<DecodedScalarOccurrences>().is_some() {
+        None
+    } else {
+        Some(Box::new(
+            ctx.clone().with_session_config(
+                config
+                    .clone()
+                    .with_extension(Arc::new(DecodedScalarOccurrences::default())),
+            ),
+        ))
+    }
+}
 
 pub trait AsLogicalPlan: Debug + Send + Sync + Clone {
     fn try_decode(buf: &[u8]) -> Result<Self>
@@ -530,6 +550,16 @@ fn functional_dependencies_from_proto(
         .map(FunctionalDependencies::new)
 }
 
+fn decode_subquery_alias(
+    plan: &protobuf::SubqueryAliasNode,
+    ctx: &TaskContext,
+    extension_codec: &dyn LogicalExtensionCodec,
+) -> Result<SubqueryAlias> {
+    let input: LogicalPlan = into_logical_plan!(plan.input, ctx, extension_codec)?;
+    let alias = from_table_reference(plan.alias.as_ref(), "SubqueryAlias")?;
+    SubqueryAlias::try_new(Arc::new(input), alias)
+}
+
 impl AsLogicalPlan for LogicalPlanNode {
     fn try_decode(buf: &[u8]) -> Result<Self>
     where
@@ -554,6 +584,8 @@ impl AsLogicalPlan for LogicalPlanNode {
         ctx: &TaskContext,
         extension_codec: &dyn LogicalExtensionCodec,
     ) -> Result<LogicalPlan> {
+        let scoped = scalar_occurrence_decode_context(ctx);
+        let ctx = scoped.as_deref().unwrap_or(ctx);
         let plan = self.logical_plan_type.as_ref().ok_or_else(|| {
             proto_error(format!(
                 "logical_plan::from_proto() Unsupported logical plan '{self:?}'"
@@ -1052,14 +1084,26 @@ impl AsLogicalPlan for LogicalPlanNode {
                     .explain_option_format(explain_option)?
                     .build()
             }
-            LogicalPlanType::SubqueryAlias(aliased_relation) => {
-                let input: LogicalPlan =
-                    into_logical_plan!(aliased_relation.input, ctx, extension_codec)?;
-                let alias = from_table_reference(
-                    aliased_relation.alias.as_ref(),
-                    "SubqueryAlias",
-                )?;
-                LogicalPlanBuilder::from(input).alias(alias)?.build()
+            LogicalPlanType::SubqueryAlias(alias) => {
+                decode_subquery_alias(alias, ctx, extension_codec)
+                    .map(LogicalPlan::SubqueryAlias)
+            }
+            LogicalPlanType::ScalarOccurrence(occurrence) => {
+                let protobuf::ScalarOccurrenceNode { alias, id } = occurrence.as_ref();
+                let alias = alias.as_deref().ok_or_else(|| {
+                    proto_error("ScalarOccurrence was missing its alias")
+                })?;
+                let id = id.parse::<u64>().map_err(|e| {
+                    proto_error(format!("Invalid ScalarOccurrence id: {e}"))
+                })?;
+                let alias = decode_subquery_alias(alias, ctx, extension_codec)?;
+                let remapped = ctx
+                    .session_config()
+                    .get_extension::<DecodedScalarOccurrences>()
+                    .expect("decode context has a scalar occurrence scope");
+                let alias = alias
+                    .with_decoded_scalar_occurrence(id, &mut remapped.0.lock().unwrap());
+                Ok(LogicalPlan::SubqueryAlias(alias))
             }
             LogicalPlanType::Limit(limit) => {
                 let input: LogicalPlan =
@@ -2015,18 +2059,26 @@ impl AsLogicalPlan for LogicalPlanNode {
                     extension_codec,
                 )
             }
-            LogicalPlan::SubqueryAlias(SubqueryAlias { input, alias, .. }) => {
+            LogicalPlan::SubqueryAlias(alias_plan @ SubqueryAlias { input, alias, .. }) => {
                 let input: LogicalPlanNode = LogicalPlanNode::try_from_logical_plan(
                     input.as_ref(),
                     extension_codec,
                 )?;
+                let alias = Box::new(protobuf::SubqueryAliasNode {
+                    input: Some(Box::new(input)),
+                    alias: Some(protobuf::TableReference::from(alias.clone())),
+                });
+                // An older decoder must fail rather than discard the occurrence.
+                let node = if let Some(id) = alias_plan.scalar_occurrence() {
+                    LogicalPlanType::ScalarOccurrence(Box::new(protobuf::ScalarOccurrenceNode {
+                        alias: Some(alias),
+                        id: id.to_string(),
+                    }))
+                } else {
+                    LogicalPlanType::SubqueryAlias(alias)
+                };
                 Ok(LogicalPlanNode {
-                    logical_plan_type: Some(LogicalPlanType::SubqueryAlias(Box::new(
-                        protobuf::SubqueryAliasNode {
-                            input: Some(Box::new(input)),
-                            alias: Some(protobuf::TableReference::from((*alias).clone())),
-                        },
-                    ))),
+                    logical_plan_type: Some(node),
                 })
             }
             LogicalPlan::Limit(limit) => {

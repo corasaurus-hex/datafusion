@@ -109,7 +109,7 @@ fn exact_type(data_type: &DataType) -> bool {
 
 // The eager bounded route can change which rows evaluate an expression.
 // Restrict it to repeatable operations that cannot fail on those rows.
-fn total(expr: &Expr, schema: &DFSchema, outer: bool) -> Result<bool> {
+pub(super) fn total(expr: &Expr, schema: &DFSchema, outer: bool) -> Result<bool> {
     Ok(match expr {
         Expr::Column(_) | Expr::Literal(_, _) => true,
         Expr::OuterReferenceColumn(field, _) => outer && exact_type(field.data_type()),
@@ -615,7 +615,7 @@ impl<'a> Frontier<'a> {
     }
 }
 
-fn column_at(schema: &DFSchema, slot: usize) -> Expr {
+pub(super) fn column_at(schema: &DFSchema, slot: usize) -> Expr {
     let (relation, field) = schema.qualified_field(slot);
     Expr::Column(Column::new(relation.cloned(), field.name()))
 }

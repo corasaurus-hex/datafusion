@@ -2305,6 +2305,7 @@ impl Expr {
                 WindowFunctionDefinition::WindowUDF(func) => func.signature().volatility,
             },
             Expr::HigherOrderFunction(func) => func.func.signature().volatility,
+            Expr::ScalarSubquery(subquery) => return subquery.has_scalar_occurrence(),
             _ => return false,
         };
         volatility == Volatility::Volatile

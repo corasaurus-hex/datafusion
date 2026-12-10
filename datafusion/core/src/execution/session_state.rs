@@ -867,6 +867,15 @@ impl SessionState {
                 Err(e) => return Err(e),
             };
 
+            let analyzed_plan = if self
+                .config_options()
+                .optimizer
+                .enable_top_down_decorrelation
+            {
+                crate::physical_planner::demand::lower_live_prefixes(analyzed_plan)?
+            } else {
+                analyzed_plan
+            };
             // to delineate the analyzer & optimizer phases in explain output
             stringified_plans
                 .push(analyzed_plan.to_stringified(PlanType::FinalAnalyzedLogicalPlan));
@@ -907,6 +916,15 @@ impl SessionState {
                 &self.options(),
                 |_, _| {},
             )?;
+            let analyzed_plan = if self
+                .config_options()
+                .optimizer
+                .enable_top_down_decorrelation
+            {
+                crate::physical_planner::demand::lower_live_prefixes(analyzed_plan)?
+            } else {
+                analyzed_plan
+            };
             self.inner
                 .optimizer
                 .optimize(analyzed_plan, self, |_, _| {})

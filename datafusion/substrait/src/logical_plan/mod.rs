@@ -4,3 +4,14 @@
 
 pub mod consumer;
 pub mod producer;
+
+const SCALAR_OCCURRENCE_TYPE: &str =
+    "type.googleapis.com/datafusion.substrait.v1.ScalarOccurrence";
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct ScalarOccurrence {
+    #[prost(uint64, optional, tag = "1")]
+    id: Option<u64>,
+    #[prost(string, tag = "2")]
+    alias: String,
+}

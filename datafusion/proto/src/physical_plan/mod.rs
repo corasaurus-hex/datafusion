@@ -68,7 +68,7 @@ use datafusion_physical_plan::proto::{
     execution_plan_names,
 };
 use datafusion_physical_plan::repartition::RepartitionExec;
-use datafusion_physical_plan::scalar_subquery::ScalarSubqueryExec;
+use datafusion_physical_plan::scalar_subquery::{ScalarDemandExec, ScalarSubqueryExec};
 use datafusion_physical_plan::sorts::sort::SortExec;
 use datafusion_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion_physical_plan::union::{InterleaveExec, UnionExec};
@@ -1325,6 +1325,9 @@ pub trait PhysicalPlanNodeExt: Sized {
             }
             PhysicalPlanType::Buffer(_) => {
                 BufferExec::try_from_proto(self.node(), &decode_ctx)
+            }
+            PhysicalPlanType::ScalarDemand(_) => {
+                ScalarDemandExec::try_from_proto(self.node(), &decode_ctx)
             }
             PhysicalPlanType::ScalarSubquery(_) => {
                 ScalarSubqueryExec::try_from_proto(self.node(), &decode_ctx)

@@ -473,13 +473,28 @@ than non-correlated subqueries.
 ### Non-correlated subqueries
 
 In a **non-correlated** subquery, the inner query _doesn't_ depend on the outer
-query and executes independently.
-The inner query executes first, and then passes the results to the outer query.
+query. An independent scalar subquery can share its result across outer rows.
 
 ### Scalar subqueries
 
 A **scalar** subquery returns a single value (one column of one row).
 If no rows are returned, the subquery returns NULL.
+
+With top-down decorrelation enabled, a scalar subquery in a `CASE` arm in a
+projection runs when an input row selects that arm. In this example both
+rows return `7`. If a row selects the `THEN` arm, the subquery raises a
+cardinality error because it returns two rows.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT CASE WHEN o.active THEN (SELECT i.n FROM (VALUES (1), (2)) AS i(n))
+            ELSE 7
+       END AS result
+FROM (VALUES (false), (NULL)) AS o(active);
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
 
 ### Non-scalar subqueries
 

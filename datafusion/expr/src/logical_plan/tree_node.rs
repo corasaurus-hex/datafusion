@@ -177,11 +177,13 @@ impl TreeNode for LogicalPlan {
                 input,
                 alias,
                 schema,
+                scalar_occurrence,
             }) => input.map_elements(f)?.update_data(|input| {
                 LogicalPlan::SubqueryAlias(SubqueryAlias {
                     input,
                     alias,
                     schema,
+                    scalar_occurrence,
                 })
             }),
             LogicalPlan::Extension(extension) => rewrite_extension_inputs(extension, f)?

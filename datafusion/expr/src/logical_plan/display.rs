@@ -56,6 +56,11 @@ impl<'n> TreeNodeVisitor<'n> for IndentVisitor<'_, '_> {
         &mut self,
         plan: &'n LogicalPlan,
     ) -> datafusion_common::Result<TreeNodeRecursion> {
+        if !self.with_schema
+            && matches!(plan, LogicalPlan::SubqueryAlias(alias) if alias.has_scalar_occurrence())
+        {
+            return Ok(TreeNodeRecursion::Continue);
+        }
         if self.indent > 0 {
             writeln!(self.f)?;
         }
@@ -71,9 +76,13 @@ impl<'n> TreeNodeVisitor<'n> for IndentVisitor<'_, '_> {
 
     fn f_up(
         &mut self,
-        _plan: &'n LogicalPlan,
+        plan: &'n LogicalPlan,
     ) -> datafusion_common::Result<TreeNodeRecursion> {
-        self.indent -= 1;
+        if self.with_schema
+            || !matches!(plan, LogicalPlan::SubqueryAlias(alias) if alias.has_scalar_occurrence())
+        {
+            self.indent -= 1;
+        }
         Ok(TreeNodeRecursion::Continue)
     }
 }

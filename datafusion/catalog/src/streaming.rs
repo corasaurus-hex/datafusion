@@ -66,6 +66,18 @@ impl StreamingTable {
         self
     }
 
+    /// Returns whether the provider declares an unbounded stream.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn is_infinite(&self) -> bool {
+        self.infinite
+    }
+
     /// Sets the existing ordering of streaming table.
     pub fn with_sort_order(mut self, sort_order: Vec<SortExpr>) -> Self {
         self.sort_order = sort_order;

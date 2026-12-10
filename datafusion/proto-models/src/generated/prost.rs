@@ -5,7 +5,7 @@
 pub struct LogicalPlanNode {
     #[prost(
         oneof = "logical_plan_node::LogicalPlanType",
-        tags = "1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37"
+        tags = "1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38"
     )]
     pub logical_plan_type: ::core::option::Option<logical_plan_node::LogicalPlanType>,
 }
@@ -85,6 +85,8 @@ pub mod logical_plan_node {
         MaterializedCte(::prost::alloc::boxed::Box<super::MaterializedCteNode>),
         #[prost(message, tag = "37")]
         MaterializedCteScan(super::MaterializedCteScanNode),
+        #[prost(message, tag = "38")]
+        ScalarOccurrence(::prost::alloc::boxed::Box<super::ScalarOccurrenceNode>),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -824,6 +826,14 @@ pub struct SubqueryAliasNode {
     #[prost(message, optional, tag = "3")]
     pub alias: ::core::option::Option<TableReference>,
 }
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ScalarOccurrenceNode {
+    #[prost(message, optional, boxed, tag = "1")]
+    pub alias: ::core::option::Option<::prost::alloc::boxed::Box<SubqueryAliasNode>>,
+    /// Decimal identity local to one encoded plan or expression.
+    #[prost(string, tag = "2")]
+    pub id: ::prost::alloc::string::String,
+}
 /// logical expressions
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct LogicalExprNode {
@@ -1397,7 +1407,7 @@ pub mod table_reference {
 pub struct PhysicalPlanNode {
     #[prost(
         oneof = "physical_plan_node::PhysicalPlanType",
-        tags = "3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23, 25, 26, 27, 30, 32, 33, 34, 36, 37, 39, 40, 41, 42, 43, 44, 45"
+        tags = "3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23, 25, 26, 27, 30, 32, 33, 34, 36, 37, 39, 40, 41, 42, 43, 44, 45, 46"
     )]
     pub physical_plan_type: ::core::option::Option<physical_plan_node::PhysicalPlanType>,
 }
@@ -1479,6 +1489,8 @@ pub mod physical_plan_node {
         MaterializedCte(::prost::alloc::boxed::Box<super::MaterializedCteExecNode>),
         #[prost(message, tag = "45")]
         MaterializedCteScan(super::MaterializedCteScanExecNode),
+        #[prost(message, tag = "46")]
+        ScalarDemand(::prost::alloc::boxed::Box<super::ScalarDemandExecNode>),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -2770,6 +2782,13 @@ pub struct ScalarSubqueryExecNode {
     pub input: ::core::option::Option<::prost::alloc::boxed::Box<PhysicalPlanNode>>,
     #[prost(message, repeated, tag = "2")]
     pub subqueries: ::prost::alloc::vec::Vec<PhysicalPlanNode>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ScalarDemandExecNode {
+    #[prost(message, optional, boxed, tag = "1")]
+    pub input: ::core::option::Option<::prost::alloc::boxed::Box<PhysicalPlanNode>>,
+    #[prost(message, repeated, tag = "2")]
+    pub exprs: ::prost::alloc::vec::Vec<PhysicalExprNode>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct MaterializedCteExecNode {

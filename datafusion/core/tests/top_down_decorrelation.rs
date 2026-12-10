@@ -8,6 +8,8 @@ mod cases;
 mod consumers;
 #[path = "top_down_decorrelation/frontier.rs"]
 mod frontier;
+#[path = "top_down_decorrelation/live_inner.rs"]
+mod live_inner;
 #[path = "top_down_decorrelation/oracle.rs"]
 mod oracle;
 
