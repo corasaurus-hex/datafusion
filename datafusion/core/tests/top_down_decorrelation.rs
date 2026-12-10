@@ -4,6 +4,8 @@
 
 #[path = "top_down_decorrelation/cases.rs"]
 mod cases;
+#[path = "top_down_decorrelation/frontier.rs"]
+mod frontier;
 #[path = "top_down_decorrelation/oracle.rs"]
 mod oracle;
 
@@ -348,11 +350,24 @@ async fn raw_dataframe_exists_keeps_its_public_projection() -> DFResult<()> {
     let right = inner
         .filter(col("i.k").eq(captured))?
         .into_unoptimized_plan();
-    let rows = outer
+    let query = outer
         .filter(exists(Arc::new(right)))?
-        .select(vec![col("o.payload"), col("o.k")])?
-        .collect()
-        .await?;
+        .select(vec![col("o.payload"), col("o.k")])?;
+    let state = ctx.state();
+    let mut observed = false;
+    let _ = state.analyzer().execute_and_check(
+        query.logical_plan().clone(),
+        state.config_options(),
+        |plan, rule| {
+            if rule.name() == "top_down_decorrelation_analysis" {
+                observed = plan
+                    .exists(|node| Ok(matches!(node, LogicalPlan::MaterializedCte(_))))
+                    .unwrap();
+            }
+        },
+    )?;
+    assert!(observed);
+    let rows = query.collect().await?;
     datafusion::assert_batches_eq!(
         [
             "+---------+---+",

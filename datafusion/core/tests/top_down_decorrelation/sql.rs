@@ -148,6 +148,13 @@ impl Renderer {
                 comparison(*op),
                 self.expr(right, scope)
             ),
+            Expr::And(left, right) => {
+                format!(
+                    "({} AND {})",
+                    self.expr(left, scope),
+                    self.expr(right, scope)
+                )
+            }
             Expr::Divide(left, right) => {
                 format!("({} / {})", self.expr(left, scope), self.expr(right, scope))
             }

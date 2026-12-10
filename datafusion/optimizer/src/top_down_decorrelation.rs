@@ -2,7 +2,9 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! Scope and access analysis for top-down decorrelation.
+//! Scoped access analysis and top-down decorrelation.
+
+mod frontier;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -52,7 +54,7 @@ impl AnalyzerRule for ObserveBindings {
     fn analyze(&self, plan: LogicalPlan, _: &ConfigOptions) -> Result<LogicalPlan> {
         let analysis = BindingIndex::build(&plan)?;
         log::debug!("{analysis:?}");
-        Ok(plan)
+        frontier::rewrite(plan, &analysis)
     }
 }
 
@@ -218,6 +220,7 @@ struct BindingIndex {
     sql: Vec<Arc<SqlBindingAnnotations>>,
     sql_references: HashMap<*const Field, SqlOuterReference>,
     unresolved: Vec<DataFusionError>,
+    references: BTreeMap<OperatorId, HashMap<(*const Field, Column), Binding>>,
 }
 
 impl std::fmt::Debug for BindingIndex {
@@ -435,14 +438,20 @@ impl BindingIndex {
             if let Expr::OuterReferenceColumn(field, column) = expr {
                 let annotated = self.sql_references.get(&Arc::as_ptr(field));
                 match resolve(field, column, scopes, annotated) {
-                    Ok((dependency, binding)) => self.dependencies[dependency]
-                        .accesses
-                        .entry(incoming)
-                        .or_default()
-                        .push(Access {
-                            at: evaluation,
-                            binding,
-                        }),
+                    Ok((dependency, binding)) => {
+                        self.dependencies[dependency]
+                            .accesses
+                            .entry(incoming)
+                            .or_default()
+                            .push(Access {
+                                at: evaluation,
+                                binding,
+                            });
+                        self.references
+                            .entry(evaluation.operator)
+                            .or_default()
+                            .insert((Arc::as_ptr(field), column.clone()), binding);
+                    }
                     Err(error) => self.unresolved.push(error),
                 }
             }
@@ -530,14 +539,20 @@ fn resolve(
             column.quoted_flat_name()
         )
     };
-    let select = |scope: &Scope, slot| {
-        (
+    let select = |scope: &Scope, slot, candidate: &FieldRef| {
+        if candidate.data_type() != field.data_type() {
+            return datafusion_common::plan_err!(
+                "outer reference {} does not match the type of its binding",
+                column.quoted_flat_name()
+            );
+        }
+        Ok((
             scope.dependency,
             Binding {
                 owner: scope.owner,
                 slot,
             },
-        )
+        ))
     };
     if let Some(reference) = annotated {
         let scope = scopes
@@ -554,17 +569,17 @@ fn resolve(
         // The binder's column ordinal is valid when the evaluation input is
         // unchanged. When rebasing reordered it, prefer the original provider
         // field and otherwise require a unique matching name in that frame.
-        if let Some((slot, _)) = fields().find(|(slot, (_, candidate))| {
+        if let Some((slot, (_, candidate))) = fields().find(|(slot, (_, candidate))| {
             *slot == reference.slot && Arc::ptr_eq(candidate, &reference.source)
         }) {
-            return Ok(select(scope, slot));
+            return select(scope, slot, candidate);
         }
         let mut matches = fields();
-        let (slot, _) = matches.next().ok_or_else(missing)?;
+        let (slot, (_, candidate)) = matches.next().ok_or_else(missing)?;
         if matches.next().is_some() {
             return Err(ambiguous());
         }
-        return Ok(select(scope, slot));
+        return select(scope, slot, candidate);
     }
 
     let mut matches = scopes.iter().flat_map(|scope| {
@@ -576,19 +591,21 @@ fn resolve(
             })
     });
     let (scope, slot, candidate) = matches.next().ok_or_else(missing)?;
-    let mut identity = Arc::ptr_eq(field, candidate).then_some((scope, slot));
+    let mut identity = Arc::ptr_eq(field, candidate).then_some((scope, slot, candidate));
     let mut unique_name = true;
     for (scope, slot, candidate) in matches {
         unique_name = false;
-        if Arc::ptr_eq(field, candidate) && identity.replace((scope, slot)).is_some() {
+        if Arc::ptr_eq(field, candidate)
+            && identity.replace((scope, slot, candidate)).is_some()
+        {
             return Err(ambiguous());
         }
     }
     if unique_name {
-        return Ok(select(scope, slot));
+        return select(scope, slot, candidate);
     }
-    let (scope, slot) = identity.ok_or_else(ambiguous)?;
-    Ok(select(scope, slot))
+    let (scope, slot, candidate) = identity.ok_or_else(ambiguous)?;
+    select(scope, slot, candidate)
 }
 
 #[cfg(test)]

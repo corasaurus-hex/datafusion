@@ -42,3 +42,45 @@ FROM (VALUES (1, 10), (2, 20)) o(k, payload) CROSS JOIN (VALUES (3)) j(k)
 WHERE EXISTS (SELECT 1 FROM (VALUES (1), (4)) i(k) WHERE i.k = o.k);
 ----
 10 1 3
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+# The inner subquery captures both its parent and grandparent.
+query I rowsort
+SELECT o.k
+FROM (VALUES (1), (1), (2), (NULL)) o(k)
+WHERE EXISTS (
+    SELECT 1 FROM (VALUES (1), (2), (NULL)) i(k)
+    WHERE EXISTS (
+        SELECT 1 FROM (VALUES (1), (2)) j(k)
+        WHERE j.k = o.k AND j.k = i.k
+    )
+);
+----
+1
+1
+2
+
+query I rowsort
+SELECT o.k
+FROM (VALUES (1), (1), (2), (NULL)) o(k)
+WHERE EXISTS (SELECT 1 FROM (VALUES (o.k), (o.k)) i(k) WHERE i.k = 1);
+----
+1
+1
+
+# Matching a NULL binding back to the outer occurrence preserves the NULLs
+# selected by the user's ordinary null-safe comparison.
+query I rowsort
+SELECT o.k
+FROM (VALUES (1), (NULL), (NULL)) o(k)
+WHERE EXISTS (
+    SELECT 1 FROM (VALUES (2), (NULL)) i(k) WHERE i.k IS NOT DISTINCT FROM o.k
+);
+----
+NULL
+NULL
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;

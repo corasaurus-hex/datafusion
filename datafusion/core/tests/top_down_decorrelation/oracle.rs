@@ -144,6 +144,7 @@ pub(super) enum Expr {
     },
     Literal(Value),
     Compare(Comparison, Box<Expr>, Box<Expr>),
+    And(Box<Expr>, Box<Expr>),
     Divide(Box<Expr>, Box<Expr>),
     Case {
         when: Box<Expr>,
@@ -174,7 +175,10 @@ impl Expr {
         match self {
             Self::Column { ty, .. } => *ty,
             Self::Literal(value) => value.ty(),
-            Self::Compare(..) | Self::Quantified { .. } | Self::Exists(_) => Type::Bool,
+            Self::Compare(..)
+            | Self::And(..)
+            | Self::Quantified { .. }
+            | Self::Exists(_) => Type::Bool,
             Self::Divide(..) => Type::Int,
             Self::Case { then, .. } | Self::Probe(_, then) => then.ty(),
             Self::Scalar(relation) => relation.types()[0],
@@ -190,6 +194,15 @@ impl Expr {
                     left.evaluate(calls, scope)?,
                     right.evaluate(calls, scope)?,
                 )))
+            }
+            Self::And(left, right) => {
+                let left = left.evaluate(calls, scope)?.truth();
+                let right = right.evaluate(calls, scope)?.truth();
+                Ok(Value::Bool(match (left, right) {
+                    (Truth::False, _) | (_, Truth::False) => Truth::False,
+                    (Truth::True, Truth::True) => Truth::True,
+                    _ => Truth::Unknown,
+                }))
             }
             Self::Divide(left, right) => match (
                 left.evaluate(calls, scope)?.int(),

@@ -1635,8 +1635,8 @@ config_namespace! {
     ///
     /// [`SessionConfig`]: https://docs.rs/datafusion/latest/datafusion/prelude/struct.SessionConfig.html
     pub struct OptimizerOptions {
-        /// Collect scope and slot information for the experimental top-down
-        /// decorrelator. Queries still use the ordinary optimizer and executor.
+        /// Enable experimental top-down decorrelation for supported EXISTS
+        /// predicates. Other queries use the ordinary optimizer and executor.
         pub enable_top_down_decorrelation: bool, default = false
 
         /// When set to true, the optimizer will push a limit operation into
