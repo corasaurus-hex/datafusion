@@ -263,7 +263,7 @@ impl Frontier<'_> {
                 result = self.exists(result, owner)?;
             } else {
                 let (mut evaluated, predicate) =
-                    self.projected_consumer(result, owner)?;
+                    self.projected_consumer(result, owner, None)?;
                 evaluated.plan = Arc::new(LogicalPlan::Filter(Filter::try_new(
                     predicate,
                     evaluated.plan,

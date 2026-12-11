@@ -12,6 +12,7 @@ mod utils;
 
 use self::dialect::{DefaultDialect, Dialect};
 use crate::unparser::extension_unparser::UserDefinedLogicalNodeUnparser;
+use datafusion_expr::expr::SqlAggregateBinding;
 pub use expr::expr_to_sql;
 pub use plan::plan_to_sql;
 use std::sync::Arc;
@@ -45,6 +46,7 @@ pub struct Unparser<'a> {
     dialect: &'a dyn Dialect,
     pretty: bool,
     extension_unparsers: Vec<Arc<dyn UserDefinedLogicalNodeUnparser>>,
+    outer_aggregates: Option<Arc<std::collections::HashMap<usize, SqlAggregateBinding>>>,
 }
 
 impl<'a> Unparser<'a> {
@@ -53,6 +55,7 @@ impl<'a> Unparser<'a> {
             dialect,
             pretty: false,
             extension_unparsers: vec![],
+            outer_aggregates: None,
         }
     }
 
@@ -119,10 +122,6 @@ impl<'a> Unparser<'a> {
 
 impl Default for Unparser<'_> {
     fn default() -> Self {
-        Self {
-            dialect: &DefaultDialect {},
-            pretty: false,
-            extension_unparsers: vec![],
-        }
+        Self::new(&DefaultDialect {})
     }
 }

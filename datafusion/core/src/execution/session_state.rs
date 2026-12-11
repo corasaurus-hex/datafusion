@@ -2308,7 +2308,13 @@ impl ContextProvider for SessionContextProvider<'_> {
         let provider = tbl_func
             .create_table_provider_with_args(TableFunctionArgs::new(&args, self.state))?;
 
-        Ok(provider_as_source(provider))
+        Ok(
+            datafusion_catalog::default_table_source::table_function_provider_as_source(
+                provider,
+                name.to_owned(),
+                args,
+            ),
+        )
     }
 
     fn has_table_function(&self, name: &str) -> bool {

@@ -631,7 +631,17 @@ impl Unparser<'_> {
             Expr::Placeholder(p) => {
                 Ok(ast::Expr::value(ast::Value::Placeholder(p.id.to_string())))
             }
-            Expr::OuterReferenceColumn(_, col) => self.col_to_sql(col),
+            Expr::OuterReferenceColumn(field, col) => {
+                if let Some(aggregate) = self
+                    .outer_aggregates
+                    .as_ref()
+                    .and_then(|captures| captures.get(&Arc::as_ptr(field).addr()))
+                {
+                    self.expr_to_sql_inner(&aggregate.expression)
+                } else {
+                    self.col_to_sql(col)
+                }
+            }
             Expr::Unnest(unnest) => self.unnest_to_sql(unnest),
             Expr::HigherOrderFunction(HigherOrderFunction { func, args }) => {
                 let func_name = func.name();

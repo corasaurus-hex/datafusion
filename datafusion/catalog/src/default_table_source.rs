@@ -70,6 +70,16 @@ impl TableSource for DefaultTableSource {
         self.table_provider.is::<crate::MemTable>()
     }
 
+    fn bounded_memory_scan_rows(&self) -> Option<usize> {
+        let table = self.table_provider.downcast_ref::<crate::MemTable>()?;
+        table.batches.iter().try_fold(0_usize, |total, partition| {
+            let batches = partition.try_read().ok()?;
+            batches
+                .iter()
+                .try_fold(total, |total, batch| total.checked_add(batch.num_rows()))
+        })
+    }
+
     fn cte_work_table_name(&self) -> Option<&str> {
         self.table_provider
             .downcast_ref::<CteWorkTable>()
@@ -102,6 +112,90 @@ pub fn provider_as_source(
     Arc::new(DefaultTableSource::new(table_provider))
 }
 
+struct TableFunctionSource {
+    source: DefaultTableSource,
+    name: String,
+    args: Vec<Expr>,
+}
+
+impl TableSource for TableFunctionSource {
+    fn schema(&self) -> SchemaRef {
+        self.source.schema()
+    }
+
+    fn constraints(&self) -> Option<&Constraints> {
+        self.source.constraints()
+    }
+
+    fn scan_has_unique_rows(&self, columns: &[usize]) -> bool {
+        self.source.scan_has_unique_rows(columns)
+    }
+
+    fn table_type(&self) -> TableType {
+        self.source.table_type()
+    }
+
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> datafusion_common::Result<Vec<TableProviderFilterPushDown>> {
+        self.source.supports_filters_pushdown(filters)
+    }
+
+    fn supports_skip_pushdown(&self) -> bool {
+        self.source.supports_skip_pushdown()
+    }
+
+    fn is_bounded_memory_scan(&self) -> bool {
+        self.source.is_bounded_memory_scan()
+    }
+
+    fn bounded_memory_scan_rows(&self) -> Option<usize> {
+        self.source.bounded_memory_scan_rows()
+    }
+
+    fn cte_work_table_name(&self) -> Option<&str> {
+        self.source.cte_work_table_name()
+    }
+
+    fn with_cte_work_table_schema(
+        &self,
+        schema: SchemaRef,
+    ) -> Option<Arc<dyn TableSource>> {
+        self.source.with_cte_work_table_schema(schema)
+    }
+
+    fn get_logical_plan(&self) -> Option<Cow<'_, datafusion_expr::LogicalPlan>> {
+        self.source.get_logical_plan()
+    }
+
+    fn get_column_default(&self, column: &str) -> Option<&Expr> {
+        self.source.get_column_default(column)
+    }
+
+    fn table_function_call(&self) -> Option<(&str, &[Expr])> {
+        Some((&self.name, &self.args))
+    }
+}
+
+/// Preserve a resolved table function call alongside its physical provider.
+///
+/// # Public Only for Internal Use:
+/// This is not a public API and is for internal use only; see [API policy] for details.
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub fn table_function_provider_as_source(
+    table_provider: Arc<dyn TableProvider>,
+    name: String,
+    args: Vec<Expr>,
+) -> Arc<dyn TableSource> {
+    Arc::new(TableFunctionSource {
+        source: DefaultTableSource::new(table_provider),
+        name,
+        args,
+    })
+}
+
 /// Attempt to downcast a TableSource to DefaultTableSource and access the
 /// TableProvider. This will only work with a TableSource created by DataFusion.
 pub fn source_as_provider(
@@ -109,7 +203,10 @@ pub fn source_as_provider(
 ) -> datafusion_common::Result<Arc<dyn TableProvider>> {
     match source.as_ref().downcast_ref::<DefaultTableSource>() {
         Some(source) => Ok(Arc::clone(&source.table_provider)),
-        _ => internal_err!("TableSource was not DefaultTableSource"),
+        None => match source.as_ref().downcast_ref::<TableFunctionSource>() {
+            Some(source) => Ok(Arc::clone(&source.source.table_provider)),
+            None => internal_err!("TableSource was not created by DataFusion"),
+        },
     }
 }
 

@@ -950,6 +950,45 @@ SELECT (SELECT count(*) FROM generate_series(1, 2)) AS deux,
 statement ok
 RESET datafusion.optimizer.enable_physical_uncorrelated_scalar_subquery;
 
+# https://github.com/apache/datafusion/issues/27535
+
+# distinct function inputs
+query II rowsort
+SELECT (SELECT * FROM generate_series(1, 1)) AS first, (SELECT * FROM generate_series(2, 2)) AS second;
+----
+1 2
+
+# reversed inputs
+query II rowsort
+SELECT (SELECT * FROM generate_series(2, 2)) AS first, (SELECT * FROM generate_series(1, 1)) AS second;
+----
+2 1
+
+# range
+query II rowsort
+SELECT (SELECT * FROM range(1, 2)) AS first, (SELECT * FROM range(2, 3)) AS second;
+----
+1 2
+
+# tracker comment COUNT control
+query II rowsort
+SELECT (SELECT count(*) FROM generate_series(1, 2)) AS deux,
+                       (SELECT count(*) FROM generate_series(1, 4)) AS quatre;
+----
+2 4
+
+statement ok
+SET datafusion.optimizer.max_passes = 0;
+
+# skip logical optimizer
+query II rowsort
+SELECT (SELECT * FROM generate_series(1, 1)) AS first, (SELECT * FROM generate_series(2, 2)) AS second;
+----
+1 2
+
+statement ok
+RESET datafusion.optimizer.max_passes;
+
 # https://github.com/apache/datafusion/issues/5492
 
 statement ok

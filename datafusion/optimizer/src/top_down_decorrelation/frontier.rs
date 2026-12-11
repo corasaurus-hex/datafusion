@@ -1077,7 +1077,7 @@ impl<'a> Frontier<'a> {
                             result = self.exists(result, dependency)?;
                         } else {
                             let (mut marked, predicate) =
-                                self.projected_consumer(result, dependency)?;
+                                self.projected_consumer(result, dependency, None)?;
                             let visible = marked
                                 .output
                                 .visible
@@ -1102,13 +1102,24 @@ impl<'a> Frontier<'a> {
                 let mut result = child(self, &projection.input, 0)?;
                 let mut expressions = Vec::with_capacity(projection.expr.len());
                 let owners = self.owners.get(&operator).cloned().unwrap_or_default();
+                let outer_rows = if owners.iter().any(|&id| {
+                    matches!(
+                        self.index.dependencies[id].consumer,
+                        Consumer::Single { .. }
+                    )
+                }) {
+                    equality::bounded_rows(&projection.input)
+                } else {
+                    None
+                };
                 let mut owners = owners.into_iter().peekable();
                 for (slot, expression) in projection.expr.iter().enumerate() {
                     let mut replacements = BTreeMap::new();
                     while let Some(id) = owners
                         .next_if(|&id| self.index.dependencies[id].usage.root == slot)
                     {
-                        let (rewritten, value) = self.projected_consumer(result, id)?;
+                        let (rewritten, value) =
+                            self.projected_consumer(result, id, outer_rows)?;
                         result = rewritten;
                         replacements.insert(
                             self.index.dependencies[id].usage.path.clone(),

@@ -370,10 +370,11 @@ async fn sql_aggregate_owner_is_available_after_type_coercion() -> DFResult<()> 
 
 #[cfg(feature = "recursive_protection")]
 #[tokio::test]
-async fn unparser_reports_unsupported_values_in_grouping_sets() -> DFResult<()> {
+async fn unparser_roundtrips_values_in_grouping_sets() -> DFResult<()> {
     let mut config = SessionConfig::new();
     config.options_mut().set(DECORRELATION_OPTION, "true")?;
-    let state = SessionContext::new_with_config(config).state();
+    let ctx = SessionContext::new_with_config(config);
+    let state = ctx.state();
     let plan = state
         .create_logical_plan(
             "SELECT o.k, (
@@ -381,17 +382,22 @@ async fn unparser_reports_unsupported_values_in_grouping_sets() -> DFResult<()> 
                     SELECT COUNT(*) AS n FROM (VALUES (1, NULL)) i(k,v)
                     WHERE i.k = o.k GROUP BY GROUPING SETS ((i.v), (), ())
                 ) s
-            ) FROM (VALUES (1), (2), (NULL)) o(k)",
+            ) AS n FROM (VALUES (1), (2), (NULL)) o(k) ORDER BY o.k",
         )
         .await?;
-    let error = datafusion::sql::unparser::plan_to_sql(&plan).unwrap_err();
-    assert!(
-        matches!(
-            error.find_root(),
-            DataFusionError::NotImplemented(message)
-                if message.contains("Unsupported operator: Values")
-        ),
-        "{error}"
+    let sql = datafusion::sql::unparser::plan_to_sql(&plan)?.to_string();
+    let rows = ctx.sql(&sql).await?.collect().await?;
+    datafusion::assert_batches_eq!(
+        [
+            "+---+---+",
+            "| k | n |",
+            "+---+---+",
+            "| 1 | 3 |",
+            "| 2 | 2 |",
+            "|   | 2 |",
+            "+---+---+",
+        ],
+        &rows
     );
     Ok(())
 }

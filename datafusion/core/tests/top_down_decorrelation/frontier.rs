@@ -135,6 +135,77 @@ async fn independent_output_expressions_keep_the_grouped_rewrite() -> DFResult<(
 }
 
 #[tokio::test]
+async fn scalar_equality_groups_before_joining_outer_rows() -> DFResult<()> {
+    let ctx = enabled_context()?;
+    let sql = "WITH i(k, g, v) AS (VALUES (1, 8, 10), (1, 8, 20), (1, 8, NULL),
+               (1, 9, -7), (2, 8, NULL), (NULL, 8, 25), (9, 9, 30))
+        SELECT o.id,
+            (SELECT COUNT(i.v) FILTER (WHERE i.v > 10) FROM i
+             WHERE i.k = o.k AND i.g = o.g) AS n,
+            (SELECT MIN(i.v) FROM i WHERE i.k = o.k AND i.g = o.g) AS lo
+        FROM (VALUES (1, 1, 8), (2, 1, 8), (3, 1, 9), (4, 2, 8),
+                     (5, 3, 8), (6, NULL, 8)) o(id, k, g)
+        ORDER BY o.id";
+    let (plan, route) = analyzed(&ctx, sql).await?;
+    assert_eq!(route, None, "{plan}");
+    let mut joins = 0;
+    plan.apply(|node| {
+        if let LogicalPlan::Join(join) = node
+            && join.join_type == JoinType::Left
+            && join.null_equality == NullEquality::NullEqualsNothing
+        {
+            assert_eq!(join.on.len(), 2);
+            joins += 1;
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert_eq!(joins, 2, "{plan}");
+    let rows = ctx.sql(sql).await?.collect().await?;
+    datafusion::assert_batches_eq!(
+        [
+            "+----+---+----+",
+            "| id | n | lo |",
+            "+----+---+----+",
+            "| 1  | 1 | 10 |",
+            "| 2  | 1 | 10 |",
+            "| 3  | 0 | -7 |",
+            "| 4  | 0 |    |",
+            "| 5  | 0 |    |",
+            "| 6  | 0 |    |",
+            "+----+---+----+",
+        ],
+        &rows
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn sparse_scalar_bindings_keep_the_domain_filter() -> DFResult<()> {
+    let ctx = enabled_context()?;
+    ctx.sql("CREATE TABLE keys AS SELECT value AS k FROM generate_series(1, 16)")
+        .await?
+        .collect()
+        .await?;
+    let sql = "SELECT o.k, (SELECT COUNT(*) FROM keys i WHERE i.k = o.k) AS n
+               FROM (VALUES (1), (2)) o(k) ORDER BY o.k";
+    let (plan, route) = analyzed(&ctx, sql).await?;
+    assert_eq!(route, Some(BOUNDED), "{plan}");
+    let rows = ctx.sql(sql).await?.collect().await?;
+    datafusion::assert_batches_eq!(
+        [
+            "+---+---+",
+            "| k | n |",
+            "+---+---+",
+            "| 1 | 1 |",
+            "| 2 | 1 |",
+            "+---+---+"
+        ],
+        &rows
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn output_projection_admission_stops_at_binding_inputs_and_limits() -> DFResult<()>
 {
     let ctx = enabled_context()?;

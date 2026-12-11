@@ -136,6 +136,17 @@ pub trait TableSource: Any + Sync + Send {
         false
     }
 
+    /// Current row count of a bounded in-memory source, when cheaply available.
+    /// This estimate can change before execution and must only affect cost.
+    ///
+    /// # Public Only for Internal Use:
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn bounded_memory_scan_rows(&self) -> Option<usize> {
+        None
+    }
+
     /// The owning recursive query's name for a working-table scan.
     ///
     /// # Public Only for Internal Use:
@@ -167,6 +178,17 @@ pub trait TableSource: Any + Sync + Send {
     ///
     /// For example, a view may have a logical plan, but a CSV file does not.
     fn get_logical_plan(&'_ self) -> Option<Cow<'_, LogicalPlan>> {
+        None
+    }
+
+    /// The resolved function call that created this source, when it came from
+    /// a table function rather than a named table.
+    ///
+    /// # Public Only for Internal Use:
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn table_function_call(&self) -> Option<(&str, &[Expr])> {
         None
     }
 

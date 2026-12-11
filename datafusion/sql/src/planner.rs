@@ -297,13 +297,14 @@ impl PlannerContext {
         if levels_out == 0 {
             return Ok(expression);
         }
-        Arc::make_mut(&mut self.sql_bindings)
-            .aggregates
-            .push(SqlAggregateBinding {
-                expression: expression.clone(),
-                levels_out,
-            });
         if !move_to_owner {
+            Arc::make_mut(&mut self.sql_bindings)
+                .aggregates
+                .push(SqlAggregateBinding {
+                    expression: expression.clone(),
+                    levels_out,
+                    capture: None,
+                });
             return Ok(expression);
         }
         let index = self.outer_queries_schemas_stack.len() - levels_out;
@@ -345,6 +346,13 @@ impl PlannerContext {
             .alias_qualified(Some(relation.clone()), &name);
         let (_, field) = named.to_field(owner_schema)?;
         aggregates.push(named);
+        Arc::make_mut(&mut self.sql_bindings)
+            .aggregates
+            .push(SqlAggregateBinding {
+                expression: expression.clone(),
+                levels_out,
+                capture: Some(Arc::clone(&field)),
+            });
         let capture =
             Expr::OuterReferenceColumn(field, Column::new(Some(relation), name));
         let (qualifier, name) = expression.qualified_name();

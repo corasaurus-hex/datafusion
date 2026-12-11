@@ -1192,6 +1192,9 @@ pub struct SqlAggregateBinding {
     pub expression: Expr,
     /// Zero means the current query block.
     pub levels_out: usize,
+    /// The exact field used by the capture when SQL planning moves the
+    /// aggregate to its owning query.
+    pub capture: Option<FieldRef>,
 }
 
 /// An SQL expression slot identified by its expression and scalar occurrences.

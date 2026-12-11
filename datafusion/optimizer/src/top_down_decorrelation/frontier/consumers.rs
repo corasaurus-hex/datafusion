@@ -207,8 +207,44 @@ impl Frontier<'_> {
         &mut self,
         left: RewrittenSubtree,
         id: usize,
+        outer_rows: Option<usize>,
     ) -> Result<(RewrittenSubtree, Expr)> {
         let slots = self.binding_slots(&left, id)?;
+        if !slots.is_empty()
+            && left.output.representatives.is_empty()
+            && let Some(outer_rows) = outer_rows
+            && let Some((grouped, empty)) =
+                self.equality_scalar(id, &slots, outer_rows)?
+        {
+            let grouped = alias_right(grouped, self.name())?;
+            let keys = binding_keys(&left.plan, &grouped, &slots)?;
+            let width = left.plan.schema().fields().len();
+            let payload = width + grouped.output.visible[0];
+            let joined = consumer_join(
+                left.plan,
+                grouped.plan,
+                JoinType::Left,
+                keys,
+                None,
+                NullEquality::NullEqualsNothing,
+            )?;
+            let value = Expr::Case(Case::new(
+                None,
+                vec![(
+                    // Regular equality can match only a non-NULL group key.
+                    Box::new(Expr::IsNull(Box::new(column_at(joined.schema(), width)))),
+                    Box::new(lit(empty)),
+                )],
+                Some(Box::new(column_at(joined.schema(), payload))),
+            ));
+            return Ok((
+                RewrittenSubtree {
+                    plan: Arc::new(joined),
+                    output: left.output,
+                },
+                value,
+            ));
+        }
         let inputs = self.dependent_inputs(left.plan, id, slots)?;
         let dependency = &self.index.dependencies[id];
         let (plan, value) = match &dependency.consumer {

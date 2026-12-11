@@ -3476,6 +3476,7 @@ impl Debug for TableScan {
 impl PartialEq for TableScan {
     fn eq(&self, other: &Self) -> bool {
         self.table_name == other.table_name
+            && self.source.table_function_call() == other.source.table_function_call()
             && self.projection == other.projection
             && self.projected_schema == other.projected_schema
             && self.filters == other.filters
@@ -3494,6 +3495,7 @@ impl PartialOrd for TableScan {
         struct ComparableTableScan<'a> {
             /// The name of the table
             pub table_name: &'a TableReference,
+            call: Option<(&'a str, &'a [Expr])>,
             /// Optional column indices to use as a projection
             pub projection: &'a Option<Vec<usize>>,
             /// Optional expressions to be used as filters by the table provider
@@ -3505,6 +3507,7 @@ impl PartialOrd for TableScan {
         }
         let comparable_self = ComparableTableScan {
             table_name: &self.table_name,
+            call: self.source.table_function_call(),
             projection: &self.projection,
             filters: &self.filters,
             fetch: &self.fetch,
@@ -3512,6 +3515,7 @@ impl PartialOrd for TableScan {
         };
         let comparable_other = ComparableTableScan {
             table_name: &other.table_name,
+            call: other.source.table_function_call(),
             projection: &other.projection,
             filters: &other.filters,
             fetch: &other.fetch,
@@ -3527,6 +3531,7 @@ impl PartialOrd for TableScan {
 impl Hash for TableScan {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.table_name.hash(state);
+        self.source.table_function_call().hash(state);
         self.projection.hash(state);
         self.projected_schema.hash(state);
         self.filters.hash(state);
