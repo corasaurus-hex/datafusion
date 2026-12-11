@@ -160,10 +160,15 @@ fn dependent(
             | LogicalPlan::SubqueryAlias(_)
             | LogicalPlan::EmptyRelation(_)
             | LogicalPlan::Values(_) => {}
-            LogicalPlan::Extension(extension)
-                if extension.node.as_any().is::<TableFunctionExpansion>() =>
-            {
-                repeatable = false;
+            LogicalPlan::Extension(extension) => {
+                if extension.node.as_any().is::<TableFunctionExpansion>() {
+                    repeatable = false;
+                } else if let Some(set) = frontier::sets::operation(extension) {
+                    // Both arms run with the same captured values in the dependent body.
+                    repeatable &= frontier::sets::total_set_comparisons(set);
+                } else {
+                    return Ok(true);
+                }
             }
             LogicalPlan::Aggregate(aggregate) => {
                 repeatable &= frontier::aggregate::finite(aggregate, true, false)?;

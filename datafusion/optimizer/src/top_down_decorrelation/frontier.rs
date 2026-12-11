@@ -24,7 +24,7 @@ mod consumers;
 mod equality;
 mod joins;
 pub(super) mod ordered;
-mod sets;
+pub(super) mod sets;
 pub(super) mod sharing;
 
 pub(super) fn rewrite(
@@ -117,6 +117,7 @@ pub(super) fn rewrite(
     }
     let aggregate_admission = BoundedAdmission {
         memory_scans,
+        retained_output: true,
         fallible_operands: fully_demanded_lateral(&plan),
         join_operand: false,
         ordered_dependency,
@@ -387,6 +388,7 @@ fn computed_mark_values_overlap_correlation(
 #[derive(Clone, Copy, Default)]
 struct BoundedAdmission {
     memory_scans: bool,
+    retained_output: bool,
     fallible_operands: bool,
     join_operand: bool,
     ordered_dependency: bool,
@@ -401,6 +403,7 @@ struct BoundedAdmission {
 impl BoundedAdmission {
     fn total(self) -> Self {
         Self {
+            retained_output: false,
             fallible_operands: false,
             join_operand: false,
             recursive_step: false,
@@ -496,7 +499,15 @@ fn finite(
                 && scan.source.is_bounded_memory_scan() => {}
         LogicalPlan::Projection(projection) => {
             let schema = projection.input.schema();
+            let retained_output = outside && aggregate_admission.retained_output;
+            let mut input_retained_output = retained_output;
             for expr in &projection.expr {
+                let independent = outside
+                    && (retained_output
+                        || aggregate_admission.ordered_dependency
+                        || aggregate_admission.shared_dependency)
+                    && independent_expression(expr)?;
+                input_retained_output &= independent;
                 let admit_consumer = |child: &Expr| {
                     let Some((subquery, consumer)) = Consumer::from_expr(child)? else {
                         return Ok(false);
@@ -518,10 +529,7 @@ fn finite(
                         && admitted
                         && finite(&subquery.subquery, true, false, admission)?)
                 };
-                if !(outside
-                    && (aggregate_admission.ordered_dependency
-                        || aggregate_admission.shared_dependency)
-                    && independent_expression(expr)?
+                if !(independent
                     || outside && retained_projection(expr, &admit_consumer)?
                     || total_with_consumers(expr, schema, dependencies, &admit_consumer)?
                     || aggregate_admission.recursive_step
@@ -550,6 +558,18 @@ fn finite(
                     return Ok(false);
                 }
             }
+            // An output expression stays above its rewritten input. A projection
+            // that owns a subquery can materialize that input to build bindings,
+            // so expressions below it still need the ordinary admission proof.
+            return finite(
+                &projection.input,
+                dependencies,
+                outside,
+                BoundedAdmission {
+                    retained_output: input_retained_output,
+                    ..aggregate_admission
+                },
+            );
         }
         // An immutable custom accumulator can still fail, even on total inputs.
         LogicalPlan::Aggregate(aggregate)
@@ -679,11 +699,7 @@ fn finite(
         }
         _ => return Ok(false),
     }
-    let outside = outside
-        && matches!(
-            plan,
-            LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_)
-        );
+    let outside = outside && matches!(plan, LogicalPlan::SubqueryAlias(_));
     for input in plan.inputs() {
         if !finite(input, dependencies, outside, aggregate_admission)? {
             return Ok(false);

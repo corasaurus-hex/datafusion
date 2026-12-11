@@ -67,6 +67,8 @@ datetime/interval_mysql.slt
 datetime/timestamps.slt
 ddl.slt
 decimal.slt
+# The issue replay includes VALUES relations and subqueries that cannot be unparsed.
+decorrelation_issues.slt
 dictionary.slt
 dictionary_struct.slt
 distinct_on.slt

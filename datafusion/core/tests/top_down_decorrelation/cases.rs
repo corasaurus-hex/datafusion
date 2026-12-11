@@ -3,7 +3,8 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use super::oracle::{
-    Aggregate, Comparison, Expr, Output, Projection, Query, Relation, Row, Type, Value,
+    Aggregate, Comparison, Expr, Join, Output, Projection, Quantifier, Query, Relation,
+    Row, Type, Value,
 };
 
 pub(super) const SEEDS: std::ops::Range<u64> = 0..64;
@@ -13,6 +14,10 @@ pub(super) enum Shape {
     Exists,
     Count,
     IntersectAll,
+    GuardedSetCount,
+    GuardedScalar,
+    NotInLeftJoin,
+    ScalarSlice,
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +52,29 @@ impl Inputs {
                 .collect()
         });
         Self { tables }
+    }
+
+    pub(super) fn generate_composition(seed: u64) -> Self {
+        let mut inputs = Self::generate(seed);
+        let [outer, left, right] = &mut inputs.tables;
+        match seed % 4 {
+            0 => {
+                // Make the set's duplicate count observable after the guard.
+                let key = [None, Some(-1), Some(0), Some(1)][(seed / 4 % 4) as usize];
+                outer.push(vec![Value::Int(key), Value::Int(Some(1))]);
+                outer.push(vec![Value::Int(key), Value::Int(Some(1))]);
+                left.extend([vec![Value::Int(key)], vec![Value::Int(key)]]);
+                right.extend([vec![Value::Int(key)], vec![Value::Int(key)]]);
+            }
+            1 => outer.push(vec![Value::Int(Some(2)), Value::Int(Some(1))]),
+            2 => {
+                // A skipped scalar must ignore a binding that would return two rows.
+                outer.push(vec![Value::Int(Some(2)), Value::Int(Some(0))]);
+                left.extend([vec![Value::Int(Some(2))], vec![Value::Int(Some(2))]]);
+            }
+            _ => {}
+        }
+        inputs
     }
 
     pub(super) fn smaller(&self) -> Vec<Self> {
@@ -102,6 +130,67 @@ impl Inputs {
                 Box::new(inner),
                 Box::new(values(1, right.clone())),
             ),
+            Shape::GuardedSetCount => {
+                let matching = |input| {
+                    select(
+                        input,
+                        Some(compare(Comparison::NullSafeEqual, (0, 0), (1, 0))),
+                        vec![Expr::int_col(0, 0)],
+                    )
+                };
+                let count = Relation::Select {
+                    input: Box::new(Relation::IntersectAll(
+                        Box::new(matching(inner)),
+                        Box::new(matching(values(1, right.clone()))),
+                    )),
+                    filter: None,
+                    projection: Projection::Aggregate {
+                        by: vec![],
+                        values: vec![Aggregate::CountRows],
+                    },
+                };
+                project_result(outer, outer_columns, guarded_scalar(count))
+            }
+            Shape::GuardedScalar => {
+                let inner = select(inner, Some(on_key()), vec![Expr::int_col(0, 0)]);
+                project_result(outer, outer_columns, guarded_scalar(inner))
+            }
+            Shape::NotInLeftJoin => {
+                let join = Relation::Join {
+                    left: Box::new(inner),
+                    right: Box::new(values(1, right.clone())),
+                    kind: Join::Left,
+                    on: Expr::And(
+                        Box::new(compare(Comparison::Equal, (0, 0), (0, 1))),
+                        Box::new(compare(Comparison::NullSafeEqual, (0, 1), (1, 0))),
+                    ),
+                };
+                let selected = select(join, None, vec![Expr::int_col(0, 1)]);
+                project_result(
+                    outer,
+                    outer_columns,
+                    Expr::Quantified {
+                        comparison: Comparison::NotEqual,
+                        value: Box::new(Expr::int_col(0, 1)),
+                        quantifier: Quantifier::All,
+                        input: Box::new(selected),
+                    },
+                )
+            }
+            Shape::ScalarSlice => {
+                let matching = select(
+                    inner,
+                    Some(compare(Comparison::NotEqual, (0, 0), (1, 0))),
+                    vec![Expr::int_col(0, 0)],
+                );
+                let slice = Relation::Slice {
+                    input: Box::new(matching),
+                    order_by: vec![0],
+                    offset: 1,
+                    fetch: 1,
+                };
+                project_result(outer, outer_columns, Expr::Scalar(Box::new(slice)))
+            }
         };
         Query {
             relation,
@@ -128,6 +217,31 @@ impl Inputs {
         self.query(Shape::IntersectAll).evaluate().result
             != Ok(self.intersection_by_occurrence())
     }
+}
+
+fn compare(op: Comparison, left: (usize, usize), right: (usize, usize)) -> Expr {
+    Expr::Compare(
+        op,
+        Box::new(Expr::int_col(left.0, left.1)),
+        Box::new(Expr::int_col(right.0, right.1)),
+    )
+}
+
+fn guarded_scalar(input: Relation) -> Expr {
+    Expr::Case {
+        when: Box::new(Expr::Compare(
+            Comparison::Equal,
+            Box::new(Expr::int_col(0, 1)),
+            Box::new(Expr::Literal(Value::Int(Some(1)))),
+        )),
+        then: Box::new(Expr::Scalar(Box::new(input))),
+        otherwise: Box::new(Expr::Literal(Value::Int(Some(-1)))),
+    }
+}
+
+fn project_result(input: Relation, mut columns: Vec<Expr>, result: Expr) -> Relation {
+    columns.push(result);
+    select(input, None, columns)
 }
 
 pub(super) fn values(width: usize, rows: Vec<Row>) -> Relation {

@@ -7,7 +7,9 @@ use datafusion_expr::set_operation::SetOperation;
 
 use super::*;
 
-pub(super) fn operation(extension: &Extension) -> Option<&SetOperation> {
+pub(in crate::top_down_decorrelation) fn operation(
+    extension: &Extension,
+) -> Option<&SetOperation> {
     extension.node.as_any().downcast_ref()
 }
 
@@ -21,7 +23,9 @@ pub(super) fn has_set(plan: &LogicalPlan) -> Result<bool> {
     })
 }
 
-pub(super) fn total_set_comparisons(set: &SetOperation) -> bool {
+pub(in crate::top_down_decorrelation) fn total_set_comparisons(
+    set: &SetOperation,
+) -> bool {
     let (left, right) = set.sides();
     left.schema()
         .fields()

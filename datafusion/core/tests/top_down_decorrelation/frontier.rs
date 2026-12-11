@@ -4,6 +4,7 @@
 
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -18,7 +19,10 @@ use datafusion::common::tree_node::{
 };
 use datafusion::common::{JoinType, NullEquality};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::logical_expr::{Distinct, LogicalPlanBuilder, MaterializedCtePlan};
+use datafusion::logical_expr::{
+    ColumnarValue, Distinct, LogicalPlanBuilder, MaterializedCtePlan, Volatility,
+    create_udf,
+};
 use datafusion::physical_plan::streaming::PartitionStream;
 use datafusion::physical_plan::{RecordBatchStream, displayable, execute_stream};
 use futures::{Stream, StreamExt};
@@ -78,6 +82,72 @@ async fn analyzed(
         },
     )?;
     Ok((result, route))
+}
+
+#[tokio::test]
+async fn independent_output_expressions_keep_the_grouped_rewrite() -> DFResult<()> {
+    let ctx = enabled_context()?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    ctx.register_udf(create_udf(
+        "observe_id",
+        vec![DataType::Int64],
+        DataType::Int64,
+        Volatility::Volatile,
+        Arc::new({
+            let calls = Arc::clone(&calls);
+            move |args| {
+                let input = &args[0];
+                calls.fetch_add(
+                    match input {
+                        ColumnarValue::Array(array) => array.len(),
+                        ColumnarValue::Scalar(_) => 1,
+                    },
+                    Ordering::Relaxed,
+                );
+                Ok(input.clone())
+            }
+        }),
+    ));
+    let sql = "SELECT id, label, n, total FROM (
+        SELECT observe_id(o.id) AS id, repeat(o.label, 2) AS label,
+            (SELECT COUNT(*) FROM (VALUES (1, 10), (1, NULL)) i(k, v) WHERE i.k = o.k) AS n,
+            (SELECT SUM(i.v) FROM (VALUES (1, 10), (1, NULL)) i(k, v) WHERE i.k = o.k) AS total
+        FROM (VALUES (BIGINT '1', 1, 'a'), (2, 1, 'b'), (3, 2, 'c'), (4, NULL, 'd')) o(id, k, label)
+    ) AS projected ORDER BY id";
+    let (_, route) = analyzed(&ctx, sql).await?;
+    assert_eq!(route, Some(BOUNDED));
+    let rows = ctx.sql(sql).await?.collect().await?;
+    datafusion::assert_batches_eq!(
+        [
+            "+----+-------+---+-------+",
+            "| id | label | n | total |",
+            "+----+-------+---+-------+",
+            "| 1  | aa    | 2 | 10    |",
+            "| 2  | bb    | 2 | 10    |",
+            "| 3  | cc    | 0 |       |",
+            "| 4  | dd    | 0 |       |",
+            "+----+-------+---+-------+",
+        ],
+        &rows
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn output_projection_admission_stops_at_binding_inputs_and_limits() -> DFResult<()>
+{
+    let ctx = enabled_context()?;
+    for sql in [
+        "SELECT (SELECT COUNT(*) FROM (VALUES (BIGINT '1')) i(k) WHERE i.k = o.k)
+         FROM (SELECT CAST(raw AS BIGINT) AS k FROM (VALUES ('1'), ('2')) t(raw)) o",
+        "SELECT repeat(o.label, 2), (SELECT COUNT(*) FROM (VALUES (1)) i(k) WHERE i.k = o.k)
+         FROM (VALUES (1, 'a'), (2, 'b')) o(k, label) ORDER BY o.k LIMIT 1",
+    ] {
+        let (_, route) = analyzed(&ctx, sql).await?;
+        assert_ne!(route, Some(BOUNDED), "{sql}");
+    }
+    Ok(())
 }
 
 #[tokio::test]

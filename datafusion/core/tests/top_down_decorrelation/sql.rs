@@ -12,12 +12,7 @@ pub(super) fn render(query: &Query) -> String {
     if query.order_by.is_empty() {
         return sql;
     }
-    let order = query
-        .order_by
-        .iter()
-        .map(|slot| format!("{} ASC NULLS FIRST", slot + 1))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let order = order_by(&query.order_by);
     format!("SELECT * FROM ({sql}) AS ordered ORDER BY {order}")
 }
 
@@ -97,6 +92,16 @@ impl Renderer {
                 "({}) INTERSECT ALL ({})",
                 self.relation(left, outer),
                 self.relation(right, outer),
+            ),
+            Relation::Slice {
+                input,
+                order_by: keys,
+                offset,
+                fetch,
+            } => format!(
+                "SELECT * FROM ({}) AS sliced ORDER BY {} LIMIT {fetch} OFFSET {offset}",
+                self.relation(input, outer),
+                order_by(keys),
             ),
         }
     }
@@ -200,6 +205,13 @@ impl Renderer {
             Aggregate::Sum(expr) => format!("SUM({})", self.expr(expr, scope)),
         }
     }
+}
+
+fn order_by(keys: &[usize]) -> String {
+    keys.iter()
+        .map(|slot| format!("{} ASC NULLS FIRST", slot + 1))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn enter(row: Vec<String>, outer: &Scope) -> Vec<Vec<String>> {

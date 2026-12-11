@@ -346,6 +346,12 @@ pub(super) enum Relation {
         on: Expr,
     },
     IntersectAll(Box<Relation>, Box<Relation>),
+    Slice {
+        input: Box<Relation>,
+        order_by: Vec<usize>,
+        offset: usize,
+        fetch: usize,
+    },
 }
 
 impl Relation {
@@ -362,6 +368,7 @@ impl Relation {
             },
             Self::Join { left, right, .. } => [left.types(), right.types()].concat(),
             Self::IntersectAll(left, _) => left.types(),
+            Self::Slice { input, .. } => input.types(),
         }
     }
 
@@ -519,6 +526,21 @@ impl Relation {
                 }
                 Ok(Continue(()))
             }
+            Self::Slice {
+                input,
+                order_by,
+                offset,
+                fetch,
+            } => {
+                let mut rows = input.rows(calls, outer)?;
+                sort_rows(&mut rows, order_by);
+                for row in rows.into_iter().skip(*offset).take(*fetch) {
+                    if visitor(calls, fields(row))?.is_break() {
+                        return Ok(Break(()));
+                    }
+                }
+                Ok(Continue(()))
+            }
         }
     }
 
@@ -634,17 +656,21 @@ impl Query {
             .rows(&mut calls, &Scope::default())
             .map(|mut rows| {
                 if !self.order_by.is_empty() {
-                    rows.sort_by(|left, right| {
-                        self.order_by
-                            .iter()
-                            .map(|slot| &left[*slot])
-                            .cmp(self.order_by.iter().map(|slot| &right[*slot]))
-                    });
+                    sort_rows(&mut rows, &self.order_by);
                 }
                 Output::from_rows(rows, !self.order_by.is_empty())
             });
         Observation { result, calls }
     }
+}
+
+fn sort_rows(rows: &mut [Row], order_by: &[usize]) {
+    rows.sort_by(|left, right| {
+        order_by
+            .iter()
+            .map(|slot| &left[*slot])
+            .cmp(order_by.iter().map(|slot| &right[*slot]))
+    });
 }
 
 fn bag(rows: impl IntoIterator<Item = Row>) -> Bag {

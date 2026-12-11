@@ -132,37 +132,96 @@ async fn native_generated_bags_match_dependent_oracle() {
     );
     for shape in [Shape::Exists, Shape::Count] {
         for seed in SEEDS {
-            let mut input = Inputs::generate(seed);
-            let query = input.query(shape);
-            let actual = native_sql(&ctx, &query).await;
-            if actual.matches(&query.evaluate().result) {
-                continue;
-            }
-            let failure_kind = std::mem::discriminant(&actual);
-            loop {
-                let mut smaller = None;
-                for candidate in input.smaller() {
-                    let query = candidate.query(shape);
-                    let actual = native_sql(&ctx, &query).await;
-                    if std::mem::discriminant(&actual) == failure_kind
-                        && !actual.matches(&query.evaluate().result)
-                    {
-                        smaller = Some(candidate);
-                        break;
-                    }
-                }
-                let Some(candidate) = smaller else { break };
-                input = candidate;
-            }
-            let query = input.query(shape);
-            panic!(
-                "Apache native SQL, {shape:?}, seed {seed}\n{};\nexpected: {:?}\nactual: {:?}",
-                query.sql(),
-                query.evaluate().result,
-                native_sql(&ctx, &query).await
-            );
+            let input = Inputs::generate(seed);
+            check_generated_bag(&ctx, shape, seed, input).await;
         }
     }
+}
+
+#[tokio::test]
+async fn generated_correlated_compositions_match_dependent_oracle() -> DFResult<()> {
+    let mut config = SessionConfig::new()
+        .with_batch_size(2)
+        .with_target_partitions(4);
+    config.options_mut().set(DECORRELATION_OPTION, "true")?;
+    let ctx = SessionContext::new_with_config(config);
+    let state = ctx.state();
+    for shape in [
+        Shape::GuardedSetCount,
+        Shape::GuardedScalar,
+        Shape::NotInLeftJoin,
+        Shape::ScalarSlice,
+    ] {
+        let mut rewritten = 0;
+        let mut cardinality_errors = 0;
+        for seed in SEEDS {
+            let input = Inputs::generate_composition(seed);
+            let query = input.query(shape);
+            let sql = query.sql();
+            cardinality_errors +=
+                usize::from(query.evaluate().result == Err(SqlError::ScalarCardinality));
+            check_generated_bag(&ctx, shape, seed, input).await;
+            let plan = state.create_logical_plan(&sql).await?;
+            let mut previous = plan.clone();
+            state.analyzer().execute_and_check(
+                plan,
+                state.config_options(),
+                |plan, rule| {
+                    if rule.name() == "top_down_decorrelation" && *plan != previous {
+                        rewritten += 1;
+                    }
+                    previous = plan.clone();
+                },
+            )?;
+        }
+        assert!(rewritten > 0, "{shape:?} never exercised the rewrite");
+        if matches!(shape, Shape::GuardedScalar) {
+            assert!(
+                cardinality_errors > 0,
+                "the seeds never demanded a multi-row scalar"
+            );
+        }
+        eprintln!(
+            "{shape:?}: changed {rewritten} plans, {cardinality_errors} cardinality errors"
+        );
+    }
+    Ok(())
+}
+
+async fn check_generated_bag(
+    ctx: &SessionContext,
+    shape: Shape,
+    seed: u64,
+    mut input: Inputs,
+) {
+    let query = input.query(shape);
+    let actual = native_sql(ctx, &query).await;
+    if actual.matches(&query.evaluate().result) {
+        return;
+    }
+    let failure_kind = std::mem::discriminant(&actual);
+    loop {
+        let mut smaller = None;
+        for candidate in input.smaller() {
+            let query = candidate.query(shape);
+            let actual = native_sql(ctx, &query).await;
+            if std::mem::discriminant(&actual) == failure_kind
+                && !actual.matches(&query.evaluate().result)
+            {
+                smaller = Some(candidate);
+                break;
+            }
+        }
+        let Some(candidate) = smaller else { break };
+        input = candidate;
+    }
+    let query = input.query(shape);
+    panic!(
+        "Apache native SQL, {shape:?}, seed {seed}\n{};\nexpected: {:?}\nactual: {:?}",
+        query.sql(),
+        query.evaluate().result,
+        native_sql(ctx, &query).await
+    );
 }
 
 #[tokio::test]

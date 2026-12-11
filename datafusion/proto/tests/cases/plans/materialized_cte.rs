@@ -7,6 +7,7 @@
 
 use datafusion::arrow::array::Int64Array;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::materialized_cte::{
     MaterializedCteBuffer, MaterializedCteExec, MaterializedCteScanExec,
@@ -15,8 +16,8 @@ use datafusion::physical_plan::{
     ExecutionPlan, ExecutionPlanProperties, collect, displayable,
 };
 use datafusion::prelude::{SessionConfig, SessionContext};
-use datafusion_common::Result;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_common::{Result, ScalarValue};
 use datafusion_proto::bytes::{physical_plan_from_bytes, physical_plan_to_bytes};
 use datafusion_proto::physical_plan::{
     DefaultPhysicalExtensionCodec, DefaultPhysicalProtoConverter,
@@ -29,6 +30,90 @@ use std::sync::Arc;
 /// The body returns 100 random values, so a query that compares the rows of
 /// two scans returns 100 only if the body runs one time.
 const BODY: &str = "SELECT value + random() AS r FROM generate_series(1, 100)";
+
+#[tokio::test]
+async fn roundtrip_correlated_slice_spills_with_skewed_bindings() -> Result<()> {
+    let config = SessionConfig::new()
+        .with_target_partitions(1)
+        .with_batch_size(256)
+        .set_str("datafusion.optimizer.enable_top_down_decorrelation", "true")
+        .set_str("datafusion.execution.sort_spill_reservation_bytes", "0");
+    let limited_context = || {
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(8 * 1024 * 1024, 1.0)
+            .build_arc()?;
+        Ok::<_, datafusion_common::DataFusionError>(SessionContext::new_with_config_rt(
+            config.clone(),
+            runtime,
+        ))
+    };
+    let ctx = limited_context()?;
+    ctx.sql(
+        "CREATE TABLE outer_rows AS SELECT value AS id,
+         CASE WHEN value % 8 = 0 THEN value ELSE 0 END AS k
+         FROM generate_series(1, 16384)",
+    )
+    .await?
+    .collect()
+    .await?;
+    ctx.sql(
+        "CREATE TABLE inner_rows AS SELECT value AS v,
+         CASE WHEN value % 64 = 0 THEN value ELSE 0 END AS k
+         FROM generate_series(1, 32768)",
+    )
+    .await?
+    .collect()
+    .await?;
+    let plan = ctx
+        .sql(
+            "SELECT o.id,
+             (SELECT v FROM inner_rows i WHERE i.k = o.k ORDER BY i.v DESC LIMIT 1 OFFSET 1) AS n,
+             repeat(CAST(o.id AS VARCHAR), 128) AS payload
+             FROM outer_rows o ORDER BY o.id DESC",
+        )
+        .await?
+        .create_physical_plan()
+        .await?;
+    let (ctes, _) = cte_ids(&plan)?;
+    assert!(
+        !ctes.is_empty(),
+        "expected a decorrelation binding domain:\n{}",
+        displayable(plan.as_ref()).indent(false)
+    );
+
+    let receiver = limited_context()?;
+    let plan =
+        physical_plan_from_bytes(&physical_plan_to_bytes(plan)?, &receiver.task_ctx())?;
+    let batches = collect(Arc::clone(&plan), receiver.task_ctx()).await?;
+    let mut spill_count = 0;
+    plan.apply(|node| {
+        spill_count += node.metrics().and_then(|m| m.spill_count()).unwrap_or(0);
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert!(spill_count > 0, "decoded plan did not spill");
+
+    let mut expected_id = 16384;
+    for batch in batches {
+        for row in 0..batch.num_rows() {
+            assert_eq!(
+                ScalarValue::try_from_array(batch.column(0), row)?,
+                ScalarValue::Int64(Some(expected_id))
+            );
+            let second_value = (expected_id % 8 != 0).then_some(32766);
+            assert_eq!(
+                ScalarValue::try_from_array(batch.column(1), row)?,
+                ScalarValue::Int64(second_value)
+            );
+            assert_eq!(
+                ScalarValue::try_from_array(batch.column(2), row)?.to_string(),
+                expected_id.to_string().repeat(128)
+            );
+            expected_id -= 1;
+        }
+    }
+    assert_eq!(expected_id, 0);
+    Ok(())
+}
 
 fn context() -> SessionContext {
     // sqlparser only parses `MATERIALIZED` for the PostgreSQL dialect.
