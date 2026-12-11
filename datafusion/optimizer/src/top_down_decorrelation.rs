@@ -53,6 +53,29 @@ impl TopDownDecorrelation {
             Ok(found)
         })
     }
+
+    pub(crate) fn check_legacy_bindings(plan: &LogicalPlan) -> Result<()> {
+        // A bound plan can be executed in a different session from the one
+        // that planned or decoded it. The legacy rules resolve captures by
+        // name, so an intervening scope must not hide the annotated binding.
+        let mut has_ancestor_reference = false;
+        plan.apply_with_subqueries(|node| {
+            if let LogicalPlan::Projection(projection) = node
+                && let Some(bindings) = projection.sql_bindings()
+                && bindings.references.iter().any(|r| r.levels_out > 1)
+            {
+                has_ancestor_reference = true;
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        if has_ancestor_reference
+            && BindingIndex::build_with_sql(plan, plan)?.shadowed_capture
+        {
+            return frontier::unsupported_shadowed_capture();
+        }
+        Ok(())
+    }
 }
 
 impl AnalyzerRule for TopDownDecorrelation {

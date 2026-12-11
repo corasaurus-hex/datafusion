@@ -18,7 +18,7 @@ use datafusion_common::tree_node::{
 };
 use datafusion_expr::expr_rewriter::FunctionRewrite;
 use datafusion_expr::set_operation::SetOperation;
-use datafusion_expr::{Expr, InvariantLevel, LogicalPlan};
+use datafusion_expr::{Distinct, Expr, FetchType, InvariantLevel, LogicalPlan, SkipType};
 
 use crate::analyzer::resolve_grouping_function::ResolveGroupingFunction;
 use crate::analyzer::type_coercion::TypeCoercion;
@@ -168,6 +168,7 @@ impl Analyzer {
             new_plan = TopDownDecorrelation.analyze(new_plan, config)?;
             observer(&new_plan, &TopDownDecorrelation);
         } else if !config.optimizer.enable_top_down_decorrelation {
+            TopDownDecorrelation::check_legacy_bindings(&new_plan)?;
             new_plan = inline_correlated_ctes(new_plan)?;
         }
 
@@ -209,18 +210,40 @@ fn lower_set_operations(
     plan.transform_down_with_subqueries(|plan| {
         plan.map_expressions(|expr| {
             expr.transform_up(|mut expr| {
-                let subquery = match &mut expr {
-                    Expr::Exists(exists) => &mut exists.subquery,
-                    Expr::InSubquery(in_subquery) => &mut in_subquery.subquery,
+                let (subquery, existence_only) = match &mut expr {
+                    Expr::Exists(exists) => (&mut exists.subquery, true),
+                    Expr::InSubquery(in_subquery) => (&mut in_subquery.subquery, false),
                     _ => return Ok(Transformed::no(expr)),
                 };
-                if let Some(set) = set_operation(&subquery.subquery)
-                    && subquery
-                        .subquery
-                        .exists(|node| Ok(node.contains_outer_reference()))?
-                    && let Some(membership) = set.lower_for_membership(time_zone)?
-                {
-                    subquery.subquery = Arc::new(membership);
+                let mut input = subquery.subquery.as_ref();
+                if existence_only {
+                    // Only EXISTS can discard these wrappers. A membership
+                    // value can still need their output expressions and names.
+                    while let Some(inner) = membership_input(input, true) {
+                        input = inner;
+                    }
+                }
+                let membership = input.clone().transform_down(|plan| {
+                    if let Some(set) = set_operation(&plan)
+                        && plan.exists(|node| Ok(node.contains_outer_reference()))?
+                        && let Some(membership) = set.lower_for_membership(time_zone)?
+                    {
+                        return Ok(Transformed::complete(membership));
+                    }
+                    let descend =
+                        !existence_only && membership_input(&plan, false).is_some();
+                    Ok(Transformed::new(
+                        plan,
+                        false,
+                        if descend {
+                            TreeNodeRecursion::Continue
+                        } else {
+                            TreeNodeRecursion::Stop
+                        },
+                    ))
+                })?;
+                if membership.transformed {
+                    subquery.subquery = Arc::new(membership.data);
                     return Ok(Transformed::yes(expr));
                 }
                 Ok(Transformed::no(expr))
@@ -252,6 +275,48 @@ fn lower_set_operations(
         Ok(Transformed::yes(set.lower(time_zone)?))
     })
     .data()
+}
+
+// Membership lowering preserves the set of values and can change their
+// multiplicities. Only descend through operators that cannot observe that
+// difference for this consumer or evaluate new fallible expressions on it.
+fn membership_input(plan: &LogicalPlan, existence_only: bool) -> Option<&LogicalPlan> {
+    match plan {
+        LogicalPlan::Limit(limit)
+            if matches!(limit.get_skip_type(), Ok(SkipType::Literal(0)))
+                && match limit.get_fetch_type() {
+                    Ok(FetchType::Literal(None)) => true,
+                    Ok(FetchType::Literal(Some(fetch))) => existence_only && fetch != 0,
+                    _ => false,
+                } =>
+        {
+            Some(&limit.input)
+        }
+        LogicalPlan::Sort(sort)
+            if sort.fetch.is_none_or(|fetch| existence_only && fetch != 0)
+                && sort
+                    .expr
+                    .iter()
+                    .all(|sort| is_column_or_literal(&sort.expr)) =>
+        {
+            Some(&sort.input)
+        }
+        LogicalPlan::Projection(projection)
+            if projection.expr.iter().all(is_column_or_literal) =>
+        {
+            Some(&projection.input)
+        }
+        LogicalPlan::SubqueryAlias(alias) => Some(&alias.input),
+        LogicalPlan::Distinct(Distinct::All(input)) => Some(input),
+        _ => None,
+    }
+}
+
+fn is_column_or_literal(mut expr: &Expr) -> bool {
+    while let Expr::Alias(alias) = expr {
+        expr = &alias.expr;
+    }
+    matches!(expr, Expr::Column(_) | Expr::Literal(..))
 }
 
 fn set_operation(plan: &LogicalPlan) -> Option<&SetOperation> {

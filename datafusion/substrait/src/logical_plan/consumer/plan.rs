@@ -18,6 +18,29 @@ pub async fn from_substrait_plan(
     state: &SessionState,
     plan: &Plan,
 ) -> datafusion::common::Result<LogicalPlan> {
+    // Register function extension
+    let extensions = Extensions::try_from(&plan.extensions)?;
+    if !extensions.type_variations.is_empty() {
+        return not_impl_err!("Type variation extensions are not supported");
+    }
+
+    let consumer = DefaultSubstraitConsumer::new(&extensions, state);
+    from_substrait_plan_with_consumer(&consumer, plan).await
+}
+
+/// Convert Substrait Plan to DataFusion LogicalPlan using the given consumer
+pub async fn from_substrait_plan_with_consumer(
+    consumer: &impl SubstraitConsumer,
+    plan: &Plan,
+) -> datafusion::common::Result<LogicalPlan> {
+    consume_plan(consumer, plan, &consumer.root_context()).await
+}
+
+async fn consume_plan(
+    consumer: &impl SubstraitConsumer,
+    plan: &Plan,
+    context: &SubstraitConsumerContext,
+) -> datafusion::common::Result<LogicalPlan> {
     if let Some(enhancement) = plan
         .advanced_extensions
         .as_ref()
@@ -28,30 +51,6 @@ pub async fn from_substrait_plan(
             enhancement.type_url
         );
     }
-    // Register function extension
-    let extensions = Extensions::try_from(&plan.extensions)?;
-    if !extensions.type_variations.is_empty() {
-        return not_impl_err!("Type variation extensions are not supported");
-    }
-
-    let consumer = DefaultSubstraitConsumer::new(&extensions, state);
-    let context = SubstraitConsumerContext::for_session(state);
-    consume_plan(&consumer, plan, &context).await
-}
-
-/// Convert Substrait Plan to DataFusion LogicalPlan using the given consumer
-pub async fn from_substrait_plan_with_consumer(
-    consumer: &impl SubstraitConsumer,
-    plan: &Plan,
-) -> datafusion::common::Result<LogicalPlan> {
-    consume_plan(consumer, plan, &SubstraitConsumerContext::default()).await
-}
-
-async fn consume_plan(
-    consumer: &impl SubstraitConsumer,
-    plan: &Plan,
-    context: &SubstraitConsumerContext,
-) -> datafusion::common::Result<LogicalPlan> {
     match plan.relations.len() {
         1 => {
             match plan.relations[0].rel_type.as_ref() {

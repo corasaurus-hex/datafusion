@@ -13,8 +13,12 @@ use datafusion::logical_expr::{
 };
 use datafusion::physical_plan::Accumulator;
 use datafusion::scalar::ScalarValue;
+use datafusion_substrait::extensions::Extensions;
 use datafusion_substrait::logical_plan::{
-    consumer::from_substrait_plan, producer::to_substrait_plan,
+    consumer::{
+        DefaultSubstraitConsumer, from_substrait_plan, from_substrait_plan_with_consumer,
+    },
+    producer::to_substrait_plan,
 };
 use std::cmp::Ordering;
 use std::mem::size_of_val;
@@ -1366,23 +1370,50 @@ async fn roundtrip_nested_capture_with_shadow_and_reordered_slots() -> Result<()
         err.to_string(),
         "shadowed field requires scope-preserving decorrelation"
     );
-    let decoded = from_substrait_plan(&receiver.state(), &wire).await?;
-    assert_eq!(plan.schema().as_arrow(), decoded.schema().as_arrow());
-    let rows = receiver
-        .execute_logical_plan(decoded)
+    let extensions = Extensions::try_from(&wire.extensions)?;
+    let disabled_state = disabled.state();
+    let disabled_consumer = DefaultSubstraitConsumer::new(&extensions, &disabled_state);
+    let err = from_substrait_plan_with_consumer(&disabled_consumer, &wire)
+        .await
+        .unwrap_err();
+    datafusion::common::assert_contains!(
+        err.to_string(),
+        "shadowed field requires scope-preserving decorrelation"
+    );
+    let receiver_state = receiver.state();
+    let receiver_consumer = DefaultSubstraitConsumer::new(&extensions, &receiver_state);
+    let decoded = from_substrait_plan(&receiver_state, &wire).await?;
+    let err = disabled
+        .execute_logical_plan(decoded.clone())
         .await?
         .collect()
-        .await?;
-    datafusion::assert_batches_eq!(
-        [
-            "+---+------+",
-            "| k | seen |",
-            "+---+------+",
-            "| 1 | true |",
-            "+---+------+"
-        ],
-        &rows
+        .await
+        .unwrap_err();
+    datafusion::common::assert_contains!(
+        err.to_string(),
+        "No scope-preserving plan for a shadowed outer reference"
     );
+    for decoded in [
+        decoded,
+        from_substrait_plan_with_consumer(&receiver_consumer, &wire).await?,
+    ] {
+        assert_eq!(plan.schema().as_arrow(), decoded.schema().as_arrow());
+        let rows = receiver
+            .execute_logical_plan(decoded)
+            .await?
+            .collect()
+            .await?;
+        datafusion::assert_batches_eq!(
+            [
+                "+---+------+",
+                "| k | seen |",
+                "+---+------+",
+                "| 1 | true |",
+                "+---+------+"
+            ],
+            &rows
+        );
+    }
 
     for unparser in [
         Unparser::new(&DefaultDialect {}),
@@ -1509,6 +1540,20 @@ async fn required_substrait_scalar_occurrence_fields_are_checked() -> Result<()>
             .await
             .unwrap_err();
         datafusion::common::assert_contains!(err.to_string(), message);
+        if field == "required" {
+            let state = ctx.state();
+            let extensions = Extensions::try_from(&malformed.extensions)?;
+            let consumer = DefaultSubstraitConsumer::new(&extensions, &state);
+            let err = from_substrait_plan_with_consumer(&consumer, &malformed)
+                .await
+                .unwrap_err();
+            datafusion::common::assert_contains!(err.to_string(), message);
+
+            let header = malformed.advanced_extensions.as_mut().unwrap();
+            header.optimization.push(header.enhancement.take().unwrap());
+            from_substrait_plan(&state, &malformed).await?;
+            from_substrait_plan_with_consumer(&consumer, &malformed).await?;
+        }
     }
     Ok(())
 }

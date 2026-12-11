@@ -195,7 +195,7 @@ pub(super) fn rewrite(
     Ok(Arc::unwrap_or_clone(result))
 }
 
-fn unsupported_shadowed_capture<T>() -> Result<T> {
+pub(super) fn unsupported_shadowed_capture<T>() -> Result<T> {
     datafusion_common::not_impl_err!(
         "No scope-preserving plan for a shadowed outer reference"
     )

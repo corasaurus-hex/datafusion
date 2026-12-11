@@ -172,6 +172,14 @@ pub trait SubstraitConsumer: Send + Sync + Sized {
     fn get_extensions(&self) -> &Extensions;
     fn get_function_registry(&self) -> &impl FunctionRegistry;
 
+    /// Returns the context for the outermost relation of a plan.
+    ///
+    /// Override this to attach application-specific state shared by relation
+    /// and expression handlers.
+    fn root_context(&self) -> SubstraitConsumerContext {
+        SubstraitConsumerContext::default()
+    }
+
     // Relation Methods
     // There is one method per Substrait relation to allow for easy overriding of consumer behaviour.
     // These methods have default implementations calling the common handler code, to allow for users
@@ -548,6 +556,10 @@ impl<'a> DefaultSubstraitConsumer<'a> {
 
 #[async_trait]
 impl SubstraitConsumer for DefaultSubstraitConsumer<'_> {
+    fn root_context(&self) -> SubstraitConsumerContext {
+        SubstraitConsumerContext::for_session(self.state)
+    }
+
     async fn resolve_table_ref(
         &self,
         table_ref: &TableReference,

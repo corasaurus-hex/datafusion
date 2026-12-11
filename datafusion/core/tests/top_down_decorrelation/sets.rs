@@ -162,6 +162,22 @@ async fn set_all_keeps_correlated_membership_consumers_in_both_modes() -> DFResu
             ),
             (
                 format!(
+                    "SELECT k FROM {outer} WHERE EXISTS ({} LIMIT 1)",
+                    subquery("INTERSECT")
+                ),
+                "1",
+            ),
+            (
+                format!(
+                    "SELECT k FROM {outer} WHERE EXISTS (
+                        SELECT 1 FROM ({} ORDER BY k LIMIT 1) s
+                    )",
+                    subquery("INTERSECT")
+                ),
+                "1",
+            ),
+            (
+                format!(
                     "SELECT k FROM {outer} WHERE EXISTS ({})",
                     subquery("EXCEPT")
                 ),
@@ -170,6 +186,15 @@ async fn set_all_keeps_correlated_membership_consumers_in_both_modes() -> DFResu
             (
                 format!(
                     "SELECT k FROM {outer} WHERE k IN ({})",
+                    subquery("INTERSECT")
+                ),
+                "1",
+            ),
+            (
+                format!(
+                    "SELECT k FROM {outer} WHERE k IN (
+                        SELECT s.k FROM ({}) s
+                    )",
                     subquery("INTERSECT")
                 ),
                 "1",
@@ -187,6 +212,19 @@ async fn set_all_keeps_correlated_membership_consumers_in_both_modes() -> DFResu
                 &batches
             );
         }
+        let query = format!(
+            "SELECT k FROM {outer} WHERE EXISTS ({} LIMIT 1 OFFSET 1)",
+            subquery("INTERSECT")
+        );
+        let result = ctx.sql(&query).await?.collect().await;
+        if enabled {
+            assert_eq!(result?.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+        } else {
+            datafusion::common::assert_contains!(
+                result.unwrap_err().to_string(),
+                "requires per-binding set planning"
+            );
+        }
         let batches = ctx.sql(&format!(
             "SELECT k, (SELECT 1 WHERE o.k = 1 INTERSECT ALL SELECT 1) AS x FROM {outer} ORDER BY k"
         )).await?.collect().await?;
@@ -201,6 +239,34 @@ async fn set_all_keeps_correlated_membership_consumers_in_both_modes() -> DFResu
             ],
             &batches
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn set_membership_does_not_lower_through_top_n() -> DFResult<()> {
+    let query = "SELECT o.k FROM (VALUES (1), (2)) o(k) WHERE 20 IN (
+        SELECT l.v FROM (VALUES (1, 10), (1, 10), (1, 20)) l(k, v)
+        WHERE l.k = o.k
+        INTERSECT ALL SELECT r.v FROM (VALUES (10), (20)) r(v)
+        ORDER BY v LIMIT 2
+    )";
+    for enabled in [false, true] {
+        let mut config = SessionConfig::new();
+        config.options_mut().optimizer.enable_top_down_decorrelation = enabled;
+        let ctx = SessionContext::new_with_config(config);
+        let result = ctx.sql(query).await?.collect().await;
+        if enabled {
+            datafusion::assert_batches_eq!(
+                &["+---+", "| k |", "+---+", "| 1 |", "+---+"],
+                &result?
+            );
+        } else {
+            datafusion::common::assert_contains!(
+                result.unwrap_err().to_string(),
+                "requires per-binding set planning"
+            );
+        }
     }
     Ok(())
 }
