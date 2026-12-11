@@ -488,13 +488,28 @@ pub fn parse_expr(
             parse_exprs(&in_list.list, ctx, codec)?,
             in_list.negated,
         ))),
-        ExprType::ScalarUdfExpr(protobuf::ScalarUdfExprNode {
-            fun_name,
-            args,
-            fun_definition,
-        }) => {
+        ExprType::NormalizeSetKey(node) => {
+            let argument = node
+                .expr
+                .as_ref()
+                .ok_or_else(|| Error::required("normalize_set_key.expr"))?;
+            Ok(normalize_set_key_udf().call(vec![parse_expr(argument, ctx, codec)?]))
+        }
+        ExprType::ScalarUdfExpr(node) | ExprType::RegisteredScalarUdfExpr(node) => {
+            let protobuf::ScalarUdfExprNode {
+                fun_name,
+                args,
+                fun_definition,
+            } = node;
+            if matches!(expr_type, ExprType::ScalarUdfExpr(_))
+                && fun_name == NORMALIZE_SET_KEY
+                && fun_definition.is_none()
+            {
+                return Err(Error::General(
+                    "Ambiguous set comparison key in an older protobuf plan. Recreate the plan from its source.".into(),
+                ));
+            }
             let scalar_fn = match fun_definition {
-                None if fun_name == NORMALIZE_SET_KEY => normalize_set_key_udf(),
                 Some(buf) => codec.try_decode_udf(fun_name, buf)?,
                 None => ctx
                     .udf(fun_name.as_str())

@@ -84,8 +84,7 @@ pub struct ScalarSubqueryExec {
     input: Arc<dyn ExecutionPlan>,
     /// Subquery plans and their result indexes.
     subqueries: Vec<ScalarSubqueryLink>,
-    /// Shared execution-local cache. Pending computations are held by their
-    /// consumers so a dropped output stream can cancel subquery work.
+    /// Shared execution-local cache of scalar work and results.
     subquery_cache: Arc<DemandCache>,
     /// Shared results container; the corresponding `ScalarSubqueryExpr`
     /// nodes in the input plan hold the same underlying container.
@@ -481,6 +480,8 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Schema};
     use arrow::record_batch::RecordBatch;
     use datafusion_physical_expr::scalar_subquery::ScalarSubqueryExpr;
+    use futures::StreamExt;
+    use tokio::sync::Notify;
 
     enum ExpectedSubqueryResult {
         Value(ScalarValue),
@@ -491,6 +492,7 @@ mod tests {
     struct CountingExec {
         inner: Arc<dyn ExecutionPlan>,
         execute_calls: Arc<AtomicUsize>,
+        gate: Option<Arc<Notify>>,
     }
 
     impl CountingExec {
@@ -498,7 +500,13 @@ mod tests {
             Self {
                 inner,
                 execute_calls,
+                gate: None,
             }
+        }
+
+        fn gated(mut self, gate: Arc<Notify>) -> Self {
+            self.gate = Some(gate);
+            self
         }
     }
 
@@ -531,10 +539,11 @@ mod tests {
             mut children: Vec<Arc<dyn ExecutionPlan>>,
             _: ReplaceChildrenOptions,
         ) -> Result<Arc<dyn ExecutionPlan>> {
-            Ok(Arc::new(Self::new(
-                children.remove(0),
-                Arc::clone(&self.execute_calls),
-            )))
+            Ok(Arc::new(Self {
+                inner: children.remove(0),
+                execute_calls: Arc::clone(&self.execute_calls),
+                gate: self.gate.clone(),
+            }))
         }
 
         fn apply_expressions(
@@ -560,7 +569,18 @@ mod tests {
             context: Arc<TaskContext>,
         ) -> Result<SendableRecordBatchStream> {
             self.execute_calls.fetch_add(1, Ordering::SeqCst);
-            self.inner.execute(partition, context)
+            let stream = self.inner.execute(partition, context)?;
+            let Some(gate) = &self.gate else {
+                return Ok(stream);
+            };
+            let gate = Arc::clone(gate);
+            let schema = stream.schema();
+            let delayed = futures::stream::once(async move {
+                gate.notified().await;
+                stream
+            })
+            .flatten();
+            Ok(Box::pin(RecordBatchStreamAdapter::new(schema, delayed)))
         }
     }
 
@@ -688,6 +708,79 @@ mod tests {
         assert!(crate::common::collect(stream).await.is_err());
 
         assert_eq!(execute_calls.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    fn legacy_eager_context() -> Arc<TaskContext> {
+        let context = TaskContext::default();
+        let mut config = context.session_config().clone();
+        config.options_mut().optimizer.enable_top_down_decorrelation = false;
+        Arc::new(context.with_session_config(config))
+    }
+
+    #[tokio::test]
+    async fn eager_subquery_resumes_after_first_stream_drops() -> Result<()> {
+        let execute_calls = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(Notify::new());
+        let results = ScalarSubqueryResults::new(1);
+        let subquery = Arc::new(
+            CountingExec::new(
+                make_subquery_plan(vec![int32_batch(vec![42])]),
+                Arc::clone(&execute_calls),
+            )
+            .gated(Arc::clone(&gate)),
+        );
+        let exec = single_subquery_exec(
+            scalar_subquery_projection_input(results.clone())?,
+            subquery,
+            results,
+        );
+        let context = legacy_eager_context();
+        let mut first = exec.execute(0, Arc::clone(&context))?;
+        assert!(futures::poll!(first.next()).is_pending());
+        assert_eq!(execute_calls.load(Ordering::SeqCst), 1);
+        drop(first);
+
+        let second = exec.execute(0, context)?;
+        gate.notify_one();
+        let batches = crate::common::collect(second).await?;
+        assert_eq!(extract_single_int32_value(&batches), 42);
+        assert_eq!(execute_calls.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scoped_eager_subquery_does_not_retain_its_plan() -> Result<()> {
+        let results = ScalarSubqueryResults::new(1);
+        let subquery = Arc::new(
+            CountingExec::new(
+                make_subquery_plan(vec![int32_batch(vec![42])]),
+                Arc::default(),
+            )
+            .gated(Arc::default()),
+        );
+        let exec: Arc<dyn ExecutionPlan> = Arc::new(single_subquery_exec(
+            scalar_subquery_projection_input(results.clone())?,
+            subquery,
+            results.clone(),
+        ));
+        let weak = Arc::downgrade(&exec);
+        let context = with_scope(
+            &legacy_eager_context(),
+            results,
+            vec![ScalarSubqueryLink {
+                plan: Arc::clone(&exec),
+                index: SubqueryIndex::new(0),
+            }]
+            .into(),
+            Arc::new(DemandCache::new(1)),
+        );
+        let mut stream = exec.execute(0, Arc::clone(&context))?;
+        assert!(futures::poll!(stream.next()).is_pending());
+        drop(stream);
+        drop(context);
+        drop(exec);
+        assert!(weak.upgrade().is_none());
         Ok(())
     }
 

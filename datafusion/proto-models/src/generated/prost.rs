@@ -970,7 +970,7 @@ pub struct ScalarOccurrenceNode {
 pub struct LogicalExprNode {
     #[prost(
         oneof = "logical_expr_node::ExprType",
-        tags = "1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 13, 14, 17, 18, 19, 20, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39"
+        tags = "1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 13, 14, 17, 18, 19, 20, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41"
     )]
     pub expr_type: ::core::option::Option<logical_expr_node::ExprType>,
 }
@@ -1056,7 +1056,17 @@ pub mod logical_expr_node {
         Lambda(::prost::alloc::boxed::Box<super::Lambda>),
         #[prost(message, tag = "39")]
         LambdaVariable(super::LambdaVariable),
+        #[prost(message, tag = "40")]
+        NormalizeSetKey(::prost::alloc::boxed::Box<super::NormalizeSetKeyExprNode>),
+        /// An explicit registry lookup for a name that older plans used for an internal expression.
+        #[prost(message, tag = "41")]
+        RegisteredScalarUdfExpr(super::ScalarUdfExprNode),
     }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct NormalizeSetKeyExprNode {
+    #[prost(message, optional, boxed, tag = "1")]
+    pub expr: ::core::option::Option<::prost::alloc::boxed::Box<LogicalExprNode>>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SubqueryNode {
@@ -1779,7 +1789,7 @@ pub struct PhysicalExprNode {
     pub expr_id: ::core::option::Option<u64>,
     #[prost(
         oneof = "physical_expr_node::ExprType",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 31, 32"
     )]
     pub expr_type: ::core::option::Option<physical_expr_node::ExprType>,
 }
@@ -1850,7 +1860,28 @@ pub mod physical_expr_node {
         ),
         #[prost(message, tag = "29")]
         LiteralWithMetadata(super::PhysicalLiteralNode),
+        #[prost(message, tag = "31")]
+        NormalizeSetKey(::prost::alloc::boxed::Box<super::PhysicalNormalizeSetKeyNode>),
+        /// An explicit registry lookup for a name that older plans used for an internal expression.
+        #[prost(message, tag = "32")]
+        RegisteredScalarUdf(super::PhysicalScalarUdfNode),
     }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PhysicalNormalizeSetKeyNode {
+    #[prost(message, optional, boxed, tag = "1")]
+    pub expr: ::core::option::Option<::prost::alloc::boxed::Box<PhysicalExprNode>>,
+    #[prost(message, optional, tag = "2")]
+    pub return_type: ::core::option::Option<super::datafusion_common::ArrowType>,
+    #[prost(bool, tag = "3")]
+    pub nullable: bool,
+    #[prost(string, tag = "4")]
+    pub return_field_name: ::prost::alloc::string::String,
+    #[prost(map = "string, string", tag = "5")]
+    pub return_field_metadata: ::std::collections::HashMap<
+        ::prost::alloc::string::String,
+        ::prost::alloc::string::String,
+    >,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PhysicalLiteralNode {

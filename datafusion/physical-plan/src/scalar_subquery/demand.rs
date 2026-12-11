@@ -3,6 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::fmt;
+use std::mem::size_of;
 use std::sync::{Arc, Mutex};
 
 use arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch, Scalar, new_null_array};
@@ -10,10 +11,12 @@ use arrow::compute::kernels::zip::zip;
 use arrow::compute::{and, and_kleene, filter_record_batch, is_not_null, not, or_kleene};
 use arrow::datatypes::Schema;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_common::utils::memory::estimate_memory_size;
 use datafusion_common::{
     DataFusionError, HashMap, Result, ScalarValue, internal_datafusion_err, not_impl_err,
 };
 use datafusion_execution::TaskContext;
+use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion_expr::dependent_scalar::DependentScalar;
 use datafusion_expr::physical_planning_context::ScalarSubqueryResults;
 use datafusion_expr::{ColumnarValue, Operator};
@@ -39,12 +42,98 @@ use crate::{DisplayAs, DisplayFormatType, SendableRecordBatchStream};
 type Expr = Arc<dyn PhysicalExpr>;
 type SharedValue = std::result::Result<ScalarValue, Arc<DataFusionError>>;
 type Computation = BoxFuture<'static, SharedValue>;
-type BoundCache = tokio::sync::Mutex<HashMap<Vec<ScalarValue>, SharedValue>>;
+type BoundCache = tokio::sync::Mutex<BoundMemo>;
+
+#[derive(Debug, Default)]
+struct BoundMemo {
+    entries: HashMap<Vec<ScalarValue>, ScalarValue>,
+    reservation: Option<MemoryReservation>,
+    table_bytes: usize,
+    disabled: bool,
+}
+
+impl BoundMemo {
+    fn disable(&mut self) {
+        self.entries = HashMap::default();
+        self.reservation = None;
+        self.table_bytes = 0;
+        self.disabled = true;
+    }
+
+    fn insert(
+        &mut self,
+        binding: Vec<ScalarValue>,
+        value: &ScalarValue,
+        context: &TaskContext,
+    ) {
+        const MAX_CACHED_BINDINGS: usize = 4096;
+        const MAX_MEMO_SIZE: usize = 32 * 1024 * 1024;
+        if self.disabled || self.entries.len() >= MAX_CACHED_BINDINGS {
+            return;
+        }
+
+        let Some(entry_bytes) = binding
+            .capacity()
+            .checked_mul(size_of::<ScalarValue>())
+            .and_then(|bytes| bytes.checked_add(value.size() - size_of::<ScalarValue>()))
+            .and_then(|bytes| {
+                binding.iter().try_fold(bytes, |bytes, scalar| {
+                    bytes.checked_add(scalar.size() - size_of::<ScalarValue>())
+                })
+            })
+        else {
+            self.disable();
+            return;
+        };
+        let grows = self.entries.len() + 1 > self.entries.capacity();
+        let table_bytes = if grows {
+            // Round past the load-factor boundary before accounting for a new table.
+            match estimate_memory_size::<(Vec<ScalarValue>, ScalarValue)>(
+                (self.entries.len() + 2).max(3),
+                64,
+            ) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    self.disable();
+                    return;
+                }
+            }
+        } else {
+            self.table_bytes
+        };
+        let Some(bytes) = entry_bytes.checked_add(if grows { table_bytes } else { 0 })
+        else {
+            self.disable();
+            return;
+        };
+        let reservation = self.reservation.get_or_insert_with(|| {
+            MemoryConsumer::new("DependentScalarMemo").register(context.memory_pool())
+        });
+        if bytes > MAX_MEMO_SIZE.saturating_sub(reservation.size())
+            || reservation.try_grow(bytes).is_err()
+            || self.entries.try_reserve(1).is_err()
+        {
+            self.disable();
+            return;
+        }
+        if grows {
+            reservation.shrink(self.table_bytes);
+            self.table_bytes = table_bytes;
+        }
+        self.entries.insert(binding, value.clone());
+    }
+}
 
 #[derive(Debug, Default)]
 struct SlotState {
-    pending: Option<WeakShared<Computation>>,
+    pending: Option<Pending>,
     completed: Option<SharedValue>,
+}
+
+#[derive(Debug)]
+enum Pending {
+    Retained(Shared<Computation>),
+    Cancelable(WeakShared<Computation>),
 }
 
 #[derive(Debug, Default)]
@@ -75,10 +164,21 @@ impl DemandCache {
             if let Some(value) = &state.completed {
                 return value.clone().map_err(DataFusionError::Shared);
             }
-            if let Some(pending) = state.pending.as_ref().and_then(WeakShared::upgrade) {
+            let pending = match &state.pending {
+                Some(Pending::Retained(future)) => Some(future.clone()),
+                Some(Pending::Cancelable(future)) => future.upgrade(),
+                None => None,
+            };
+            if let Some(pending) = pending {
                 pending
             } else {
-                let slot = Arc::clone(slot);
+                // Preserve the legacy eager lifetime across canceled partitions.
+                // The top-down path must release abandoned live inputs, and its
+                // demand scopes can own the plans they evaluate.
+                let config = context.session_config();
+                let retain = !config.options().optimizer.enable_top_down_decorrelation
+                    && config.get_extension::<DemandScopes>().is_none();
+                let slot = Arc::downgrade(slot);
                 let plan = Arc::clone(&link.plan);
                 let index = link.index;
                 let future: Shared<Computation> = async move {
@@ -91,13 +191,20 @@ impl DemandCache {
                     }
                     .await
                     .map_err(Arc::new);
-                    slot.lock().unwrap().completed = Some(result.clone());
+                    if let Some(slot) = slot.upgrade() {
+                        let mut state = slot.lock().unwrap();
+                        state.completed = Some(result.clone());
+                        state.pending = None;
+                    }
                     result
                 }
                 .boxed()
                 .shared();
-                // A consumer owns pending work. The plan owns only completed values/errors.
-                state.pending = future.downgrade();
+                state.pending = if retain {
+                    Some(Pending::Retained(future.clone()))
+                } else {
+                    future.downgrade().map(Pending::Cancelable)
+                };
                 future
             }
         };
@@ -195,13 +302,13 @@ impl DemandCache {
         // Serialize uses of the template even when upstream partitions overlap.
         let mut cache = self.dependent[index].lock().await;
         let lookup_rejected = || matches!(self.lookups[index].get(), Some(None));
-        if lookup_rejected() && !cache.is_empty() {
-            *cache = HashMap::default();
+        if lookup_rejected() && !cache.disabled {
+            cache.disable();
         }
-        if memoize && let Some(value) = cache.get(&binding) {
-            return value.clone().map_err(DataFusionError::Shared);
+        if memoize && let Some(value) = cache.entries.get(&binding) {
+            return Ok(value.clone());
         }
-        let context = Arc::new(
+        let bound_context = Arc::new(
             context.clone().with_session_config(
                 context
                     .session_config()
@@ -209,16 +316,32 @@ impl DemandCache {
                     .with_extension(Arc::new(ActiveBinding(binding.clone()))),
             ),
         );
-        let plan = reset_plan_states(Arc::clone(template))?;
-        let result = execute_scalar_subquery(plan, context)
-            .await
-            .map_err(Arc::new);
+        let execute = || async {
+            let plan = reset_plan_states(Arc::clone(template))?;
+            execute_scalar_subquery(plan, Arc::clone(&bound_context))
+                .await
+                .map_err(|error| DataFusionError::Shared(Arc::new(error)))
+        };
+        let mut result = execute().await;
+        if !cache.entries.is_empty()
+            && result.as_ref().is_err_and(|error| {
+                matches!(error.find_root(), DataFusionError::ResourcesExhausted(_))
+            })
+        {
+            // Memoized templates are repeatable. An optional memo must yield
+            // its memory before a required execution reports exhaustion.
+            cache.disable();
+            result = execute().await;
+        }
         // A bounded snapshot can be probed by an unbounded outer input. A
         // rejected lookup also disables memoization of potentially large values.
-        if memoize && cache.len() < 4096 && !lookup_rejected() {
-            cache.insert(binding, result.clone());
+        if memoize
+            && !lookup_rejected()
+            && let Ok(value) = &result
+        {
+            cache.insert(binding, value, context);
         }
-        result.map_err(DataFusionError::Shared)
+        result
     }
 }
 
@@ -757,4 +880,113 @@ async fn evaluate_coalesce(
         remaining = and(&remaining, &not(&selected)?)?;
     }
     Ok(ColumnarValue::Array(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::streaming::{PartitionStream, StreamingTableExec};
+    use arrow::array::Int64Array;
+    use arrow::datatypes::{DataType, Field, SchemaRef};
+    use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+
+    fn limited_context() -> Result<(TaskContext, Arc<GreedyMemoryPool>)> {
+        let pool = Arc::new(GreedyMemoryPool::new(4096));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::<GreedyMemoryPool>::clone(&pool))
+            .build_arc()?;
+        Ok((TaskContext::default().with_runtime(runtime), pool))
+    }
+
+    #[test]
+    fn bound_memo_releases_memory_on_refusal() -> Result<()> {
+        let (context, pool) = limited_context()?;
+        let mut memo = BoundMemo::default();
+        memo.insert(
+            vec![ScalarValue::Utf8(Some("key".into()))],
+            &ScalarValue::Int64(Some(1)),
+            &context,
+        );
+        assert!(pool.reserved() > 0);
+
+        memo.insert(
+            vec![ScalarValue::Utf8(Some("k".repeat(8192)))],
+            &ScalarValue::Int64(Some(2)),
+            &context,
+        );
+        assert!(memo.disabled);
+        assert_eq!(pool.reserved(), 0);
+
+        let mut reset_memo = BoundMemo::default();
+        reset_memo.insert(
+            vec![ScalarValue::Int64(Some(1))],
+            &ScalarValue::Int64(Some(2)),
+            &context,
+        );
+        assert!(pool.reserved() > 0);
+        drop(reset_memo);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct ReservedPartition(RecordBatch);
+
+    impl PartitionStream for ReservedPartition {
+        fn schema(&self) -> &SchemaRef {
+            self.0.schema_ref()
+        }
+
+        fn execute(&self, context: Arc<TaskContext>) -> SendableRecordBatchStream {
+            let batch = self.0.clone();
+            Box::pin(RecordBatchStreamAdapter::new(
+                batch.schema(),
+                futures::stream::once(async move {
+                    let reservation =
+                        MemoryConsumer::new("BoundInput").register(context.memory_pool());
+                    reservation.try_grow(2048)?;
+                    Ok(batch)
+                }),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn bound_memo_yields_memory_to_next_binding() -> Result<()> {
+        let (context, pool) = limited_context()?;
+        let cache = DemandCache::new(1);
+        cache.dependent[0].lock().await.insert(
+            vec![ScalarValue::Int64(Some(1))],
+            &ScalarValue::Utf8(Some("x".repeat(2500))),
+            &context,
+        );
+        assert!(pool.reserved() > 2048);
+
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![42]))],
+        )?;
+        let template: Arc<dyn ExecutionPlan> = Arc::new(StreamingTableExec::try_new(
+            schema,
+            vec![Arc::new(ReservedPartition(batch))],
+            None,
+            [],
+            false,
+            None,
+        )?);
+        let result = cache
+            .get_bound_value(
+                &template,
+                0,
+                vec![ScalarValue::Int64(Some(2))],
+                true,
+                &context,
+            )
+            .await?;
+        assert_eq!(result, ScalarValue::Int64(Some(42)));
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
 }

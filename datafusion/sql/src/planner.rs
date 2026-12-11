@@ -275,6 +275,12 @@ pub struct PlannerContext {
 
 type AggregateScope = Arc<Mutex<Vec<Expr>>>;
 
+#[derive(Debug)]
+pub(crate) struct OuterQueryFrame {
+    pub(crate) schema: DFSchemaRef,
+    aggregate_scope: Option<AggregateScope>,
+}
+
 impl Default for PlannerContext {
     fn default() -> Self {
         Self::new()
@@ -408,9 +414,15 @@ impl PlannerContext {
     /// Sets the outer query schema, returning the existing one, if
     /// any
     pub fn append_outer_query_schema(&mut self, schema: DFSchemaRef) {
-        self.outer_queries_schemas_stack.push(schema);
-        self.outer_aggregate_scopes
-            .push(self.owned_aggregates.clone());
+        self.append_outer_query_frame(OuterQueryFrame {
+            schema,
+            aggregate_scope: self.owned_aggregates.clone(),
+        });
+    }
+
+    pub(crate) fn append_outer_query_frame(&mut self, frame: OuterQueryFrame) {
+        self.outer_queries_schemas_stack.push(frame.schema);
+        self.outer_aggregate_scopes.push(frame.aggregate_scope);
     }
 
     /// The schema of the adjacent outer relation
@@ -420,8 +432,19 @@ impl PlannerContext {
 
     /// Remove the schema of the adjacent outer relation
     pub fn pop_outer_query_schema(&mut self) -> Option<DFSchemaRef> {
-        self.outer_aggregate_scopes.pop();
-        self.outer_queries_schemas_stack.pop()
+        self.pop_outer_query_frame().map(|frame| frame.schema)
+    }
+
+    pub(crate) fn pop_outer_query_frame(&mut self) -> Option<OuterQueryFrame> {
+        let schema = self.outer_queries_schemas_stack.pop()?;
+        let aggregate_scope = self
+            .outer_aggregate_scopes
+            .pop()
+            .expect("outer query schema has an aggregate scope");
+        Some(OuterQueryFrame {
+            schema,
+            aggregate_scope,
+        })
     }
 
     pub fn set_table_schema(

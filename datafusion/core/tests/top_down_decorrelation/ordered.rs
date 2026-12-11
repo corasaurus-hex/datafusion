@@ -287,6 +287,16 @@ async fn zero_fetch_removes_a_lateral_input_and_preserves_left_padding() -> DFRe
 }
 
 #[tokio::test]
+async fn zero_fetch_checks_offset() -> DFResult<()> {
+    let sql = "SELECT o.k FROM (VALUES (1)) o(k)
+        WHERE EXISTS (SELECT 1 WHERE o.k = 1)
+        LIMIT 0 OFFSET CAST('bad' AS BIGINT)";
+    let error = rows(&enabled(), sql).await.unwrap_err().to_string();
+    assert!(error.contains("Cannot cast string 'bad'"), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn immutable_window_evaluator_is_not_moved_into_partial_demand() -> DFResult<()> {
     use arrow::array::ArrayRef;
     use datafusion::logical_expr::{PartitionEvaluator, create_udwf};

@@ -256,6 +256,10 @@ async fn sql_aggregate_owner_is_available_after_type_coercion() -> DFResult<()> 
             "SELECT (SELECT COUNT(o.k)) FROM (VALUES (1)) o(k)",
             &[1][..],
         ),
+        (
+            "SELECT (SELECT COUNT(o.k) FROM (VALUES (1)) i(k) CROSS JOIN LATERAL (SELECT i.k) l(k) LIMIT 1) FROM (VALUES (5)) o(k)",
+            &[1],
+        ),
         ("SELECT (SELECT COUNT(*)) FROM (VALUES (1)) o(k)", &[]),
         (
             "SELECT (SELECT COUNT(i.k) FILTER (WHERE o.k > 0) FROM (VALUES (2)) i(k)) FROM (VALUES (1)) o(k)",
@@ -302,6 +306,34 @@ async fn sql_aggregate_owner_is_available_after_type_coercion() -> DFResult<()> 
         )?;
         assert_eq!(observed.as_deref(), Some(expected_outer_owners), "{sql}");
     }
+    Ok(())
+}
+
+#[cfg(feature = "recursive_protection")]
+#[tokio::test]
+async fn unparser_reports_unsupported_values_in_grouping_sets() -> DFResult<()> {
+    let mut config = SessionConfig::new();
+    config.options_mut().set(DECORRELATION_OPTION, "true")?;
+    let state = SessionContext::new_with_config(config).state();
+    let plan = state
+        .create_logical_plan(
+            "SELECT o.k, (
+                SELECT COUNT(*) FROM (
+                    SELECT COUNT(*) AS n FROM (VALUES (1, NULL)) i(k,v)
+                    WHERE i.k = o.k GROUP BY GROUPING SETS ((i.v), (), ())
+                ) s
+            ) FROM (VALUES (1), (2), (NULL)) o(k)",
+        )
+        .await?;
+    let error = datafusion::sql::unparser::plan_to_sql(&plan).unwrap_err();
+    assert!(
+        matches!(
+            error.find_root(),
+            DataFusionError::NotImplemented(message)
+                if message.contains("Unsupported operator: Values")
+        ),
+        "{error}"
+    );
     Ok(())
 }
 

@@ -66,6 +66,29 @@ fn test_roundtrip_expr_1() {
 }
 
 #[test]
+fn user_function_named_like_set_key_can_unparse() -> Result<()> {
+    use datafusion_expr::create_udf;
+
+    let udf = create_udf(
+        "__datafusion_normalize_set_key",
+        vec![DataType::Int64],
+        DataType::Int64,
+        Volatility::Volatile,
+        Arc::new(|_| {
+            Ok(ColumnarValue::Scalar(
+                datafusion_common::ScalarValue::Int64(Some(2)),
+            ))
+        }),
+    );
+    let sql = expr_to_sql(&udf.call(vec![lit(1i64)]))?.to_string();
+    assert!(sql.contains("__datafusion_normalize_set_key"), "{sql}");
+    let internal = datafusion_expr::set_operation::normalize_set_key_udf();
+    let err = expr_to_sql(&internal.call(vec![lit(0.0)])).unwrap_err();
+    assert_contains!(err.to_string(), "internal set comparison key");
+    Ok(())
+}
+
+#[test]
 fn test_roundtrip_expr_2() {
     let expr = roundtrip_expr(TableReference::bare("person"), "id = '10'").unwrap();
     assert_snapshot!(expr, @"(id = '10')");

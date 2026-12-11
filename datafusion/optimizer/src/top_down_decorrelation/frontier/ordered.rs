@@ -40,8 +40,7 @@ pub(in crate::top_down_decorrelation) fn prune_zero_fetches(
             let empty = match &plan {
                 LogicalPlan::Sort(sort) => sort.fetch == Some(0),
                 LogicalPlan::Limit(limit) => {
-                    matches!(limit.get_fetch_type(), Ok(FetchType::Literal(Some(0))))
-                        || matches!(slice_bounds(limit), Ok(Some((_, Some(0)))))
+                    matches!(slice_bounds(limit), Ok(Some((_, Some(0)))))
                 }
                 _ => false,
             };

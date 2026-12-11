@@ -529,6 +529,17 @@ pub fn normalize_set_key_udf() -> Arc<ScalarUDF> {
     Arc::clone(&NORMALIZE)
 }
 
+/// Whether this is the internal set comparison implementation, regardless of name.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub fn is_normalize_set_key_udf(udf: &ScalarUDF) -> bool {
+    udf.inner().is::<NormalizeSetKey>()
+}
+
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct NormalizeSetKey(Signature);
 

@@ -441,25 +441,27 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
         let old_from_schema = planner_context
             .set_outer_from_schema(None)
             .unwrap_or_else(|| Arc::new(DFSchema::empty()));
-        let outer_query_schema = planner_context.pop_outer_query_schema();
-        let new_query_schema = match outer_query_schema {
-            Some(ref old_query_schema) => {
+        let outer_query_frame = planner_context.pop_outer_query_frame();
+        let new_query_schema = match &outer_query_frame {
+            Some(frame) => {
                 let mut new_query_schema = old_from_schema.as_ref().clone();
-                new_query_schema.merge(old_query_schema.as_ref());
+                new_query_schema.merge(frame.schema.as_ref());
                 Arc::new(new_query_schema)
             }
             None => Arc::clone(&old_from_schema),
         };
         planner_context.append_outer_query_schema(new_query_schema);
 
-        let plan = self.create_relation(subquery, planner_context)?;
-        let outer_ref_columns = plan.all_out_ref_exprs();
+        let plan = self.create_relation(subquery, planner_context);
 
         planner_context.pop_outer_query_schema();
-        if let Some(schema) = outer_query_schema {
-            planner_context.append_outer_query_schema(schema);
+        if let Some(frame) = outer_query_frame {
+            planner_context.append_outer_query_frame(frame);
         }
         planner_context.set_outer_from_schema(Some(old_from_schema));
+
+        let plan = plan?;
+        let outer_ref_columns = plan.all_out_ref_exprs();
 
         // We can omit the subquery wrapper if there are no columns
         // referencing the outer scope.

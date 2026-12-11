@@ -152,6 +152,8 @@ subquery_decorrelation.slt
 subquery_projection.slt
 table_functions.slt
 to_timestamp_timezone.slt
+# This native fixture includes VALUES relations that the unparser cannot render.
+top_down_decorrelation.slt
 type_coercion.slt
 union.slt
 union_by_name.slt

@@ -173,7 +173,7 @@ impl Unparser<'_> {
                     return not_impl_err!("SQL cannot represent dependent scalar demand");
                 }
                 let func_name = func.name();
-                if func_name == datafusion_expr::set_operation::NORMALIZE_SET_KEY {
+                if datafusion_expr::set_operation::is_normalize_set_key_udf(func) {
                     return not_impl_err!(
                         "SQL cannot represent an internal set comparison key"
                     );

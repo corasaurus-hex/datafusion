@@ -3184,6 +3184,27 @@ fn roundtrip_scalar_udf() {
 }
 
 #[test]
+fn normalize_set_key_has_its_own_logical_wire_type() {
+    use datafusion_expr::set_operation::{
+        is_normalize_set_key_udf, normalize_set_key_udf,
+    };
+
+    let expr = normalize_set_key_udf().call(vec![lit(0.0)]);
+    let codec = DefaultLogicalExtensionCodec {};
+    let wire = serialize_expr(&expr, &codec).unwrap();
+    assert!(matches!(
+        wire.expr_type.as_ref(),
+        Some(protobuf::logical_expr_node::ExprType::NormalizeSetKey(_))
+    ));
+    let context = SessionContext::new();
+    let decoded = from_proto::parse_expr(&wire, &context.task_ctx(), &codec).unwrap();
+    let Expr::ScalarFunction(call) = decoded else {
+        panic!("expected normalized set key");
+    };
+    assert!(is_normalize_set_key_udf(&call.func));
+}
+
+#[test]
 fn roundtrip_scalar_udf_extension_codec() {
     let udf = ScalarUDF::from(MyRegexUdf::new(".*".to_owned()));
     let test_expr = udf.call(vec!["foo".lit()]);

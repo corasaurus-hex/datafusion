@@ -1223,6 +1223,56 @@ async fn roundtrip_nullable_correlated_not_in() -> Result<()> {
 }
 
 #[tokio::test]
+async fn registered_udf_named_like_set_key_roundtrips() -> Result<()> {
+    use datafusion::logical_expr::create_udf;
+    use substrait::proto::expression::RexType;
+
+    let sender = SessionContext::new();
+    let receiver = SessionContext::new();
+    for context in [&sender, &receiver] {
+        context.register_udf(create_udf(
+            "__datafusion_normalize_set_key",
+            vec![DataType::Int64],
+            DataType::Int64,
+            Volatility::Volatile,
+            Arc::new(|_| Ok(ColumnarValue::Scalar(ScalarValue::Int64(Some(2))))),
+        ));
+    }
+    let raw = sender
+        .sql("SELECT __datafusion_normalize_set_key(1) AS v")
+        .await?
+        .into_unoptimized_plan();
+    let mut wire = to_substrait_plan(&raw, &sender.state())?;
+    let decoded = from_substrait_plan(&receiver.state(), &wire).await?;
+    let rows = receiver
+        .execute_logical_plan(decoded)
+        .await?
+        .collect()
+        .await?;
+    datafusion::assert_batches_eq!(["+---+", "| v |", "+---+", "| 2 |", "+---+"], &rows);
+
+    let Some(plan_rel::RelType::Root(root)) = &mut wire.relations[0].rel_type else {
+        panic!("expected relation root");
+    };
+    let Some(RelType::Project(project)) = root
+        .input
+        .as_mut()
+        .and_then(|input| input.rel_type.as_mut())
+    else {
+        panic!("expected project");
+    };
+    let Some(RexType::ScalarFunction(call)) = &mut project.expressions[0].rex_type else {
+        panic!("expected scalar function");
+    };
+    call.options.clear();
+    let err = from_substrait_plan(&receiver.state(), &wire)
+        .await
+        .unwrap_err();
+    datafusion::common::assert_contains!(err.to_string(), "Ambiguous set comparison key");
+    Ok(())
+}
+
+#[tokio::test]
 async fn roundtrip_nested_capture_with_shadow_and_reordered_slots() -> Result<()> {
     use datafusion::sql::unparser::Unparser;
     use datafusion::sql::unparser::dialect::{DefaultDialect, MySqlDialect};
@@ -2305,8 +2355,16 @@ async fn self_referential_except() -> Result<()> {
 async fn self_referential_set_all_keeps_multiplicities_in_raw_and_optimized_plans()
 -> Result<()> {
     use datafusion::arrow::array::{Float64Array, RecordBatch};
+    use datafusion::logical_expr::create_udf;
 
     let ctx = SessionContext::new();
+    ctx.register_udf(create_udf(
+        "__datafusion_normalize_set_key",
+        vec![DataType::Float64],
+        DataType::Float64,
+        Volatility::Volatile,
+        Arc::new(|_| Ok(ColumnarValue::Scalar(ScalarValue::Float64(Some(2.0))))),
+    ));
     let a = f64::from_bits(0x7ff8_0000_0000_0001);
     let b = f64::from_bits(0x7ff8_0000_0000_0002);
     let rows = Float64Array::from(vec![

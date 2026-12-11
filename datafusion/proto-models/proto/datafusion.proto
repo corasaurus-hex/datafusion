@@ -593,7 +593,14 @@ message LogicalExprNode {
     HigherOrderUDFExprNode higher_order_udf_expr = 37;
     Lambda lambda = 38;
     LambdaVariable lambda_variable = 39;
+    NormalizeSetKeyExprNode normalize_set_key = 40;
+    // An explicit registry lookup for a name that older plans used for an internal expression.
+    ScalarUDFExprNode registered_scalar_udf_expr = 41;
   }
+}
+
+message NormalizeSetKeyExprNode {
+  LogicalExprNode expr = 1;
 }
 
 message SubqueryNode {
@@ -1140,7 +1147,18 @@ message PhysicalExprNode {
     PhysicalRangeExprNode range_expr = 27;
     PhysicalSqlSimilarToPatternNode sql_similar_to_pattern = 28;
     PhysicalLiteralNode literal_with_metadata = 29;
+    PhysicalNormalizeSetKeyNode normalize_set_key = 31;
+    // An explicit registry lookup for a name that older plans used for an internal expression.
+    PhysicalScalarUdfNode registered_scalar_udf = 32;
   }
+}
+
+message PhysicalNormalizeSetKeyNode {
+  PhysicalExprNode expr = 1;
+  datafusion_common.ArrowType return_type = 2;
+  bool nullable = 3;
+  string return_field_name = 4;
+  map<string, string> return_field_metadata = 5;
 }
 
 message PhysicalLiteralNode {

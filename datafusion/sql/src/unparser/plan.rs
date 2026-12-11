@@ -924,8 +924,19 @@ impl Unparser<'_> {
         }
     }
 
-    #[cfg_attr(feature = "recursive_protection", recursive::recursive)]
     fn select_to_sql_recursively(
+        &self,
+        plan: &LogicalPlan,
+        query: &mut Option<QueryBuilder>,
+        select: &mut SelectBuilder,
+        relation: &mut RelationBuilder,
+    ) -> Result<()> {
+        crate::stack::maybe_grow(|| {
+            self.select_to_sql_inner(plan, query, select, relation)
+        })
+    }
+
+    fn select_to_sql_inner(
         &self,
         plan: &LogicalPlan,
         query: &mut Option<QueryBuilder>,
