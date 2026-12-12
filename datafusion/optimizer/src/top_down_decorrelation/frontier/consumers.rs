@@ -40,6 +40,60 @@ fn check_exists_output(input: &DFSchema, joined: &LogicalPlan) -> Result<()> {
     Ok(())
 }
 
+fn add_asof_domain_keys(
+    join: &AsOfJoin,
+    dependency: &Dependency,
+    left_output: &OutputMap,
+    slots: &mut BTreeMap<Binding, usize>,
+) -> Result<Vec<(Binding, usize)>> {
+    if join.on.is_empty() || dependency.accesses.is_empty() {
+        return Ok(vec![]);
+    }
+    // Splitting a binding by key repeats the right query. Keep row selection
+    // such as LIMIT or window ranking on the original domain.
+    let mut plan = dependency.right.plan.as_ref();
+    loop {
+        plan = match plan {
+            LogicalPlan::SubqueryAlias(alias) => &alias.input,
+            LogicalPlan::Projection(projection)
+                if projection
+                    .expr
+                    .iter()
+                    .all(|expr| matches!(unalias(expr), Expr::Column(_))) =>
+            {
+                &projection.input
+            }
+            LogicalPlan::Filter(filter)
+                if total(&filter.predicate, filter.input.schema(), true)? =>
+            {
+                &filter.input
+            }
+            LogicalPlan::TableScan(_) | LogicalPlan::Values(_) => break,
+            _ => return Ok(vec![]),
+        };
+    }
+    let left = join.left.schema();
+    let right = join.right.schema();
+    let mut keys = vec![];
+    for (lhs, rhs) in &join.on {
+        let (Expr::Column(lhs), Expr::Column(rhs)) = (lhs, rhs) else {
+            continue;
+        };
+        let left_slot = left.index_of_column(lhs)?;
+        let right_slot = right.index_of_column(rhs)?;
+        let ty = left.field(left_slot).data_type();
+        if exact_type(ty) && ty == right.field(right_slot).data_type() {
+            let binding = Binding {
+                owner: dependency.owner,
+                slot: BindingSlot::Value(left_slot),
+            };
+            slots.insert(binding, left_output.visible[left_slot]);
+            keys.push((binding, right_slot));
+        }
+    }
+    Ok(keys)
+}
+
 impl Frontier<'_> {
     fn binding_slots(
         &mut self,
@@ -437,9 +491,34 @@ impl Frontier<'_> {
         left: RewrittenSubtree,
         id: usize,
     ) -> Result<RewrittenSubtree> {
-        let slots = self.binding_slots(&left, id)?;
-        let inputs = self.dependent_inputs(left.plan, id, slots)?;
-        debug_assert_eq!(self.index.dependencies[id].demand.rows, RightRows::All);
+        let mut slots = self.binding_slots(&left, id)?;
+        let dependency = &self.index.dependencies[id];
+        let keys = match original {
+            LogicalPlan::AsOfJoin(join) => {
+                add_asof_domain_keys(join, dependency, &left.output, &mut slots)?
+            }
+            _ => vec![],
+        };
+        let mut inputs = self.dependent_inputs(left.plan, id, slots)?;
+        let mut predicates = vec![];
+        for (binding, slot) in &keys {
+            let right = &inputs.right;
+            let key = column_at(right.plan.schema(), right.output.visible[*slot]);
+            predicates.push(key.eq(representative(right, binding)?));
+        }
+        if let Some(predicate) = conjunction(predicates) {
+            inputs.right.plan = Arc::new(LogicalPlan::Filter(Filter::try_new(
+                predicate,
+                inputs.right.plan,
+            )?));
+            // The original ASOF equality already identifies this part of the
+            // domain and rejects NULL. Only other bindings need private keys.
+            for (binding, _) in keys {
+                inputs.slots.remove(&binding);
+                inputs.right.output.representatives.remove(&binding);
+            }
+        }
+        debug_assert_eq!(dependency.demand.rows, RightRows::All);
         let null_equality = inputs.null_equality();
         let right = if let LogicalPlan::SubqueryAlias(alias) = right_input {
             alias_right(inputs.right, alias.alias.clone())?

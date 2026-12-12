@@ -223,6 +223,53 @@ async fn volatile_on_runs_once_on_each_eligible_candidate() -> DFResult<()> {
 }
 
 #[tokio::test]
+async fn lateral_asof_restricts_candidates_by_both_keys() -> DFResult<()> {
+    use datafusion::physical_plan::{collect, joins::AsOfJoinExec};
+
+    let ctx = enabled();
+    let plan = ctx
+        .sql(
+            "SELECT l.id, r.ts
+             FROM (VALUES (1, 10, 0, 3, 0, 4), (1, 10, 0, 3, 0, 4),
+                          (2, 10, 1, 3, 2, 6), (3, 10, 0, NULL, 0, 4),
+                          (4, 10, 0, 3, 0, NULL)) l(id, ts, k, g, lo, hi)
+             ASOF JOIN LATERAL (
+               SELECT i.ts, i.g AS grp, i.k
+               FROM (VALUES (0, 3, 7, 1), (0, 3, 9, 4), (1, 3, 8, 3),
+                            (1, 2, 10, 3), (0, NULL, 6, 1)) i(k, g, ts, v)
+               WHERE i.v >= l.lo AND i.v < l.hi
+             ) r MATCH_CONDITION (l.ts >= r.ts) ON l.k = r.k AND l.g = r.grp",
+        )
+        .await?
+        .create_physical_plan()
+        .await?;
+    let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+----+----+",
+            "| id | ts |",
+            "+----+----+",
+            "| 1  | 7  |",
+            "| 1  | 7  |",
+            "| 2  | 8  |",
+            "| 3  |    |",
+            "| 4  |    |",
+            "+----+----+",
+        ],
+        &batches
+    );
+    let mut candidates = None;
+    plan.apply(|node| {
+        if node.downcast_ref::<AsOfJoinExec>().is_some() {
+            candidates = node.children()[1].metrics().unwrap().output_rows();
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert_eq!(candidates, Some(2));
+    Ok(())
+}
+
+#[tokio::test]
 async fn asof_roundtrip_preserves_lateral_eligibility() -> DFResult<()> {
     let ctx = enabled();
     let frame = ctx

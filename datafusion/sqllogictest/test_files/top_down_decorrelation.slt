@@ -527,6 +527,51 @@ CROSS JOIN LATERAL (
 2 1 NULL
 2 2 8
 
+# LIMIT selects the latest observation across all keys. A key mismatch
+# leaves the request unmatched even when an older observation has its key.
+query II rowsort
+SELECT l.k, r.ts
+FROM (VALUES (1, 10, 4), (2, 10, 4), (1, 10, 2)) l(k, ts, hi)
+ASOF JOIN LATERAL (
+  SELECT i.k, i.ts FROM (VALUES (1, 7, 1), (2, 9, 3)) i(k, ts, v)
+  WHERE i.v < l.hi ORDER BY i.ts DESC LIMIT 1
+) r MATCH_CONDITION (l.ts >= r.ts) ON l.k = r.k;
+----
+1 7
+1 NULL
+2 9
+
+# USING compares the two local keys. The enclosing key limits each search
+# independently, even though all three inputs have a column named k.
+query III rowsort
+SELECT o.k, j.k, j.chosen
+FROM (VALUES (1), (2)) o(k)
+CROSS JOIN LATERAL (
+  SELECT l.k, r.ts AS chosen FROM (VALUES (1, 10, 3), (2, 10, 3)) l(k, ts, hi)
+  ASOF JOIN LATERAL (
+    SELECT i.ts, i.k
+    FROM (VALUES (1, 1, 7, 2), (2, 1, 8, 1), (1, 2, 9, 1)) i(k, grp, ts, v)
+    WHERE i.grp = o.k AND i.v < l.hi
+  ) r MATCH_CONDITION (l.ts >= r.ts) USING (k)
+) j;
+----
+1 1 7
+1 2 8
+2 1 9
+2 2 NULL
+
+# The ASOF key compares Int32 to Int64 after coercion.
+query II rowsort
+SELECT l.k, r.ts
+FROM (VALUES (1::INT, 10, 3), (2::INT, 10, 3)) l(k, ts, hi)
+ASOF JOIN LATERAL (
+  SELECT i.ts, i.k FROM (VALUES (1, 7, 1), (2, 9, 3)) i(k, ts, v)
+  WHERE i.v < l.hi
+) r MATCH_CONDITION (l.ts >= r.ts) ON l.k = r.k;
+----
+1 7
+2 NULL
+
 # A shared domain would evaluate this predicate only once for equal limits.
 statement error ASOF JOIN with a correlated LATERAL right operand requires a bounded, decorrelatable plan
 SELECT r.ts FROM (VALUES (10, 2), (10, 2)) l(ts, upper_v)
