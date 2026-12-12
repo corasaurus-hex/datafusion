@@ -415,7 +415,7 @@ impl BindingIndex {
                 .first()
                 .map_or_else(|| plan.schema(), |child| child.schema()),
         );
-        match plan {
+        let join_inputs = match plan {
             LogicalPlan::Join(join) => {
                 let left = Inputs::single(join.left.schema());
                 let right = Inputs::single(join.right.schema());
@@ -434,22 +434,7 @@ impl BindingIndex {
                         },
                     )?;
                 }
-                self.visit(&join.left, InputEdge::Child(operator, 0), scopes)?;
-                if let Some(subquery) = lateral_subquery(&join.right) {
-                    return self.dependent(
-                        subquery,
-                        Consumer::Apply(join.join_type),
-                        ExpressionUse::default(),
-                        Evaluation {
-                            operator,
-                            edge: EvaluationEdge::Left,
-                        },
-                        left,
-                        scopes,
-                    );
-                }
-                self.visit(&join.right, InputEdge::Child(operator, 1), scopes)?;
-                return Ok(());
+                Some((&join.left, &join.right, Consumer::Apply(join.join_type)))
             }
             LogicalPlan::AsOfJoin(join) => {
                 let left = Inputs::single(join.left.schema());
@@ -465,13 +450,31 @@ impl BindingIndex {
                     EvaluationEdge::Right,
                     right,
                 )?;
+                Some((&join.left, &join.right, Consumer::AsOf))
             }
             _ => {
                 plan.apply_expressions(|expr| {
                     visit_expr(self, expr, EvaluationEdge::Input, local)?;
                     Ok(TreeNodeRecursion::Continue)
                 })?;
+                None
             }
+        };
+        if let Some((left, right, consumer)) = join_inputs
+            && let Some(subquery) = lateral_subquery(right)
+        {
+            self.visit(left, InputEdge::Child(operator, 0), scopes)?;
+            return self.dependent(
+                subquery,
+                consumer,
+                ExpressionUse::default(),
+                Evaluation {
+                    operator,
+                    edge: EvaluationEdge::Left,
+                },
+                Inputs::single(left.schema()),
+                scopes,
+            );
         }
 
         for (ordinal, child) in children.into_iter().enumerate() {
@@ -733,11 +736,20 @@ fn resolve(
             }
         }
 
-        let scope = scopes
-            .iter()
-            .rev()
+        let mut providers = scopes.iter().rev();
+        let mut scope = providers
             .nth(reference.levels_out.checked_sub(1).ok_or_else(missing)?)
             .ok_or_else(missing)?;
+        // SQL appends inherited columns after the local FROM columns in a
+        // lateral frame. Coercion can rebuild the fields, so use the bound
+        // position to recover the provider before checking the column name.
+        let mut slot = reference.slot;
+        while scope.owner.edge == EvaluationEdge::Left
+            && slot >= scope.left.fields().len()
+        {
+            slot -= scope.left.fields().len();
+            scope = providers.next().ok_or_else(missing)?;
+        }
         let mut fields = scope
             .inputs()
             .fields()

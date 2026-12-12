@@ -223,8 +223,45 @@ async fn volatile_on_runs_once_on_each_eligible_candidate() -> DFResult<()> {
 }
 
 #[tokio::test]
-async fn asof_rejects_direct_lateral_capture_of_its_left_input() -> DFResult<()> {
+async fn asof_roundtrip_preserves_lateral_eligibility() -> DFResult<()> {
     let ctx = enabled();
+    let frame = ctx
+        .sql(
+            "SELECT l.id, r.ts
+         FROM (VALUES (1, 10, 2), (2, 10, 4)) l(id, ts, upper_v)
+         ASOF JOIN LATERAL (
+           SELECT i.ts FROM (VALUES (7, 1), (9, 3)) i(ts, v)
+           WHERE i.v < l.upper_v
+         ) r MATCH_CONDITION (l.ts >= r.ts)
+         ORDER BY l.id",
+        )
+        .await?;
+    let rendered =
+        datafusion::sql::unparser::plan_to_sql(frame.logical_plan())?.to_string();
+    let parsed = ctx.sql(&rendered).await?;
+    assert_eq!(
+        parsed.logical_plan().schema(),
+        frame.logical_plan().schema()
+    );
+    datafusion::assert_batches_eq!(
+        [
+            "+----+----+",
+            "| id | ts |",
+            "+----+----+",
+            "| 1  | 7  |",
+            "| 2  | 9  |",
+            "+----+----+"
+        ],
+        &parsed.collect().await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_asof_rejects_direct_lateral_capture_of_its_left_input() -> DFResult<()> {
+    let mut config = SessionConfig::new();
+    config.options_mut().optimizer.enable_top_down_decorrelation = false;
+    let ctx = SessionContext::new_with_config(config);
     let result = ctx
         .sql(
             "SELECT l.ts, r.ts FROM (VALUES (1)) l(ts)

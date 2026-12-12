@@ -433,7 +433,7 @@ impl Frontier<'_> {
     pub(super) fn lateral(
         &mut self,
         original: &LogicalPlan,
-        join: &Join,
+        right_input: &LogicalPlan,
         left: RewrittenSubtree,
         id: usize,
     ) -> Result<RewrittenSubtree> {
@@ -441,34 +441,38 @@ impl Frontier<'_> {
         let inputs = self.dependent_inputs(left.plan, id, slots)?;
         debug_assert_eq!(self.index.dependencies[id].demand.rows, RightRows::All);
         let null_equality = inputs.null_equality();
-        let right = if let LogicalPlan::SubqueryAlias(alias) = join.right.as_ref() {
+        let right = if let LogicalPlan::SubqueryAlias(alias) = right_input {
             alias_right(inputs.right, alias.alias.clone())?
         } else {
             inputs.right
         };
-        let on = binding_keys(&inputs.left, &right, &inputs.slots)?;
-        let left_width = inputs.left.schema().fields().len();
-        let joined = consumer_join(
-            inputs.left,
-            right.plan,
-            join.join_type,
-            on,
-            None,
-            null_equality,
-        )?;
-        let expressions = left
-            .output
-            .visible
-            .iter()
-            .copied()
-            .chain(right.output.visible.iter().map(|slot| left_width + slot))
-            .map(|slot| column_at(joined.schema(), slot))
-            .collect();
-        let input = RewrittenSubtree {
-            plan: Arc::new(joined),
+        let left = RewrittenSubtree {
+            plan: inputs.left,
             output: left.output,
         };
-        let result = project(original, expressions, &input)?;
+        let result = match original {
+            LogicalPlan::AsOfJoin(join) => self.asof_join(
+                original,
+                join,
+                self.index.dependencies[id].owner.operator,
+                left,
+                right,
+                Some(&inputs.slots),
+            )?,
+            LogicalPlan::Join(join) => {
+                let on = binding_keys(&left.plan, &right, &inputs.slots)?;
+                let joined = consumer_join(
+                    Arc::clone(&left.plan),
+                    Arc::clone(&right.plan),
+                    join.join_type,
+                    on,
+                    None,
+                    null_equality,
+                )?;
+                self.join_output(original, join.join_type, &left, &right, joined)?
+            }
+            _ => return internal_err!("expected a lateral join"),
+        };
         let plan =
             with_materialized(Arc::unwrap_or_clone(result.plan), inputs.materialized)?;
         checked(original, plan, result.output.representatives)

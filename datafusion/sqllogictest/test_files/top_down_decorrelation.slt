@@ -472,6 +472,69 @@ CROSS JOIN LATERAL (
 4 1 7
 4 2 7
 
+# The left rows share a timestamp, but the nearest eligible time depends
+# on the limit. Repeated bindings must still produce one row per request.
+query III rowsort
+SELECT l.id, r.ts, r.v
+FROM (VALUES (1, 10, 2), (1, 10, 2), (2, 10, 4), (3, 10, 0),
+             (4, 8, 4), (5, NULL, 4)) l(id, ts, upper_v)
+ASOF JOIN LATERAL (
+  SELECT i.ts, i.v FROM (VALUES (7, 1), (9, 3)) i(ts, v)
+  WHERE i.v < l.upper_v
+) r MATCH_CONDITION (l.ts >= r.ts);
+----
+1 7 1
+1 7 1
+2 9 3
+3 NULL NULL
+4 7 1
+5 NULL NULL
+
+# A NULL binding identifies its own candidates. A NULL user key never
+# matches, even when the candidate has the same NULL key.
+query II rowsort
+SELECT l.id, r.ts
+FROM (VALUES (1, 6, NULL, 1), (2, 6, 0, 1), (3, 6, 0, NULL),
+             (4, 6, NULL, 2)) l(id, ts, bucket, k)
+ASOF JOIN LATERAL (
+  SELECT i.ts, i.k
+  FROM (VALUES (6, NULL, 1), (8, NULL, 1), (7, 0, 1),
+               (9, 0, NULL), (10, NULL, 2)) i(ts, bucket, k)
+  WHERE i.bucket IS NOT DISTINCT FROM l.bucket
+) r MATCH_CONDITION (l.ts < r.ts) ON l.k = r.k;
+----
+1 8
+2 7
+3 NULL
+4 10
+
+# The nearest-row search must stay inside both the enclosing scope and
+# the ASOF left row's own binding.
+query III rowsort
+SELECT o.k, j.id, j.chosen
+FROM (VALUES (1), (2)) o(k)
+CROSS JOIN LATERAL (
+  SELECT l.id, r.ts AS chosen
+  FROM (VALUES (1, 10, 2), (2, 10, 4)) l(id, ts, upper_v)
+  ASOF JOIN LATERAL (
+    SELECT i.ts FROM (VALUES (1, 7, 1), (1, 9, 3), (2, 8, 3)) i(k, ts, v)
+    WHERE i.k = o.k AND i.v < l.upper_v
+  ) r MATCH_CONDITION (l.ts >= r.ts)
+) j;
+----
+1 1 7
+1 2 9
+2 1 NULL
+2 2 8
+
+# A shared domain would evaluate this predicate only once for equal limits.
+statement error ASOF JOIN with a correlated LATERAL right operand requires a bounded, decorrelatable plan
+SELECT r.ts FROM (VALUES (10, 2), (10, 2)) l(ts, upper_v)
+ASOF JOIN LATERAL (
+  SELECT i.ts FROM (VALUES (7, 1), (9, 3)) i(ts, v)
+  WHERE i.v < l.upper_v AND random() > 0.5
+) r MATCH_CONDITION (l.ts >= r.ts);
+
 # Membership consumes the rows of the joined input for each binding.
 query I
 SELECT o.k FROM (VALUES (1), (2), (3)) o(k)

@@ -117,7 +117,13 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
             LogicalPlan::SubqueryAlias(alias) => alias.input.as_ref(),
             _ => &right,
         };
-        if matches!(right_input, LogicalPlan::Subquery(_)) {
+        if matches!(right_input, LogicalPlan::Subquery(_))
+            && !self
+                .context_provider
+                .options()
+                .optimizer
+                .enable_top_down_decorrelation
+        {
             return plan_err!(
                 "ASOF JOIN does not support a correlated LATERAL right operand"
             );

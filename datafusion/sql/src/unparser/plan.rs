@@ -781,6 +781,12 @@ impl Unparser<'_> {
         alias: Option<ast::TableAlias>,
         lateral: bool,
     ) -> Result<()> {
+        // A derived input must put LATERAL on the relation that sees the
+        // left input. Another SELECT around it would hide that scope.
+        let (plan, lateral) = match plan {
+            LogicalPlan::Subquery(subquery) => (subquery.subquery.as_ref(), true),
+            _ => (plan, lateral),
+        };
         let preserve_names = matches!(plan, LogicalPlan::Projection(_))
             && alias.as_ref().is_none_or(|alias| alias.columns.is_empty());
         let mut derived_builder = DerivedRelationBuilder::default();

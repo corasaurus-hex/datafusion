@@ -22,6 +22,7 @@ pub(super) enum Consumer {
     Single { at_most_one: bool },
     Mark(Mark),
     Apply(JoinType),
+    AsOf,
 }
 
 #[derive(Debug)]
@@ -107,7 +108,7 @@ impl Consumer {
             Self::Exists { .. } => (0, RightRows::FirstWitness),
             Self::Single { .. } => (1, RightRows::SecondRow),
             Self::Mark(mark) => (mark.left.len(), RightRows::DecisiveComparison),
-            Self::Apply(_) => (width, RightRows::All),
+            Self::Apply(_) | Self::AsOf => (width, RightRows::All),
         };
         RightDemand {
             payload: 0..width,

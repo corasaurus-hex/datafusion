@@ -13,8 +13,8 @@ use datafusion_common::{
 use datafusion_expr::expr::BinaryExpr;
 use datafusion_expr::utils::{conjunction, split_conjunction};
 use datafusion_expr::{
-    Distinct, ExprSchemable, Filter, Join, JoinConstraint, MaterializedCteBuilder,
-    Operator, Projection, SubqueryAlias, Union, lit,
+    AsOfJoin, Distinct, ExprSchemable, Filter, Join, JoinConstraint,
+    MaterializedCteBuilder, Operator, Projection, SubqueryAlias, Union, lit,
 };
 
 use super::*;
@@ -32,7 +32,14 @@ pub(super) fn rewrite(
     index: &BindingIndex,
     time_zone: Option<&str>,
 ) -> Result<LogicalPlan> {
+    let lateral_asof = index
+        .dependencies
+        .iter()
+        .any(|dep| matches!(dep.consumer, Consumer::AsOf));
     if index.dependencies.is_empty() || !index.unresolved.is_empty() {
+        if lateral_asof {
+            return unsupported_lateral_asof();
+        }
         if !index.volatile_ctes.is_empty() {
             return sharing::unsupported_cte();
         }
@@ -70,7 +77,8 @@ pub(super) fn rewrite(
     for (id, dep) in index.dependencies.iter().enumerate() {
         let aggregate = !dep.accesses.is_empty() && has_aggregate(&dep.right.plan)?;
         let set = !dep.accesses.is_empty() && sets::has_set(&dep.right.plan)?;
-        let join = dep.owner.edge == EvaluationEdge::Pair
+        let join = matches!(dep.consumer, Consumer::AsOf)
+            || dep.owner.edge == EvaluationEdge::Pair
             || !dep.accesses.is_empty() && joins::has_join(&dep.right.plan)?;
         let ordered = !dep.accesses.is_empty() && ordered::has_ordered(&dep.right.plan)?;
         let shared = sharing::has_shared_input(&dep.right.plan)?;
@@ -113,6 +121,7 @@ pub(super) fn rewrite(
                 matches!(kind, JoinType::Inner | JoinType::Left)
                     && (!dep.accesses.is_empty() || shared || cte_applies.contains(&id))
             }
+            Consumer::AsOf => true,
         };
     }
     let aggregate_admission = BoundedAdmission {
@@ -169,6 +178,7 @@ pub(super) fn rewrite(
                 })
                 .data()?,
         ),
+        Admission::Original if lateral_asof => return unsupported_lateral_asof(),
         Admission::Original if index.shadowed_capture => {
             return unsupported_shadowed_capture();
         }
@@ -194,6 +204,12 @@ pub(super) fn rewrite(
         BTreeMap::new(),
     )?;
     Ok(Arc::unwrap_or_clone(result))
+}
+
+fn unsupported_lateral_asof<T>() -> Result<T> {
+    datafusion_common::not_impl_err!(
+        "ASOF JOIN with a correlated LATERAL right operand requires a bounded, decorrelatable plan"
+    )
 }
 
 pub(super) fn unsupported_shadowed_capture<T>() -> Result<T> {
@@ -518,7 +534,7 @@ fn finite(
                             at_most_one && subquery.subquery.schema().fields().len() == 1
                         }
                         Consumer::Mark(mark) => finite_mark(&mark, subquery, schema)?,
-                        Consumer::Apply(_) => false,
+                        Consumer::Apply(_) | Consumer::AsOf => false,
                     };
                     let admission = if std::ptr::eq(unalias(expr), child) {
                         aggregate_admission.total()
@@ -652,6 +668,16 @@ fn finite(
             );
         }
         LogicalPlan::AsOfJoin(join) if joins::finite_asof(join, dependencies)? => {
+            if let Some(subquery) = lateral_subquery(&join.right) {
+                return Ok(dependencies
+                    && joins::finite_operands(
+                        &join.left,
+                        &subquery.subquery,
+                        false,
+                        dependencies,
+                        aggregate_admission,
+                    )?);
+            }
             return joins::finite_operands(
                 &join.left,
                 &join.right,
@@ -1169,8 +1195,11 @@ impl<'a> Frontier<'a> {
                 let right = child(self, &join.right, 1)?;
                 self.set_distinct(plan, join, &left, &right)
             }
-            LogicalPlan::Join(join) if lateral_subquery(&join.right).is_some() => {
-                let left = child(self, &join.left, 0)?;
+            LogicalPlan::Join(Join { left, right, .. })
+            | LogicalPlan::AsOfJoin(AsOfJoin { left, right, .. })
+                if lateral_subquery(right).is_some() =>
+            {
+                let left = child(self, left, 0)?;
                 let id = self
                     .owners
                     .get(&operator)
@@ -1179,7 +1208,7 @@ impl<'a> Frontier<'a> {
                     .ok_or_else(|| {
                         internal_datafusion_err!("missing lateral consumer")
                     })?;
-                self.lateral(plan, join, left, id)
+                self.lateral(plan, right, left, id)
             }
             LogicalPlan::Join(join) => {
                 let left = child(self, &join.left, 0)?;
@@ -1189,7 +1218,7 @@ impl<'a> Frontier<'a> {
             LogicalPlan::AsOfJoin(join) => {
                 let left = child(self, &join.left, 0)?;
                 let right = child(self, &join.right, 1)?;
-                self.asof_join(plan, join, operator, left, right)
+                self.asof_join(plan, join, operator, left, right, None)
             }
             LogicalPlan::SubqueryAlias(alias) => {
                 let result = child(self, &alias.input, 0)?;

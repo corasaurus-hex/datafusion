@@ -283,7 +283,12 @@ impl Frontier<'_> {
         kind: JoinType,
     ) -> Result<LogicalPlan> {
         let mut on = self.join_keys(&join.on, operator, left, right)?;
-        on.extend(private_keys(left, right, join.null_equality)?);
+        on.extend(private_keys(
+            left,
+            right,
+            &left.output.representatives,
+            join.null_equality,
+        )?);
         let mut clauses = Vec::new();
         for clause in join.filter.iter().flat_map(split_conjunction) {
             if Consumer::from_expr(clause)?.is_none() {
@@ -309,6 +314,7 @@ impl Frontier<'_> {
         operator: OperatorId,
         mut left: RewrittenSubtree,
         right: RewrittenSubtree,
+        lateral_slots: Option<&BTreeMap<Binding, usize>>,
     ) -> Result<RewrittenSubtree> {
         let mut right = self.disjoint_right(&left, right)?;
         let mut on = self.join_keys(&join.on, operator, &left, &right)?;
@@ -317,7 +323,10 @@ impl Frontier<'_> {
             join.match_condition.op,
             self.bind(&join.match_condition.right, operator, &right)?,
         );
-        let keys = private_keys(&left, &right, NullEquality::NullEqualsNothing)?;
+        // Captures from this ASOF left input constrain the search but expire
+        // here. Only inherited bindings belong in the join's output map.
+        let slots = lateral_slots.unwrap_or(&left.output.representatives);
+        let keys = private_keys(&left, &right, slots, NullEquality::NullEqualsNothing)?;
         // ASOF has one equality mode. Non-null private keys isolate the
         // active bindings without changing SQL equality or nearest-row order.
         let (left_keys, right_keys): (Vec<_>, Vec<_>) = keys.into_iter().unzip();
@@ -424,7 +433,7 @@ impl Frontier<'_> {
         ))
     }
 
-    fn join_output(
+    pub(super) fn join_output(
         &mut self,
         original: &LogicalPlan,
         kind: JoinType,
@@ -526,9 +535,9 @@ fn join_visible(
 fn private_keys(
     left: &RewrittenSubtree,
     right: &RewrittenSubtree,
+    slots: &BTreeMap<Binding, usize>,
     null_equality: NullEquality,
 ) -> Result<Vec<(Expr, Expr)>> {
-    let slots = &left.output.representatives;
     if slots.keys().ne(right.output.representatives.keys()) {
         return internal_err!("join inputs carry different binding slots");
     }
