@@ -1548,7 +1548,7 @@ pub mod table_reference {
 pub struct PhysicalPlanNode {
     #[prost(
         oneof = "physical_plan_node::PhysicalPlanType",
-        tags = "3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23, 25, 26, 27, 30, 32, 33, 34, 36, 37, 39, 40, 41, 42, 43, 44, 45, 46, 47"
+        tags = "3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23, 25, 26, 27, 30, 32, 33, 34, 36, 37, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48"
     )]
     pub physical_plan_type: ::core::option::Option<physical_plan_node::PhysicalPlanType>,
 }
@@ -1636,6 +1636,9 @@ pub mod physical_plan_node {
         TableFunctionExpansion(
             ::prost::alloc::boxed::Box<super::TableFunctionExpansionExecNode>,
         ),
+        /// A reader without the bound must reject the plan to avoid returning ineligible rows.
+        #[prost(message, tag = "48")]
+        AsOfJoinWithBound(::prost::alloc::boxed::Box<super::AsOfJoinWithBoundExecNode>),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -2954,6 +2957,17 @@ pub struct AsOfJoinExecNode {
     pub match_operator: i32,
     #[prost(uint32, repeated, tag = "7")]
     pub projection: ::prost::alloc::vec::Vec<u32>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AsOfJoinWithBoundExecNode {
+    #[prost(message, optional, boxed, tag = "1")]
+    pub join: ::core::option::Option<::prost::alloc::boxed::Box<AsOfJoinExecNode>>,
+    #[prost(message, optional, tag = "2")]
+    pub left_bound_expr: ::core::option::Option<PhysicalExprNode>,
+    #[prost(message, optional, tag = "3")]
+    pub right_bound_expr: ::core::option::Option<PhysicalExprNode>,
+    #[prost(enumeration = "AsOfMatchOperator", tag = "4")]
+    pub bound_operator: i32,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct AsyncFuncExecNode {

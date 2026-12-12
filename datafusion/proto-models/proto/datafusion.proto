@@ -977,6 +977,8 @@ message PhysicalPlanNode {
     MaterializedCteScanExecNode materialized_cte_scan = 45;
     ScalarDemandExecNode scalar_demand = 46;
     TableFunctionExpansionExecNode table_function_expansion = 47;
+    // A reader without the bound must reject the plan to avoid returning ineligible rows.
+    AsOfJoinWithBoundExecNode as_of_join_with_bound = 48;
   }
 }
 
@@ -1895,6 +1897,13 @@ message AsOfJoinExecNode {
   PhysicalExprNode right_match_expr = 5;
   AsOfMatchOperator match_operator = 6;
   repeated uint32 projection = 7;
+}
+
+message AsOfJoinWithBoundExecNode {
+  AsOfJoinExecNode join = 1;
+  PhysicalExprNode left_bound_expr = 2;
+  PhysicalExprNode right_bound_expr = 3;
+  AsOfMatchOperator bound_operator = 4;
 }
 
 message AsyncFuncExecNode {
