@@ -698,7 +698,7 @@ fn finite(
             if let Some(subquery) = lateral_subquery(&join.right) {
                 // Only the actual lowering sees inherited bindings and the final
                 // USING keys. It must approve each deferred input at that occurrence.
-                let operand = |plan: &LogicalPlan, side| -> Result<bool> {
+                let operand = |plan: &Arc<LogicalPlan>, side| -> Result<bool> {
                     Ok(finite(
                         plan,
                         true,
@@ -708,7 +708,7 @@ fn finite(
                             ..aggregate_admission.total()
                         },
                     )? || aggregate_admission.defer_asof_inputs
-                        && asof::deferred_input(plan, side)?.is_some())
+                        && asof::can_defer_input(plan, side)?)
                 };
                 return Ok(dependencies
                     && operand(&join.left, JoinSide::Left)?

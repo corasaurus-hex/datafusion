@@ -21,7 +21,25 @@ struct DirectInput {
 
 struct FlatInput<'a> {
     source: &'a Arc<LogicalPlan>,
-    path: Vec<(&'a LogicalPlan, OperatorId)>,
+    path: Vec<Layer<'a>>,
+    deferred: Option<DeferredInput<'a>>,
+}
+
+enum Layer<'a> {
+    Project(&'a LogicalPlan),
+    Filter(Vec<Predicate<'a>>),
+}
+
+enum Predicate<'a> {
+    Local(&'a Expr),
+    Guard(&'a Expr),
+    Comparison(&'a Expr, Operator, &'a Expr),
+    DomainOnly,
+}
+
+enum DeferredInput<'a> {
+    Scan(&'a TableScan),
+    Direct,
 }
 
 struct Comparison {
@@ -30,14 +48,63 @@ struct Comparison {
     right: Expr,
 }
 
+// Each input has its own value numbers. Source slots come first, followed
+// by expressions interned over their children's numbers. A projection that
+// uses the same child twice must not double the size of its identity.
+struct Lineage {
+    source_width: usize,
+    slots: Vec<usize>,
+    expressions: IndexSet<Expr>,
+}
+
+impl Lineage {
+    fn new(schema: &DFSchema) -> Self {
+        let source_width = schema.fields().len();
+        Self {
+            source_width,
+            slots: (0..source_width).collect(),
+            expressions: IndexSet::new(),
+        }
+    }
+
+    fn value(&mut self, expr: Expr, schema: &DFSchema) -> Result<usize> {
+        match expr {
+            Expr::Column(column) => Ok(self.slots[schema.index_of_column(&column)?]),
+            Expr::Alias(alias) if alias.metadata.is_none() => {
+                self.value(*alias.expr, schema)
+            }
+            expr => {
+                // These literals encode child IDs only in the lookup key.
+                // The plan keeps the original typed expressions.
+                let key = expr
+                    .map_children(|child| {
+                        Ok(Transformed::yes(lit(self.value(child, schema)? as u64)))
+                    })?
+                    .data;
+                Ok(self.source_width + self.expressions.insert_full(key).0)
+            }
+        }
+    }
+}
+
 fn asof_total(expr: &Expr, schema: &DFSchema) -> Result<bool> {
     total_with_consumers(expr, schema, Totality::DirectAsOf, &|_| Ok(false))
 }
 
-fn asof_comparison<'a>(
+fn classify_predicate<'a>(
     predicate: &'a Expr,
     schema: &DFSchema,
-) -> Result<Option<(&'a Expr, Operator, &'a Expr)>> {
+    side: JoinSide,
+) -> Result<Option<Predicate<'a>>> {
+    if !predicate.contains_outer() {
+        return Ok(asof_total(predicate, schema)?.then_some(Predicate::Local(predicate)));
+    }
+    if side != JoinSide::Right {
+        return Ok(None);
+    }
+    if !predicate.any_column_refs() {
+        return Ok(asof_total(predicate, schema)?.then_some(Predicate::Guard(predicate)));
+    }
     let Expr::BinaryExpr(expr) = predicate else {
         return Ok(None);
     };
@@ -71,86 +138,80 @@ fn asof_comparison<'a>(
         }
         _ => false,
     };
-    Ok(supported.then_some((left, op, right)))
+    Ok(supported.then_some(Predicate::Comparison(left, op, right)))
 }
 
-fn flat_child(
-    plan: &LogicalPlan,
+// A direct search can evaluate more expressions than a distinct binding
+// relation can replay. Keep the latter decision independent of the former.
+fn flat_input(
+    mut plan: &Arc<LogicalPlan>,
     side: JoinSide,
-) -> Result<Option<(&Arc<LogicalPlan>, bool)>> {
-    Ok(match plan {
-        LogicalPlan::SubqueryAlias(alias) => Some((&alias.input, false)),
-        LogicalPlan::Projection(projection) => {
-            let mut requires_direct = false;
-            for expr in &projection.expr {
-                let schema = projection.input.schema();
-                if total(expr, schema, false)? {
-                    continue;
-                }
-                if expr.contains_outer() || !asof_total(expr, schema)? {
-                    return Ok(None);
-                }
-                requires_direct = true;
-            }
-            Some((&projection.input, requires_direct))
-        }
-        LogicalPlan::Filter(filter) => {
-            let schema = filter.input.schema();
-            let mut requires_direct = false;
-            for predicate in split_conjunction(&filter.predicate) {
-                if total(predicate, schema, true)? {
-                    continue;
-                }
-                if side != JoinSide::Right
-                    || asof_comparison(predicate, schema)?.is_none()
-                {
-                    return Ok(None);
-                }
-                requires_direct = true;
-            }
-            Some((&filter.input, requires_direct))
-        }
-        _ => None,
-    })
-}
-
-pub(super) enum DeferredInput<'a> {
-    Scan(&'a TableScan),
-    Direct,
-}
-
-// A projection or comparison may be safe for a direct search without
-// proving that a distinct binding relation would preserve it.
-pub(super) fn deferred_input(
-    mut plan: &LogicalPlan,
-    side: JoinSide,
-) -> Result<Option<DeferredInput<'_>>> {
+) -> Result<Option<FlatInput<'_>>> {
+    let mut path = vec![];
     let mut requires_direct = false;
-    while let Some((child, direct)) = flat_child(plan, side)? {
-        requires_direct |= direct;
-        plan = child;
-    }
-    Ok(match plan {
-        LogicalPlan::TableScan(scan)
-            if scan.filters.is_empty() && scan.source.cte_work_table_name().is_none() =>
-        {
-            if scan.source.is_bounded_memory_scan() {
-                requires_direct.then_some(DeferredInput::Direct)
-            } else {
-                Some(DeferredInput::Scan(scan))
+    let deferred = loop {
+        match plan.as_ref() {
+            LogicalPlan::SubqueryAlias(alias) => {
+                path.push(Layer::Project(plan));
+                plan = &alias.input;
             }
+            LogicalPlan::Projection(projection) => {
+                let schema = projection.input.schema();
+                for expr in &projection.expr {
+                    if expr.contains_outer() || !asof_total(expr, schema)? {
+                        return Ok(None);
+                    }
+                    requires_direct |= !total(expr, schema, false)?;
+                }
+                path.push(Layer::Project(plan));
+                plan = &projection.input;
+            }
+            LogicalPlan::Filter(filter) => {
+                let schema = filter.input.schema();
+                let mut predicates = vec![];
+                for expr in split_conjunction(&filter.predicate) {
+                    let domain = total(expr, schema, true)?;
+                    requires_direct |= !domain;
+                    predicates.push(match classify_predicate(expr, schema, side)? {
+                        Some(predicate) => predicate,
+                        None if domain => Predicate::DomainOnly,
+                        None => return Ok(None),
+                    });
+                }
+                path.push(Layer::Filter(predicates));
+                plan = &filter.input;
+            }
+            LogicalPlan::TableScan(scan)
+                if scan.filters.is_empty()
+                    && scan.source.cte_work_table_name().is_none() =>
+            {
+                if !scan.source.is_bounded_memory_scan() {
+                    break Some(DeferredInput::Scan(scan));
+                }
+                break requires_direct.then_some(DeferredInput::Direct);
+            }
+            LogicalPlan::Values(_)
+                if finite(plan, false, false, BoundedAdmission::default())? =>
+            {
+                break requires_direct.then_some(DeferredInput::Direct);
+            }
+            // Neither a keyed domain nor a direct search may move filters
+            // across row selection such as LIMIT or window ranking.
+            _ => return Ok(None),
         }
-        LogicalPlan::Values(_)
-            if requires_direct
-                && finite(plan, false, false, BoundedAdmission::default())? =>
-        {
-            Some(DeferredInput::Direct)
-        }
-        _ => None,
-    })
+    };
+    Ok(Some(FlatInput {
+        source: plan,
+        path,
+        deferred,
+    }))
 }
 
-impl<'a> Frontier<'a> {
+pub(super) fn can_defer_input(plan: &Arc<LogicalPlan>, side: JoinSide) -> Result<bool> {
+    Ok(flat_input(plan, side)?.is_some_and(|input| input.deferred.is_some()))
+}
+
+impl Frontier<'_> {
     pub(super) fn asof_input(
         &mut self,
         original: &LogicalPlan,
@@ -159,11 +220,13 @@ impl<'a> Frontier<'a> {
         id: usize,
     ) -> Result<AsOfInput> {
         let dependency = &self.index.dependencies[id];
+        let right = flat_input(&dependency.right.plan, JoinSide::Right)?;
         let mut input = AsOfInput::Domain;
         if !dependency.accesses.is_empty()
-            && let Some(path) = self.flat_asof_input(id)?
+            && let Some(path) = &right
         {
-            input = if let Some(candidate) = self.direct_asof_input(id, path, left)?
+            input = if let Some(candidate) =
+                self.direct_asof_input(id, path, left, join)?
                 && let Some(result) = self.direct_asof(original, join, left, candidate)?
             {
                 AsOfInput::Direct(result)
@@ -171,11 +234,11 @@ impl<'a> Frontier<'a> {
                 AsOfInput::KeyedDomain
             };
         }
-        for (operand, side) in [
-            (&join.left, JoinSide::Left),
-            (&dependency.right.plan, JoinSide::Right),
-        ] {
-            let Some(requirement) = deferred_input(operand, side)? else {
+        for operand in [right, flat_input(&join.left, JoinSide::Left)?]
+            .into_iter()
+            .flatten()
+        {
+            let Some(requirement) = operand.deferred else {
                 continue;
             };
             if !matches!(input, AsOfInput::Direct(_)) || dependency.parent.is_some() {
@@ -188,27 +251,6 @@ impl<'a> Frontier<'a> {
             }
         }
         Ok(input)
-    }
-
-    // Neither splitting the domain by key nor moving a predicate into the
-    // search may cross row selection such as LIMIT or window ranking.
-    fn flat_asof_input(&self, id: usize) -> Result<Option<FlatInput<'a>>> {
-        let mut source = &self.index.dependencies[id].right.plan;
-        let mut edge = InputEdge::Dependent(id);
-        let mut path = vec![];
-        while let Some((input, _)) = flat_child(source, JoinSide::Right)? {
-            let operator = self.operators[&edge];
-            path.push((source.as_ref(), operator));
-            source = input;
-            edge = InputEdge::Child(operator, 0);
-        }
-        if !matches!(
-            source.as_ref(),
-            LogicalPlan::TableScan(_) | LogicalPlan::Values(_)
-        ) {
-            return Ok(None);
-        }
-        Ok(Some(FlatInput { source, path }))
     }
 
     fn asof_left(
@@ -241,6 +283,7 @@ impl<'a> Frontier<'a> {
     fn project_asof_operands<'b>(
         &mut self,
         mut plan: Arc<LogicalPlan>,
+        lineage: &mut Lineage,
         layer: Option<&LogicalPlan>,
         operands: impl Iterator<Item = &'b mut Expr>,
     ) -> Result<Arc<LogicalPlan>> {
@@ -248,24 +291,30 @@ impl<'a> Frontier<'a> {
             Some(LogicalPlan::Projection(p)) => Some(p),
             _ => None,
         };
-        let width =
-            projection.map_or_else(|| plan.schema().fields().len(), |p| p.expr.len());
-        let mut extra = IndexSet::new();
+        let mut output = match projection {
+            Some(p) => p
+                .expr
+                .iter()
+                .map(|expr| lineage.value(expr.clone(), plan.schema()))
+                .collect::<Result<Vec<_>>>()?,
+            None => lineage.slots.clone(),
+        };
+        let mut by_value = HashMap::new();
+        for (slot, &value) in output.iter().enumerate() {
+            by_value.entry(value).or_insert(slot);
+        }
+        let mut extra = vec![];
         let mut slots = vec![];
         for operand in operands {
-            // Resolve before renaming. An output can have a different name
-            // from its input or reuse the name of another input.
-            let existing = match projection {
-                Some(p) => p.expr.iter().position(|e| unalias(e) == operand),
-                None => match operand {
-                    Expr::Column(c) => Some(plan.schema().index_of_column(c)?),
-                    _ => None,
-                },
-            };
-            let slot =
-                existing.unwrap_or_else(|| width + extra.insert_full(operand.clone()).0);
+            let value = lineage.value(operand.clone(), plan.schema())?;
+            let slot = *by_value.entry(value).or_insert_with(|| {
+                output.push(value);
+                extra.push(operand.clone());
+                output.len() - 1
+            });
             slots.push((operand, slot));
         }
+        lineage.slots = output;
         if projection.is_some() || !extra.is_empty() {
             let mut expressions = match projection {
                 Some(p) => p.expr.clone(),
@@ -294,52 +343,50 @@ impl<'a> Frontier<'a> {
     fn direct_asof_input(
         &mut self,
         id: usize,
-        input: FlatInput<'_>,
+        input: &FlatInput<'_>,
         left: &RewrittenSubtree,
+        join: &AsOfJoin,
     ) -> Result<Option<DirectInput>> {
-        if self.join_applies.contains(&id)
-            || deferred_input(input.source, JoinSide::Right)?.is_none()
-                && !finite(
-                    input.source,
-                    false,
-                    false,
-                    BoundedAdmission {
-                        memory_scans: true,
-                        speculative: true,
-                        ..BoundedAdmission::default()
-                    },
-                )?
-        {
+        if self.join_applies.contains(&id) {
             return Ok(None);
         }
+        let mut edge = InputEdge::Dependent(id);
+        let operators = input
+            .path
+            .iter()
+            .map(|_| {
+                let operator = self.operators[&edge];
+                edge = InputEdge::Child(operator, 0);
+                operator
+            })
+            .collect::<Vec<_>>();
         let owner = self.index.dependencies[id].owner;
         let mut plan = Arc::clone(input.source);
+        let mut lineage = Lineage::new(plan.schema());
         let mut keys = vec![];
         let mut bounds = vec![];
         let mut guards = vec![];
-        for (node, operator) in input.path.into_iter().rev() {
-            plan = match node {
-                LogicalPlan::Filter(filter) => {
-                    let schema = filter.input.schema();
+        for (layer, operator) in input.path.iter().zip(operators).rev() {
+            plan = match layer {
+                Layer::Filter(predicates) => {
                     let mut local = vec![];
-                    for predicate in split_conjunction(&filter.predicate) {
-                        if !predicate.contains_outer() {
-                            local.push(predicate.clone());
-                            continue;
-                        }
-                        if !predicate.any_column_refs() {
-                            let Some(guard) =
-                                self.asof_left(predicate, operator, owner, left)?
-                            else {
-                                return Ok(None);
-                            };
-                            guards.push(guard);
-                            continue;
-                        }
-                        let Some((outer, op, right)) =
-                            asof_comparison(predicate, schema)?
-                        else {
-                            return Ok(None);
+                    for predicate in predicates {
+                        let (outer, op, right) = match *predicate {
+                            Predicate::Local(expr) => {
+                                local.push(expr.clone());
+                                continue;
+                            }
+                            Predicate::Guard(expr) => {
+                                let Some(guard) =
+                                    self.asof_left(expr, operator, owner, left)?
+                                else {
+                                    return Ok(None);
+                                };
+                                guards.push(guard);
+                                continue;
+                            }
+                            Predicate::Comparison(outer, op, right) => (outer, op, right),
+                            Predicate::DomainOnly => return Ok(None),
                         };
                         let Some(left) = self.asof_left(outer, operator, owner, left)?
                         else {
@@ -362,17 +409,52 @@ impl<'a> Frontier<'a> {
                         plan
                     }
                 }
-                LogicalPlan::Projection(_) | LogicalPlan::SubqueryAlias(_) => self
-                    .project_asof_operands(
-                        plan,
-                        Some(node),
-                        keys.iter_mut().chain(&mut bounds).map(|c| &mut c.right),
-                    )?,
-                _ => unreachable!("flat ASOF input"),
+                Layer::Project(node) => self.project_asof_operands(
+                    plan,
+                    &mut lineage,
+                    Some(node),
+                    keys.iter_mut().chain(&mut bounds).map(|c| &mut c.right),
+                )?,
             };
         }
-        if keys.is_empty() && bounds.is_empty() {
+        if keys.is_empty() && bounds.is_empty() && guards.is_empty() {
             return Ok(None);
+        }
+        let plan = self.project_asof_operands(
+            plan,
+            &mut lineage,
+            Some(&join.right),
+            keys.iter_mut().chain(&mut bounds).map(|c| &mut c.right),
+        )?;
+        // Bound comparisons may share a slot. USING must retain the
+        // particular name chosen by the caller, even among equal aliases.
+        for key in &mut keys {
+            for (left, right) in &join.on {
+                if key.left == *left
+                    && matches!(right, Expr::Column(_))
+                    && lineage.value(key.right.clone(), plan.schema())?
+                        == lineage.value(right.clone(), plan.schema())?
+                {
+                    key.right = right.clone();
+                    break;
+                }
+            }
+        }
+        for bound in join.bounds.iter() {
+            let Expr::Column(_) = &bound.right else {
+                return Ok(None);
+            };
+            let value = lineage.value(bound.right.clone(), plan.schema())?;
+            let slot = lineage
+                .slots
+                .iter()
+                .position(|&v| v == value)
+                .ok_or_else(|| internal_datafusion_err!("missing ASOF bound slot"))?;
+            bounds.push(Comparison {
+                left: bound.left.clone(),
+                op: bound.op,
+                right: column_at(plan.schema(), slot),
+            });
         }
         Ok(Some(DirectInput {
             plan,
@@ -398,27 +480,11 @@ impl<'a> Frontier<'a> {
             mut bounds,
             guard,
         } = input;
-        let plan = self.project_asof_operands(
-            plan,
-            Some(&join.right),
-            keys.iter_mut().chain(&mut bounds).map(|c| &mut c.right),
-        )?;
         let right = checked(&join.right, Arc::unwrap_or_clone(plan), BTreeMap::new())?;
         let mut left = RewrittenSubtree {
             plan: Arc::clone(&left.plan),
             output: left.output.clone(),
         };
-        for bound in join.bounds.iter() {
-            let Expr::Column(column) = &bound.right else {
-                return Ok(None);
-            };
-            let slot = join.right.schema().index_of_column(column)?;
-            bounds.push(Comparison {
-                left: bound.left.clone(),
-                op: bound.op,
-                right: column_at(right.plan.schema(), right.output.visible[slot]),
-            });
-        }
         let upper = |op| matches!(op, Operator::Gt | Operator::GtEq);
         if let Some(first) = bounds.first()
             && bounds
@@ -428,25 +494,37 @@ impl<'a> Frontier<'a> {
         {
             return Ok(None);
         }
+        let mut condition = *join.match_condition.clone();
+        let mut guarded_time = None;
         if let Some(guard) = guard {
-            if bounds.is_empty() && join.join_constraint == JoinConstraint::Using {
-                // USING must keep both original key names. On an equal key
-                // the inclusive bound succeeds exactly when its guard is true.
-                let key = &keys[0];
+            if bounds.is_empty()
+                && let Some(key) = keys.first()
+            {
+                // The keys already compare equal and non-NULL. Guarding an
+                // inclusive test on them preserves both input sort orders.
                 bounds.push(Comparison {
                     left: key.left.clone(),
                     op: Operator::GtEq,
                     right: key.right.clone(),
                 });
             }
-            // A false or unknown guard removes candidates, never the request.
-            let guarded = bounds.first_mut().unwrap_or_else(|| &mut keys[0]);
-            guarded.left = when(guard, guarded.left.clone()).end()?;
+            // NULL blocks the match without filtering the request.
+            if let Some(bound) = bounds.first_mut() {
+                bound.left = when(guard, bound.left.clone()).end()?;
+            } else {
+                condition.left = when(guard, condition.left).end()?;
+                guarded_time = Some(&mut condition.left);
+            }
         }
+        let mut lineage = Lineage::new(left.plan.schema());
         left.plan = self.project_asof_operands(
             left.plan,
+            &mut lineage,
             None,
-            keys.iter_mut().chain(&mut bounds).map(|c| &mut c.left),
+            keys.iter_mut()
+                .chain(&mut bounds)
+                .map(|c| &mut c.left)
+                .chain(guarded_time),
         )?;
         let mut on = join.on.clone();
         for key in keys {
@@ -467,7 +545,7 @@ impl<'a> Frontier<'a> {
             Arc::clone(&left.plan),
             Arc::clone(&right.plan),
             on,
-            *join.match_condition.clone(),
+            condition,
             join.join_constraint,
         )?
         .with_bounds(bounds)?;

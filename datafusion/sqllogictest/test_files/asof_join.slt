@@ -1081,5 +1081,37 @@ ORDER BY l.id;
 2 NULL
 3 7
 
+# The second comparison recomputes the reading from a renamed input.
+query II
+SELECT l.id, r.ts FROM (VALUES
+  (1, 10, 6, 6), (2, 10, 6, 7), (3, 10, 6, NULL)
+) l(id, ts, cap, cutoff)
+ASOF JOIN LATERAL (
+  SELECT s.t AS ts, s.raw_v * 2 AS reading FROM (
+    SELECT i.v AS raw_v, i.ts AS t FROM (VALUES (7, 1), (9, 3), (10, -1)) i(ts, v)
+    WHERE i.v * 2 <= l.cap AND i.v * 2 > 0
+  ) s WHERE l.cutoff > s.raw_v * 2
+) r MATCH_CONDITION (l.ts >= r.ts)
+ORDER BY l.id;
+----
+1 7
+2 9
+3 NULL
+
+# A false or unknown request guard prevents every match.
+query II
+SELECT l.id, r.ts FROM (VALUES
+  (1, 10, 1, 2, 0), (2, 10, 1, 4, 4), (3, 10, 1, 4, NULL)
+) l(id, ts, k, hi, lo)
+ASOF JOIN LATERAL (
+  SELECT i.ts, i.k FROM (VALUES (7, 1), (9, 2)) i(ts, k)
+  WHERE l.hi - l.lo > 0
+) r MATCH_CONDITION (l.ts >= r.ts) USING (k)
+ORDER BY l.id;
+----
+1 7
+2 NULL
+3 NULL
+
 statement ok
 RESET datafusion.optimizer.enable_top_down_decorrelation;

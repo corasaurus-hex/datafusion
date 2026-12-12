@@ -486,6 +486,29 @@ excludes `3`. It gets time `7`. The second needs `v <= 3` and gets time
 limit or in the reading prevents a match. For lower limits, the largest
 limit wins and a strict comparison still wins a tie.
 
+A rename can expose the same reading at two levels of a subquery.
+Here the inner query applies the cap and the outer query applies the
+cutoff. Both compare twice the original value.
+
+```sql
+SELECT l.id, r.ts FROM (VALUES
+  (1, 10, 6, 6), (2, 10, 6, 7), (3, 10, 6, NULL)
+) l(id, ts, cap, cutoff)
+ASOF JOIN LATERAL (
+  SELECT s.t AS ts, s.raw_v * 2 AS reading FROM (
+    SELECT i.v AS raw_v, i.ts AS t FROM (VALUES (7, 1), (9, 3), (10, -1)) i(ts, v)
+    WHERE i.v * 2 <= l.cap AND i.v * 2 > 0
+  ) s WHERE l.cutoff > s.raw_v * 2
+) r MATCH_CONDITION (l.ts >= r.ts)
+ORDER BY l.id;
+```
+
+The local filter `i.v * 2 > 0` removes time `10` before matching.
+The planner follows `raw_v` back to `i.v`, so both limits use one
+computed reading. The requests match times `7`, `9` and `NULL`.
+Renaming a different column to `raw_v` would give the second comparison
+a different input, even if the types were identical.
+
 Every bound uses `<`, `<=`, `>` or `>=`. The reading and all its limits
 must have the same Arrow type, including its parameters. You can use
 the following types.
@@ -537,6 +560,13 @@ is false or `NULL`, the limit is `NULL` and the request survives with
 no match. The predicate `CAST(i.v AS BIGINT) < l.upper_v AND l.active`
 has the same effect. Moving `l.active` to a filter on the join result
 would remove the request.
+
+A condition on the request alone, such as `WHERE l.hi - l.lo > 0`,
+can also prevent a match without a limit on a reading. A false or
+`NULL` condition leaves all right columns `NULL`. The planner can
+guard the left time with `CASE`, which may require sorting the left
+input again. When a captured equality supplies a key, the planner can
+test that key instead and preserve the input ordering.
 
 The planner can move an expression only when it gives repeatable results
 and cannot fail on any additional row. This includes integer widening

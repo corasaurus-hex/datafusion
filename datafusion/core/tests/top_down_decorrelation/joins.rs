@@ -693,6 +693,10 @@ async fn lateral_asof_rejects_unsafe_expression_movement() -> DFResult<()> {
         "record_bound(i.v) < l.v",
         "i.v < record_bound(l.v)",
         "i.v < l.v AND record_bound(l.v) > 0",
+        "i.v < l.v AND record_bound(i.v) > 0",
+        "i.v < l.v AND i.v / i.zero > 0",
+        "l.v / l.zero > 0",
+        "record_bound(l.v) > 0",
         "CAST(i.v AS TIMESTAMP) < CAST(l.v AS TIMESTAMP)",
         "i.v < CAST(l.bad AS BIGINT)",
         "i.v < l.v / l.zero",
@@ -1052,5 +1056,187 @@ async fn lateral_asof_keeps_distinct_slots_with_the_same_name_in_the_domain()
         ["+----+", "| ts |", "+----+", "| 7  |", "+----+"],
         &frame.collect().await?
     );
+    Ok(())
+}
+
+async fn check_asof_pair(
+    requests: &str,
+    candidates: [&str; 2],
+    expected_bounds: usize,
+    second: &str,
+) -> DFResult<()> {
+    let ctx = enabled();
+    for candidate in candidates {
+        let sql = format!(
+            "SELECT l.id, r.ts FROM {requests} l(id,ts,a,b)
+             ASOF JOIN LATERAL ({candidate}) r
+             MATCH_CONDITION (l.ts >= r.ts) ORDER BY l.id"
+        );
+        let frame = ctx.sql(&sql).await?;
+        let plan = frame.clone().into_optimized_plan()?;
+        assert_eq!(plan.schema(), frame.logical_plan().schema());
+        assert!(
+            plan.exists(|node| Ok(matches!(
+                node, LogicalPlan::AsOfJoin(join) if join.bounds.len() == expected_bounds
+                    && join.bounds.iter().all(|b| b.right == join.bounds[0].right)
+            )))?,
+            "{}",
+            plan.display_indent()
+        );
+        assert!(
+            !plan.exists(|node| Ok(matches!(node, LogicalPlan::MaterializedCte(_))))?
+        );
+        let original = datafusion::sql::unparser::plan_to_sql(frame.logical_plan())?;
+        for df in [frame, ctx.sql(&original.to_string()).await?] {
+            datafusion::assert_batches_eq!(
+                [
+                    "+----+----+",
+                    "| id | ts |",
+                    "+----+----+",
+                    "| 1  | 7  |",
+                    second,
+                    "| 3  |    |",
+                    "+----+----+"
+                ],
+                &df.collect().await?
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn lateral_asof_tracks_raw_operands_across_reordered_aliases() -> DFResult<()> {
+    check_asof_pair(
+        "(VALUES (1,10,6,6),(2,10,6,7),(3,10,6,NULL))",
+        [
+            "SELECT s.t AS ts FROM (
+               SELECT i.v * 2 AS reading, i.ts AS t FROM (VALUES (7,1),(9,3)) i(ts,v)
+               WHERE i.v * 2 <= l.a
+             ) s WHERE s.reading < l.b",
+            "SELECT s.t AS ts FROM (
+               SELECT d.ts AS t, d.v AS raw_v FROM (
+                 SELECT i.v, i.ts FROM (VALUES (7,1),(9,3)) i(ts,v)
+                 WHERE l.a >= i.v * 2
+               ) d
+             ) s WHERE l.b > s.raw_v * 2",
+        ],
+        2,
+        "| 2  | 9  |",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn lateral_asof_accepts_a_separate_request_guard() -> DFResult<()> {
+    check_asof_pair(
+        "(VALUES (1,10,2,0),(2,10,4,4),(3,10,NULL,1))",
+        [
+            "SELECT i.ts FROM (VALUES (7,1),(9,3)) i(ts,v)
+             WHERE i.v < CASE WHEN l.a - l.b > 0 THEN l.a END",
+            "SELECT i.ts FROM (VALUES (7,1),(9,3)) i(ts,v)
+             WHERE l.a > i.v AND l.a - l.b > 0",
+        ],
+        1,
+        "| 2  |    |",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn lateral_asof_keeps_a_computed_local_filter_below_matching() -> DFResult<()> {
+    check_asof_pair(
+        "(VALUES (1,10,2,0),(2,10,4,4),(3,10,NULL,1))",
+        [
+            "SELECT i.ts FROM (VALUES (7,1),(9,3),(10,-1)) i(ts,v)
+             WHERE CASE WHEN i.v * 2 > 0 THEN i.v END < l.a",
+            "SELECT i.ts FROM (VALUES (7,1),(9,3),(10,-1)) i(ts,v)
+             WHERE i.v < l.a AND i.v * 2 > 0",
+        ],
+        1,
+        "| 2  | 9  |",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn lateral_asof_guard_alone_preserves_unmatched_requests() -> DFResult<()> {
+    let ctx = enabled();
+    for constraint in ["", "ON l.k = r.k", "USING (k)"] {
+        let sql = format!(
+            "SELECT l.id, r.ts FROM (VALUES
+               (1,8,1,2,1), (2,9,1,4,4), (3,10,1,4,NULL), (4,11,1,4,1)
+             ) l(id,ts,k,a,b)
+             ASOF JOIN LATERAL (
+               SELECT i.ts, i.k FROM (VALUES (7,1),(9,1)) i(ts,k)
+               WHERE l.a - l.b > 0
+             ) r MATCH_CONDITION (l.ts >= r.ts) {constraint} ORDER BY l.id"
+        );
+        let frame = ctx.sql(&sql).await?;
+        let plan = frame.clone().into_optimized_plan()?;
+        assert_eq!(plan.schema(), frame.logical_plan().schema());
+        assert!(
+            !plan.exists(|node| Ok(matches!(node, LogicalPlan::MaterializedCte(_))))?
+        );
+        let original = datafusion::sql::unparser::plan_to_sql(frame.logical_plan())?;
+        let optimized = datafusion::sql::unparser::plan_to_sql(&plan)?;
+        for df in [
+            frame,
+            ctx.sql(&original.to_string()).await?,
+            ctx.sql(&optimized.to_string()).await?,
+        ] {
+            datafusion::assert_batches_eq!(
+                [
+                    "+----+----+",
+                    "| id | ts |",
+                    "+----+----+",
+                    "| 1  | 7  |",
+                    "| 2  |    |",
+                    "| 3  |    |",
+                    "| 4  | 9  |",
+                    "+----+----+"
+                ],
+                &df.collect().await?
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn lateral_asof_keeps_the_named_using_key_among_equivalent_aliases() -> DFResult<()>
+{
+    let ctx = enabled();
+    let sql = "SELECT l.id, r.ts, r.copy FROM (VALUES (1,10,1,true), (2,10,2,false)) l(id,ts,k,active)
+               ASOF JOIN LATERAL (
+                 SELECT s.copy, s.k, s.ts FROM (
+                   SELECT i.k AS copy, i.k, i.ts FROM (VALUES (7,1),(9,2)) i(ts,k)
+                 ) s WHERE s.k = l.k AND l.active
+               ) r MATCH_CONDITION (l.ts >= r.ts) USING (k) ORDER BY l.id";
+    let frame = ctx.sql(sql).await?;
+    let plan = frame.clone().into_optimized_plan()?;
+    assert_eq!(plan.schema(), frame.logical_plan().schema());
+    assert!(
+        plan.exists(|p| Ok(matches!(p, LogicalPlan::AsOfJoin(join)
+        if join.on == [(col("l.k"), col("r.k"))])))?,
+        "{}",
+        plan.display_indent()
+    );
+    assert!(!plan.exists(|node| Ok(matches!(node, LogicalPlan::MaterializedCte(_))))?);
+    let rendered = datafusion::sql::unparser::plan_to_sql(&plan)?.to_string();
+    assert!(rendered.contains("USING(k)"), "{rendered}");
+    for df in [frame, ctx.sql(&rendered).await?] {
+        datafusion::assert_batches_eq!(
+            [
+                "+----+----+------+",
+                "| id | ts | copy |",
+                "+----+----+------+",
+                "| 1  | 7  | 1    |",
+                "| 2  |    |      |",
+                "+----+----+------+"
+            ],
+            &df.collect().await?
+        );
+    }
     Ok(())
 }

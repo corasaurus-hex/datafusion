@@ -1001,6 +1001,16 @@ async fn lateral_asof_refuses_replay_after_direct_matching_fails() -> DFResult<(
         using,
         left_only,
         "SELECT ts FROM obs",
+        "SELECT r.ts FROM (VALUES (10,4)) l(ts,v)
+            ASOF JOIN LATERAL (
+                SELECT s.ts FROM (
+                    SELECT i.ts, i.ts AS v FROM obs i WHERE i.v * 2 < l.v
+                ) s WHERE s.v * 2 <= l.v
+            ) r MATCH_CONDITION (l.ts >= r.ts)",
+        "SELECT r.ts FROM (VALUES (10,4)) l(ts,v)
+            ASOF JOIN LATERAL (
+                SELECT i.ts FROM unknown i WHERE i.v * 2 > 0 AND l.v - 1 > 0
+            ) r MATCH_CONDITION (l.ts >= r.ts)",
         "SELECT r.ts FROM (VALUES (10,2)) l(ts,v)
             ASOF JOIN LATERAL (SELECT i.ts FROM obs i WHERE i.v <> l.v) r
             MATCH_CONDITION (l.ts >= r.ts)",
