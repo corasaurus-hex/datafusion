@@ -569,17 +569,22 @@ impl<'a, 'b> PgJsonVisitor<'a, 'b> {
             LogicalPlan::AsOfJoin(AsOfJoin {
                 on,
                 match_condition,
+                bound,
                 join_constraint,
                 ..
             }) => {
                 let join_expr: Vec<String> =
                     on.iter().map(|(l, r)| format!("{l} = {r}")).collect();
-                pg_fields!(
+                let mut fields = pg_fields!(
                     "Node Type": "AsOf Join",
                     "Join Constraint": format!("{join_constraint:?}"),
                     "Join Keys": join_expr.join(", "),
                     "Match Condition": match_condition.to_string()
-                )
+                );
+                if let Some(bound) = bound {
+                    fields.push("Bound", bound.to_string());
+                }
+                fields
             }
             LogicalPlan::Repartition(Repartition {
                 partitioning_scheme,

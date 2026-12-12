@@ -20,6 +20,7 @@ use datafusion_expr::{
 use super::*;
 
 pub(super) mod aggregate;
+mod asof;
 mod consumers;
 mod equality;
 mod joins;

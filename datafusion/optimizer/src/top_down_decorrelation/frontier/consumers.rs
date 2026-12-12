@@ -46,32 +46,6 @@ fn add_asof_domain_keys(
     left_output: &OutputMap,
     slots: &mut BTreeMap<Binding, usize>,
 ) -> Result<Vec<(Binding, usize)>> {
-    if join.on.is_empty() || dependency.accesses.is_empty() {
-        return Ok(vec![]);
-    }
-    // Splitting a binding by key repeats the right query. Keep row selection
-    // such as LIMIT or window ranking on the original domain.
-    let mut plan = dependency.right.plan.as_ref();
-    loop {
-        plan = match plan {
-            LogicalPlan::SubqueryAlias(alias) => &alias.input,
-            LogicalPlan::Projection(projection)
-                if projection
-                    .expr
-                    .iter()
-                    .all(|expr| matches!(unalias(expr), Expr::Column(_))) =>
-            {
-                &projection.input
-            }
-            LogicalPlan::Filter(filter)
-                if total(&filter.predicate, filter.input.schema(), true)? =>
-            {
-                &filter.input
-            }
-            LogicalPlan::TableScan(_) | LogicalPlan::Values(_) => break,
-            _ => return Ok(vec![]),
-        };
-    }
     let left = join.left.schema();
     let right = join.right.schema();
     let mut keys = vec![];
@@ -493,11 +467,16 @@ impl Frontier<'_> {
     ) -> Result<RewrittenSubtree> {
         let mut slots = self.binding_slots(&left, id)?;
         let dependency = &self.index.dependencies[id];
-        let keys = match original {
-            LogicalPlan::AsOfJoin(join) => {
-                add_asof_domain_keys(join, dependency, &left.output, &mut slots)?
+        let keys = if let LogicalPlan::AsOfJoin(join) = original
+            && !dependency.accesses.is_empty()
+            && let Some(input) = self.flat_asof_input(id)?
+        {
+            if let Some(result) = self.ordered_asof(original, join, &left, id, input)? {
+                return Ok(result);
             }
-            _ => vec![],
+            add_asof_domain_keys(join, dependency, &left.output, &mut slots)?
+        } else {
+            vec![]
         };
         let mut inputs = self.dependent_inputs(left.plan, id, slots)?;
         let mut predicates = vec![];

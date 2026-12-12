@@ -14,6 +14,19 @@ For released versions, see [Past Upgrade Guides](#past-upgrade-guides).
 in this section pertains to features and changes that have already been merged
 to the main branch and are awaiting release in this version.
 
+### ASOF eligibility bounds
+
+`AsOfJoin` has a `bound: Option<Box<AsOfMatch>>` field for
+[ASOF JOIN LATERAL](../../user-guide/sql/select.md#asof-join-lateral).
+Add `bound: None` to struct literals for ordinary joins or use the unchanged
+`AsOfJoin::try_new` constructor. Include `bound` in exhaustive patterns and
+preserve it when rebuilding the join. Dropping it can change which row wins.
+
+Exhaustive matches on the generated protobuf enums must handle
+`LogicalPlanType::AsOfJoinWithBound` and `PhysicalPlanType::AsOfJoinWithBound`.
+Upgrade readers before sending plans that use those variants. Older readers
+cannot execute them. Ordinary joins keep their existing encodings.
+
 ### Removed temporary aggregation migration flag
 
 The `datafusion.execution.enable_migration_aggregate` flag provided a temporary

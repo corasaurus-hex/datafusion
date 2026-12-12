@@ -519,8 +519,12 @@ ORDER BY o.id;
 RESET datafusion.optimizer.enable_top_down_decorrelation;
 ```
 
-An ASOF join inside a correlated subquery selects its match after applying
-the binding's filter. At time `10`, the first binding matches time `7`.
+Use [ASOF JOIN LATERAL](select.md#asof-join-lateral) when the right-side
+filter refers to the ASOF left input. In the example below, the entire
+ASOF join sits inside a `CROSS JOIN LATERAL`. Its filter reads `o.upper_v`
+from the enclosing query. Each outer binding has its own eligible rows.
+
+At time `10`, the first binding matches time `7`.
 The second binding also admits time `9` and chooses it. The third binding
 has no eligible predecessor and keeps the left row with `NULL` right fields.
 

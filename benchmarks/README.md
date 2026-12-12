@@ -985,9 +985,12 @@ cargo run --release --bin benchmark_runner -- asof_join --subgroup lateral --res
 Validation checks the request count, match count, and sums of the matched
 timestamps and values. To see how many rows enter the join, add `--debug`
 and read `output_rows` on the second child of `AsOfJoinExec` in the physical
-plan with metrics. The runner rounds large counts. In Q12, pairing each
-observation with every distinct upper bound it satisfies sends 2,088,960
-rows (`2.09 M`) into the join. The final aggregate returns one row.
+plan with metrics. The runner rounds large counts. Q12, Q13, Q14 and Q16
+use `bound` to search the 16,384 observations directly. Pairing each
+observation with every distinct upper bound it satisfies would send
+2,088,960 rows (`2.09 M`) into the join. Q15 uses both bounds to filter
+observations for each requested key and sends 503 rows into the join.
+Each final aggregate returns one row.
 
 ## Nested Loop Join
 

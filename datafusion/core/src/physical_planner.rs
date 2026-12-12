@@ -83,9 +83,9 @@ use datafusion_expr::physical_planning_context::{
 };
 use datafusion_expr::utils::{expr_to_columns, split_conjunction};
 use datafusion_expr::{
-    Analyze, BinaryExpr, DmlStatement, Explain, ExplainFormat, Extension, FetchType,
-    Filter, JoinType, MaterializedCtePlan, Operator, RecursiveQuery, Show, ShowKind,
-    SkipType, StringifiedPlan, WindowFrame, WindowFrameBound, WriteOp,
+    Analyze, AsOfMatch, BinaryExpr, DmlStatement, Explain, ExplainFormat, Extension,
+    FetchType, Filter, JoinType, MaterializedCtePlan, Operator, RecursiveQuery, Show,
+    ShowKind, SkipType, StringifiedPlan, WindowFrame, WindowFrameBound, WriteOp,
     renumber_materialized_ctes,
 };
 use datafusion_physical_expr::aggregate::{
@@ -1969,28 +1969,33 @@ impl DefaultPhysicalPlanner {
                         ))
                     })
                     .collect::<Result<join_utils::JoinOn>>()?;
-                let match_condition = AsOfMatchExpr::new(
-                    create_physical_expr(
-                        &join.match_condition.left,
-                        join.left.schema(),
-                        execution_props,
-                        planning_ctx,
-                    )?,
-                    join.match_condition.op,
-                    create_physical_expr(
-                        &join.match_condition.right,
-                        join.right.schema(),
-                        execution_props,
-                        planning_ctx,
-                    )?,
-                );
-                Arc::new(AsOfJoinExec::try_new(
-                    physical_left,
-                    physical_right,
-                    join_on,
-                    match_condition,
-                    None,
-                )?)
+                let comparison = |expr: &AsOfMatch| -> Result<_> {
+                    Ok(AsOfMatchExpr::new(
+                        create_physical_expr(
+                            &expr.left,
+                            join.left.schema(),
+                            execution_props,
+                            planning_ctx,
+                        )?,
+                        expr.op,
+                        create_physical_expr(
+                            &expr.right,
+                            join.right.schema(),
+                            execution_props,
+                            planning_ctx,
+                        )?,
+                    ))
+                };
+                Arc::new(
+                    AsOfJoinExec::try_new(
+                        physical_left,
+                        physical_right,
+                        join_on,
+                        comparison(&join.match_condition)?,
+                        None,
+                    )?
+                    .with_bound(join.bound.as_deref().map(comparison).transpose()?)?,
+                )
             }
             LogicalPlan::RecursiveQuery(RecursiveQuery {
                 name,

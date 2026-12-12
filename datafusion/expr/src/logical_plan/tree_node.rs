@@ -147,6 +147,7 @@ impl TreeNode for LogicalPlan {
                 right,
                 on,
                 match_condition,
+                bound,
                 join_constraint,
                 schema,
             }) => (left, right).map_elements(f)?.update_data(|(left, right)| {
@@ -155,6 +156,7 @@ impl TreeNode for LogicalPlan {
                     right,
                     on,
                     match_condition,
+                    bound,
                     join_constraint,
                     schema,
                 })
@@ -481,10 +483,17 @@ impl LogicalPlan {
             LogicalPlan::AsOfJoin(AsOfJoin {
                 on,
                 match_condition,
+                bound,
                 ..
-            }) => on.apply_elements(&mut f)?.visit_sibling(|| {
-                (&match_condition.left, &match_condition.right).apply_ref_elements(&mut f)
-            }),
+            }) => {
+                let mut result = on.apply_elements(&mut f)?;
+                for condition in std::iter::once(match_condition).chain(bound) {
+                    result = result.visit_sibling(|| {
+                        (&condition.left, &condition.right).apply_ref_elements(&mut f)
+                    })?;
+                }
+                Ok(result)
+            }
             LogicalPlan::Sort(Sort { expr, .. }) => expr.apply_elements(f),
             LogicalPlan::Extension(extension) => {
                 // would be nice to avoid this copy -- maybe can
@@ -680,24 +689,35 @@ impl LogicalPlan {
                 right,
                 on,
                 match_condition,
+                bound,
                 join_constraint,
                 schema,
-            }) => (on, (match_condition.left, match_condition.right))
-                .map_elements(f)?
-                .update_data(|(on, (left_match, right_match))| {
-                    LogicalPlan::AsOfJoin(AsOfJoin {
-                        left,
-                        right,
-                        on,
-                        match_condition: Box::new(AsOfMatch {
-                            left: left_match,
-                            op: match_condition.op,
-                            right: right_match,
-                        }),
-                        join_constraint,
-                        schema,
+            }) => {
+                let bound_op = bound.as_ref().map(|b| b.op);
+                (
+                    on,
+                    (match_condition.left, match_condition.right),
+                    bound.map(|b| (b.left, b.right)),
+                )
+                    .map_elements(f)?
+                    .update_data(|(on, (lhs, rhs), bound)| {
+                        LogicalPlan::AsOfJoin(AsOfJoin {
+                            left,
+                            right,
+                            on,
+                            match_condition: Box::new(AsOfMatch::new(
+                                lhs,
+                                match_condition.op,
+                                rhs,
+                            )),
+                            bound: bound.zip(bound_op).map(|((lhs, rhs), op)| {
+                                Box::new(AsOfMatch::new(lhs, op, rhs))
+                            }),
+                            join_constraint,
+                            schema,
+                        })
                     })
-                }),
+            }
             LogicalPlan::Sort(Sort { expr, input, fetch }) => expr
                 .map_elements(f)?
                 .update_data(|expr| LogicalPlan::Sort(Sort { expr, input, fetch })),

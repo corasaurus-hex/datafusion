@@ -283,24 +283,23 @@ async fn asof_roundtrip_preserves_lateral_eligibility() -> DFResult<()> {
          ORDER BY l.id",
         )
         .await?;
-    let rendered =
-        datafusion::sql::unparser::plan_to_sql(frame.logical_plan())?.to_string();
-    let parsed = ctx.sql(&rendered).await?;
-    assert_eq!(
-        parsed.logical_plan().schema(),
-        frame.logical_plan().schema()
-    );
-    datafusion::assert_batches_eq!(
-        [
-            "+----+----+",
-            "| id | ts |",
-            "+----+----+",
-            "| 1  | 7  |",
-            "| 2  | 9  |",
-            "+----+----+"
-        ],
-        &parsed.collect().await?
-    );
+    let optimized = frame.clone().into_optimized_plan()?;
+    for plan in [frame.logical_plan(), &optimized] {
+        let rendered = datafusion::sql::unparser::plan_to_sql(plan)?.to_string();
+        let parsed = ctx.sql(&rendered).await?;
+        assert_eq!(parsed.logical_plan().schema(), plan.schema());
+        datafusion::assert_batches_eq!(
+            [
+                "+----+----+",
+                "| id | ts |",
+                "+----+----+",
+                "| 1  | 7  |",
+                "| 2  | 9  |",
+                "+----+----+"
+            ],
+            &parsed.collect().await?
+        );
+    }
     Ok(())
 }
 
@@ -323,5 +322,88 @@ async fn legacy_asof_rejects_direct_lateral_capture_of_its_left_input() -> DFRes
             .contains("ASOF JOIN does not support a correlated LATERAL right operand"),
         "{error}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn lateral_asof_reads_each_observation_once_for_256_limits() -> DFResult<()> {
+    use datafusion::physical_plan::{collect, joins::AsOfJoinExec};
+
+    let ctx = enabled();
+    ctx.sql(
+        "CREATE TABLE requests AS SELECT value AS hi, 10 AS ts, 1 AS k FROM range(256)",
+    )
+    .await?;
+    for (predicate, keys) in [
+        ("i.v < l.hi", ""),
+        ("l.hi > i.v", "ON l.k = r.k"),
+        ("i.v < l.hi", "USING (k)"),
+        ("i.v < l.hi AND l.k = i.g", ""),
+    ] {
+        let sql = format!(
+            "SELECT count(r.t) AS matches, sum(r.t) AS total
+             FROM requests l
+             ASOF JOIN LATERAL (
+               SELECT i.ts AS t, i.g AS k
+               FROM (VALUES (7, 1, 1), (9, 3, 1), (10, 0, 0)) i(ts, v, g)
+               WHERE {predicate} AND i.g > 0
+             ) r MATCH_CONDITION (l.ts >= r.t) {keys}"
+        );
+        let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+        let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+        datafusion::assert_batches_eq!(
+            [
+                "+---------+-------+",
+                "| matches | total |",
+                "+---------+-------+",
+                "| 254     | 2282  |",
+                "+---------+-------+"
+            ],
+            &batches
+        );
+        let mut candidates = None;
+        plan.apply(|node| {
+            if node.downcast_ref::<AsOfJoinExec>().is_some() {
+                candidates = node.children()[1].metrics().unwrap().output_rows();
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        assert_eq!(candidates, Some(2), "{sql}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn lateral_asof_keeps_non_column_and_unsupported_bounds_in_the_domain()
+-> DFResult<()> {
+    let ctx = enabled();
+    for predicate in ["i.v + 1 < l.hi", "i.s < l.tag", "i.v < l.hi OR i.v = 1"] {
+        let sql = format!(
+            "SELECT l.id, r.ts FROM (VALUES (1, 10, 3, 'b'), (2, 10, 5, 'd')) l(id, ts, hi, tag)
+             ASOF JOIN LATERAL (
+               SELECT i.ts FROM (VALUES (7, 1, 'a'), (9, 3, 'c')) i(ts, v, s)
+               WHERE {predicate}
+             ) r MATCH_CONDITION (l.ts >= r.ts)"
+        );
+        let frame = ctx.sql(&sql).await?;
+        let optimized = frame.clone().into_optimized_plan()?;
+        assert!(
+            optimized.exists(|node| Ok(
+                matches!(node, LogicalPlan::AsOfJoin(join) if join.bound.is_none())
+            ))?,
+            "{sql}"
+        );
+        datafusion::assert_batches_sorted_eq!(
+            [
+                "+----+----+",
+                "| id | ts |",
+                "+----+----+",
+                "| 1  | 7  |",
+                "| 2  | 9  |",
+                "+----+----+"
+            ],
+            &frame.collect().await?
+        );
+    }
     Ok(())
 }

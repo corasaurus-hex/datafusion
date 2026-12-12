@@ -790,21 +790,29 @@ impl LogicalPlan {
                 right,
                 on,
                 match_condition,
+                bound,
                 join_constraint,
                 schema: _,
-            }) => Ok(LogicalPlan::AsOfJoin(AsOfJoin::try_new(
-                left,
-                right,
-                on.into_iter()
-                    .map(|(left, right)| (left.unalias(), right.unalias()))
-                    .collect(),
-                AsOfMatch {
-                    left: match_condition.left.unalias(),
-                    op: match_condition.op,
-                    right: match_condition.right.unalias(),
-                },
-                join_constraint,
-            )?)),
+            }) => {
+                Ok(LogicalPlan::AsOfJoin(
+                    AsOfJoin::try_new(
+                        left,
+                        right,
+                        on.into_iter()
+                            .map(|(left, right)| (left.unalias(), right.unalias()))
+                            .collect(),
+                        AsOfMatch {
+                            left: match_condition.left.unalias(),
+                            op: match_condition.op,
+                            right: match_condition.right.unalias(),
+                        },
+                        join_constraint,
+                    )?
+                    .with_bound(bound.map(|b| {
+                        AsOfMatch::new(b.left.unalias(), b.op, b.right.unalias())
+                    }))?,
+                ))
+            }
             LogicalPlan::Subquery(_) => Ok(self),
             LogicalPlan::SubqueryAlias(alias) => alias
                 .with_input(Arc::clone(&alias.input))
@@ -1118,11 +1126,12 @@ impl LogicalPlan {
             LogicalPlan::AsOfJoin(AsOfJoin {
                 on,
                 match_condition,
+                bound,
                 join_constraint,
                 ..
             }) => {
                 let (left, right) = self.only_two_inputs(inputs)?;
-                let expected = on.len() * 2 + 2;
+                let expected = on.len() * 2 + 2 + 2 * usize::from(bound.is_some());
                 assert_eq_or_internal_err!(
                     expected,
                     expr.len(),
@@ -1138,21 +1147,23 @@ impl LogicalPlan {
                     let right = iter.next().expect("expression count checked").unalias();
                     new_on.push((left, right));
                 }
-                let match_left = iter.next().expect("expression count checked").unalias();
-                let match_right =
-                    iter.next().expect("expression count checked").unalias();
-
-                Ok(LogicalPlan::AsOfJoin(AsOfJoin::try_new(
-                    Arc::new(left),
-                    Arc::new(right),
-                    new_on,
-                    AsOfMatch {
-                        left: match_left,
-                        op: match_condition.op,
-                        right: match_right,
-                    },
-                    *join_constraint,
-                )?))
+                let mut comparison = |op| {
+                    AsOfMatch::new(
+                        iter.next().expect("expression count checked").unalias(),
+                        op,
+                        iter.next().expect("expression count checked").unalias(),
+                    )
+                };
+                Ok(LogicalPlan::AsOfJoin(
+                    AsOfJoin::try_new(
+                        Arc::new(left),
+                        Arc::new(right),
+                        new_on,
+                        comparison(match_condition.op),
+                        *join_constraint,
+                    )?
+                    .with_bound(bound.as_ref().map(|b| comparison(b.op)))?,
+                ))
             }
             LogicalPlan::Subquery(Subquery {
                 outer_ref_columns,
@@ -2438,6 +2449,7 @@ impl LogicalPlan {
                     LogicalPlan::AsOfJoin(AsOfJoin {
                         on,
                         match_condition,
+                        bound,
                         join_constraint,
                         ..
                     }) => {
@@ -2451,6 +2463,9 @@ impl LogicalPlan {
                         )?;
                         if !equality.is_empty() {
                             write!(f, ", on=[{equality}]")?;
+                        }
+                        if let Some(bound) = bound {
+                            write!(f, ", bound=[{bound}]")?;
                         }
                         Ok(())
                     }
@@ -4931,6 +4946,9 @@ pub struct AsOfJoin {
     pub on: Vec<(Expr, Expr)>,
     /// Ordered match condition.
     pub match_condition: Box<AsOfMatch>,
+    /// Additional eligibility test applied before choosing the nearest match.
+    /// Both operands are columns of the same integer or date type.
+    pub bound: Option<Box<AsOfMatch>>,
     /// Whether equality keys came from `ON` or `USING`.
     pub join_constraint: JoinConstraint,
     /// Output schema.
@@ -5015,9 +5033,49 @@ impl AsOfJoin {
             right,
             on,
             match_condition: Box::new(match_condition),
+            bound: None,
             join_constraint,
             schema: Arc::new(schema),
         })
+    }
+
+    /// Restricts eligible rows without changing the order of the time search.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn with_bound(mut self, bound: Option<AsOfMatch>) -> Result<Self> {
+        if let Some(bound) = &bound {
+            if !matches!(
+                bound.op,
+                Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
+            ) {
+                return plan_err!(
+                    "ASOF bound requires <, <=, >, or >=, found {}",
+                    bound.op
+                );
+            }
+            if !matches!(bound.left, Expr::Column(_))
+                || !matches!(bound.right, Expr::Column(_))
+            {
+                return plan_err!("ASOF bound operands must be columns");
+            }
+            let left = bound.left.get_type(self.left.schema())?;
+            let right = bound.right.get_type(self.right.schema())?;
+            if left != right
+                || !(left.is_integer()
+                    || matches!(left, DataType::Date32 | DataType::Date64))
+            {
+                return plan_err!(
+                    "ASOF bound requires matching integer or date types, found {left} and {right}"
+                );
+            }
+        }
+        self.bound = bound.map(Box::new);
+        Ok(self)
     }
 
     fn validate_side(expr: &Expr, schema: &DFSchema, name: &str) -> Result<()> {
@@ -5045,6 +5103,7 @@ impl PartialOrd for AsOfJoin {
             &self.right,
             &self.on,
             &self.match_condition,
+            &self.bound,
             &self.join_constraint,
         )
             .partial_cmp(&(
@@ -5052,6 +5111,7 @@ impl PartialOrd for AsOfJoin {
                 &other.right,
                 &other.on,
                 &other.match_condition,
+                &other.bound,
                 &other.join_constraint,
             ))
             .filter(|cmp| *cmp != Ordering::Equal || self == other)
@@ -7843,6 +7903,58 @@ mod tests {
             2
         );
         assert!(join.schema.field(2).is_nullable());
+        Ok(())
+    }
+
+    #[test]
+    fn asof_rebuild_uses_rewritten_bound_columns() -> Result<()> {
+        let schema = Schema::new(vec![
+            Field::new("ts", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+            Field::new("replacement", DataType::Int64, false),
+        ]);
+        let left = table_scan(Some("l"), &schema, None)?.build()?;
+        let right = table_scan(Some("r"), &schema, None)?.build()?;
+        let plan = LogicalPlan::AsOfJoin(
+            AsOfJoin::try_new(
+                Arc::new(left.clone()),
+                Arc::new(right.clone()),
+                vec![],
+                AsOfMatch::new(col("l.ts"), Operator::GtEq, col("r.ts")),
+                JoinConstraint::On,
+            )?
+            .with_bound(Some(AsOfMatch::new(
+                col("l.v"),
+                Operator::Lt,
+                col("r.v"),
+            )))?,
+        );
+        let mapped = plan
+            .clone()
+            .map_expressions(|expr| {
+                Ok(if expr == col("l.v") {
+                    Transformed::yes(col("l.replacement"))
+                } else {
+                    Transformed::no(expr)
+                })
+            })?
+            .data;
+        let mut exprs = mapped.expressions();
+        *exprs.last_mut().unwrap() = col("r.replacement");
+        let rebuilt = plan
+            .with_new_exprs(exprs, vec![left, right])?
+            .recompute_schema()?;
+        let LogicalPlan::AsOfJoin(join) = rebuilt else {
+            unreachable!()
+        };
+        assert_eq!(
+            join.bound.as_deref(),
+            Some(&AsOfMatch::new(
+                col("l.replacement"),
+                Operator::Lt,
+                col("r.replacement")
+            ))
+        );
         Ok(())
     }
 

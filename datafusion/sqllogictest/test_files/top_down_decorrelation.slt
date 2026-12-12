@@ -490,6 +490,41 @@ ASOF JOIN LATERAL (
 4 7 1
 5 NULL NULL
 
+# The nearer time has two rows. Only one passes the inclusive lower
+# bound. Neither a NULL limit nor a NULL key can match.
+query III rowsort
+SELECT l.id, r.t, r.reading
+FROM (VALUES (1, 6, 1, 4), (1, 6, 1, 4), (2, 6, 1, 5),
+             (3, 6, 1, NULL), (4, 6, NULL, 4)) l(id, ts, k, lo)
+ASOF JOIN LATERAL (
+  SELECT i.g AS k, i.ts AS t, i.v AS reading
+  FROM (VALUES (1, 6, 6), (1, 7, 3), (1, 7, 4), (1, 8, NULL),
+               (1, 9, 5), (NULL, 7, 4)) i(g, ts, v)
+  WHERE l.lo <= i.v
+) r MATCH_CONDITION (l.ts < r.t) USING (k);
+----
+1 7 4
+1 7 4
+2 9 5
+3 NULL NULL
+4 NULL NULL
+
+# The right query hides both the captured key and the bound column.
+query II rowsort
+SELECT l.id, r.t
+FROM (VALUES (1, 10, 1, 2), (2, 10, 2, 4), (3, 10, NULL, 4)) l(id, ts, k, hi)
+ASOF JOIN LATERAL (
+  SELECT s.event_time AS t FROM (
+    SELECT i.ts AS event_time, i.v AS reading, i.g
+    FROM (VALUES (1, 7, 1), (1, 9, 2), (2, 8, 3), (NULL, 9, 2)) i(g, ts, v)
+  ) s
+  WHERE s.g = l.k AND s.reading < l.hi
+) r MATCH_CONDITION (l.ts >= r.t);
+----
+1 7
+2 8
+3 NULL
+
 # A NULL binding identifies its own candidates. A NULL user key never
 # matches, even when the candidate has the same NULL key.
 query II rowsort

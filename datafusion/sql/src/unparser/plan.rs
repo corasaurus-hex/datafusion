@@ -42,9 +42,9 @@ use datafusion_expr::expr::{
 };
 use datafusion_expr::set_operation::{SetOperation, SetOperationKind};
 use datafusion_expr::{
-    Aggregate, AsOfJoin, BinaryExpr, Distinct, Expr, FetchType, JoinConstraint, JoinType,
-    LogicalPlan, LogicalPlanBuilder, Operator, Projection, SkipType, Sort, SortExpr,
-    TableScan, Unnest, UserDefinedLogicalNode, Window, expr::Alias,
+    Aggregate, AsOfJoin, BinaryExpr, Distinct, Expr, FetchType, Filter, JoinConstraint,
+    JoinType, LogicalPlan, LogicalPlanBuilder, Operator, Projection, SkipType, Sort,
+    SortExpr, TableScan, Unnest, UserDefinedLogicalNode, Window, expr::Alias,
 };
 use sqlparser::ast::{self, Ident, OrderByKind, SetExpr, TableAliasColumnDef};
 use std::{
@@ -2321,7 +2321,31 @@ impl Unparser<'_> {
         let mut right_relation = RelationBuilder::default();
         let nested_right =
             self.join_input_to_nested_relation(join.right.as_ref(), query)?;
-        let right_projection = if already_projected {
+        let right_projection = if let Some(bound) = &join.bound {
+            // A WHERE on the join result would discard a failed nearest
+            // match instead of looking for the next eligible row.
+            let Expr::Column(left) = &bound.left else {
+                return internal_err!("Expected a column for the ASOF bound");
+            };
+            let schema = join.left.schema();
+            let field = schema.qualified_field(schema.index_of_column(left)?).1;
+            let predicate = Expr::BinaryExpr(BinaryExpr::new(
+                Box::new(Expr::OuterReferenceColumn(Arc::clone(field), left.clone())),
+                bound.op,
+                Box::new(bound.right.clone()),
+            ));
+            let filtered =
+                LogicalPlan::Filter(Filter::try_new(predicate, Arc::clone(&join.right))?);
+            let qualifier = join.right.schema().iter().find_map(|(q, _)| q);
+            let alias =
+                qualifier.map(|q| self.new_table_alias(q.table().to_string(), vec![]));
+            self.derive(&filtered, &mut right_relation, alias, true)?;
+            if already_projected {
+                None
+            } else {
+                Some(self.derived_input_projection(&join.right, qualifier)?)
+            }
+        } else if already_projected {
             if let Some(nested_right) = nested_right {
                 right_relation = nested_right;
             } else if Self::asof_input_requires_derived(join.right.as_ref()) {

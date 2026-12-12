@@ -565,6 +565,74 @@ fn decode_subquery_alias(
     SubqueryAlias::try_new(Arc::new(input), alias)
 }
 
+fn parse_asof_comparison(
+    left: Option<&protobuf::LogicalExprNode>,
+    op: i32,
+    right: Option<&protobuf::LogicalExprNode>,
+    ctx: &TaskContext,
+    extension_codec: &dyn LogicalExtensionCodec,
+) -> Result<AsOfMatch> {
+    use protobuf::AsOfMatchOperator;
+    let op = match AsOfMatchOperator::try_from(op) {
+        Ok(AsOfMatchOperator::Lt) => Operator::Lt,
+        Ok(AsOfMatchOperator::LtEq) => Operator::LtEq,
+        Ok(AsOfMatchOperator::Gt) => Operator::Gt,
+        Ok(AsOfMatchOperator::GtEq) => Operator::GtEq,
+        _ => {
+            return Err(proto_error(format!(
+                "Invalid ASOF comparison operator {op}"
+            )));
+        }
+    };
+    let (Some(left), Some(right)) = (left, right) else {
+        return Err(proto_error("ASOF comparison requires both operands"));
+    };
+    Ok(AsOfMatch::new(
+        from_proto::parse_expr(left, ctx, extension_codec)?,
+        op,
+        from_proto::parse_expr(right, ctx, extension_codec)?,
+    ))
+}
+
+fn parse_asof_join(
+    join: &protobuf::AsOfJoinNode,
+    ctx: &TaskContext,
+    extension_codec: &dyn LogicalExtensionCodec,
+) -> Result<AsOfJoin> {
+    let left_keys = from_proto::parse_exprs(&join.left_join_key, ctx, extension_codec)?;
+    let right_keys = from_proto::parse_exprs(&join.right_join_key, ctx, extension_codec)?;
+    if left_keys.len() != right_keys.len() {
+        return Err(proto_error(format!(
+            "Received an AsOfJoinNode with left_join_key and right_join_key of different lengths: {} and {}",
+            left_keys.len(),
+            right_keys.len()
+        )));
+    }
+    let condition = parse_asof_comparison(
+        join.left_match_expr.as_deref(),
+        join.match_operator,
+        join.right_match_expr.as_deref(),
+        ctx,
+        extension_codec,
+    )?;
+    let constraint =
+        protobuf::JoinConstraint::try_from(join.join_constraint).map_err(|_| {
+            proto_error(format!(
+                "Unknown ASOF JoinConstraint {}",
+                join.join_constraint
+            ))
+        })?;
+    let left = into_logical_plan!(join.left, ctx, extension_codec)?;
+    let right = into_logical_plan!(join.right, ctx, extension_codec)?;
+    AsOfJoin::try_new(
+        Arc::new(left),
+        Arc::new(right),
+        left_keys.into_iter().zip(right_keys).collect(),
+        condition,
+        JoinConstraint::from(constraint),
+    )
+}
+
 impl AsLogicalPlan for LogicalPlanNode {
     fn try_decode(buf: &[u8]) -> Result<Self>
     where
@@ -1194,68 +1262,25 @@ impl AsLogicalPlan for LogicalPlanNode {
                     )?),
                 ))
             }
-            LogicalPlanType::AsOfJoin(join) => {
-                let left_keys =
-                    from_proto::parse_exprs(&join.left_join_key, ctx, extension_codec)?;
-                let right_keys =
-                    from_proto::parse_exprs(&join.right_join_key, ctx, extension_codec)?;
-                if left_keys.len() != right_keys.len() {
-                    return Err(proto_error(format!(
-                        "Received an AsOfJoinNode with left_join_key and right_join_key of different lengths: {} and {}",
-                        left_keys.len(),
-                        right_keys.len()
-                    )));
-                }
-                let left_match = from_proto::parse_expr(
-                    join.left_match_expr.as_ref().ok_or_else(|| {
-                        proto_error("AsOfJoinNode left_match_expr is missing")
-                    })?,
+            LogicalPlanType::AsOfJoin(join) => Ok(LogicalPlan::AsOfJoin(
+                parse_asof_join(join, ctx, extension_codec)?,
+            )),
+            LogicalPlanType::AsOfJoinWithBound(node) => {
+                let join = node
+                    .join
+                    .as_deref()
+                    .ok_or_else(|| proto_error("ASOF join is missing"))?;
+                let bound = parse_asof_comparison(
+                    node.left_bound_expr.as_deref(),
+                    node.bound_operator,
+                    node.right_bound_expr.as_deref(),
                     ctx,
                     extension_codec,
                 )?;
-                let right_match = from_proto::parse_expr(
-                    join.right_match_expr.as_ref().ok_or_else(|| {
-                        proto_error("AsOfJoinNode right_match_expr is missing")
-                    })?,
-                    ctx,
-                    extension_codec,
-                )?;
-                let match_operator = protobuf::AsOfMatchOperator::try_from(
-                    join.match_operator,
-                )
-                .map_err(|_| {
-                    proto_error(format!(
-                        "Unknown ASOF match operator {}",
-                        join.match_operator
-                    ))
-                })?;
-                let op = match match_operator {
-                    protobuf::AsOfMatchOperator::Lt => Operator::Lt,
-                    protobuf::AsOfMatchOperator::LtEq => Operator::LtEq,
-                    protobuf::AsOfMatchOperator::Gt => Operator::Gt,
-                    protobuf::AsOfMatchOperator::GtEq => Operator::GtEq,
-                    protobuf::AsOfMatchOperator::Unspecified => {
-                        return Err(proto_error("ASOF match operator must be specified"));
-                    }
-                };
-                let join_constraint = protobuf::JoinConstraint::try_from(
-                    join.join_constraint,
-                )
-                .map_err(|_| {
-                    proto_error(format!(
-                        "Unknown ASOF JoinConstraint {}",
-                        join.join_constraint
-                    ))
-                })?;
-                let left = into_logical_plan!(join.left, ctx, extension_codec)?;
-                let right = into_logical_plan!(join.right, ctx, extension_codec)?;
-                Ok(LogicalPlan::AsOfJoin(AsOfJoin::try_new(
-                    Arc::new(left),
-                    Arc::new(right),
-                    left_keys.into_iter().zip(right_keys).collect(),
-                    AsOfMatch::new(left_match, op, right_match),
-                    JoinConstraint::from(join_constraint),
-                )?))
+                Ok(LogicalPlan::AsOfJoin(
+                    parse_asof_join(join, ctx, extension_codec)?
+                        .with_bound(Some(bound))?,
+                ))
             }
             LogicalPlanType::Union(union) => {
                 assert_or_internal_err!(
@@ -2072,6 +2097,7 @@ impl AsLogicalPlan for LogicalPlanNode {
                 right,
                 on,
                 match_condition,
+                bound,
                 join_constraint,
                 ..
             }) => {
@@ -2094,40 +2120,40 @@ impl AsLogicalPlan for LogicalPlanNode {
                     .collect::<Result<Vec<_>, ToProtoError>>()?
                     .into_iter()
                     .unzip();
-                let match_operator = match match_condition.op {
-                    Operator::Lt => protobuf::AsOfMatchOperator::Lt,
-                    Operator::LtEq => protobuf::AsOfMatchOperator::LtEq,
-                    Operator::Gt => protobuf::AsOfMatchOperator::Gt,
-                    Operator::GtEq => protobuf::AsOfMatchOperator::GtEq,
-                    op => {
-                        return Err(proto_error(format!(
-                            "Unsupported ASOF match operator {op}"
-                        )));
-                    }
+                let operator = |op| -> Result<i32> {
+                    use protobuf::AsOfMatchOperator;
+                    Ok(match op {
+                        Operator::Lt => AsOfMatchOperator::Lt,
+                        Operator::LtEq => AsOfMatchOperator::LtEq,
+                        Operator::Gt => AsOfMatchOperator::Gt,
+                        Operator::GtEq => AsOfMatchOperator::GtEq,
+                        _ => return Err(proto_error(format!("Unsupported ASOF comparison operator {op}"))),
+                    }.into())
                 };
-                Ok(LogicalPlanNode {
-                    logical_plan_type: Some(LogicalPlanType::AsOfJoin(Box::new(
-                        protobuf::AsOfJoinNode {
-                            left: Some(Box::new(left)),
-                            right: Some(Box::new(right)),
-                            left_join_key,
-                            right_join_key,
-                            left_match_expr: Some(Box::new(serialize_expr(
-                                &match_condition.left,
-                                extension_codec,
-                            )?)),
-                            right_match_expr: Some(Box::new(serialize_expr(
-                                &match_condition.right,
-                                extension_codec,
-                            )?)),
-                            match_operator: match_operator.into(),
-                            join_constraint: protobuf::JoinConstraint::from(
-                                *join_constraint,
-                            )
-                            .into(),
-                        },
-                    ))),
-                })
+                let operand = |expr: &Expr| -> Result<_> {
+                    Ok(Some(Box::new(serialize_expr(expr, extension_codec)?)))
+                };
+                let join = Box::new(protobuf::AsOfJoinNode {
+                    left: Some(Box::new(left)),
+                    right: Some(Box::new(right)),
+                    left_join_key,
+                    right_join_key,
+                    left_match_expr: operand(&match_condition.left)?,
+                    right_match_expr: operand(&match_condition.right)?,
+                    match_operator: operator(match_condition.op)?,
+                    join_constraint: protobuf::JoinConstraint::from(*join_constraint).into(),
+                });
+                let node = if let Some(bound) = bound {
+                    LogicalPlanType::AsOfJoinWithBound(Box::new(protobuf::AsOfJoinWithBoundNode {
+                        join: Some(join),
+                        left_bound_expr: operand(&bound.left)?,
+                        right_bound_expr: operand(&bound.right)?,
+                        bound_operator: operator(bound.op)?,
+                    }))
+                } else {
+                    LogicalPlanType::AsOfJoin(join)
+                };
+                Ok(LogicalPlanNode { logical_plan_type: Some(node) })
             }
             LogicalPlan::Subquery(subquery) => {
                 // Serialize the inner subquery plan directly — the

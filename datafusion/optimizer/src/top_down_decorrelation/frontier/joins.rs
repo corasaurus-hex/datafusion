@@ -118,21 +118,19 @@ pub(super) fn finite_join(
 }
 
 pub(super) fn finite_asof(join: &AsOfJoin, dependencies: bool) -> Result<bool> {
+    for condition in std::iter::once(&join.match_condition).chain(&join.bound) {
+        if !total(&condition.left, join.left.schema(), dependencies)?
+            || !total(&condition.right, join.right.schema(), dependencies)?
+        {
+            return Ok(false);
+        }
+    }
     finite_join_keys(
         &join.on,
         join.left.schema(),
         join.right.schema(),
         dependencies,
     )
-    .and_then(|safe| {
-        Ok(safe
-            && total(&join.match_condition.left, join.left.schema(), dependencies)?
-            && total(
-                &join.match_condition.right,
-                join.right.schema(),
-                dependencies,
-            )?)
-    })
 }
 
 fn finite_join_keys(
@@ -318,11 +316,15 @@ impl Frontier<'_> {
     ) -> Result<RewrittenSubtree> {
         let mut right = self.disjoint_right(&left, right)?;
         let mut on = self.join_keys(&join.on, operator, &left, &right)?;
-        let match_condition = AsOfMatch::new(
-            self.bind(&join.match_condition.left, operator, &left)?,
-            join.match_condition.op,
-            self.bind(&join.match_condition.right, operator, &right)?,
-        );
+        let comparison = |condition: &AsOfMatch| -> Result<_> {
+            Ok(AsOfMatch::new(
+                self.bind(&condition.left, operator, &left)?,
+                condition.op,
+                self.bind(&condition.right, operator, &right)?,
+            ))
+        };
+        let match_condition = comparison(&join.match_condition)?;
+        let bound = join.bound.as_deref().map(comparison).transpose()?;
         // Captures from this ASOF left input constrain the search but expire
         // here. Only inherited bindings belong in the join's output map.
         let slots = lateral_slots.unwrap_or(&left.output.representatives);
@@ -333,13 +335,16 @@ impl Frontier<'_> {
         let left_keys = self.project_join_keys(&mut left, left_keys)?;
         let right_keys = self.project_join_keys(&mut right, right_keys)?;
         on.extend(left_keys.into_iter().zip(right_keys));
-        let result = LogicalPlan::AsOfJoin(AsOfJoin::try_new(
-            Arc::clone(&left.plan),
-            Arc::clone(&right.plan),
-            on,
-            match_condition,
-            join.join_constraint,
-        )?);
+        let result = LogicalPlan::AsOfJoin(
+            AsOfJoin::try_new(
+                Arc::clone(&left.plan),
+                Arc::clone(&right.plan),
+                on,
+                match_condition,
+                join.join_constraint,
+            )?
+            .with_bound(bound)?,
+        );
         self.join_output(original, JoinType::Left, &left, &right, result)
     }
 

@@ -430,6 +430,47 @@ A `NULL` in either ordered expression or in any equality key does not match.
 Both inputs must be bounded. If multiple right rows have the same equality keys
 and ordered value, which tied row is selected is nondeterministic.
 
+### ASOF JOIN LATERAL
+
+With the experimental `datafusion.optimizer.enable_top_down_decorrelation`
+option enabled, a bounded lateral query can filter observations using the
+current left row. The filter applies **before** the nearest match is chosen.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT l.id, r.ts
+FROM (VALUES (1, 10, 2), (2, 10, 4), (3, 10, NULL)) AS l(id, ts, upper_v)
+ASOF JOIN LATERAL (
+  SELECT i.ts FROM (VALUES (7, 1), (9, 3)) AS i(ts, v)
+  WHERE i.v < l.upper_v
+) AS r MATCH_CONDITION (l.ts >= r.ts)
+ORDER BY l.id;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+The first request rejects the value `3` at time `9` and matches time `7`.
+Filtering the result of an ordinary ASOF join would lose that match.
+The second request accepts time `9`. The third has a `NULL` limit, so it
+keeps its left row with `NULL` in `r.ts`.
+
+For this query, `EXPLAIN` shows a `bound` on `AsOf Join` and `AsOfJoinExec`.
+The time comparison orders the search. The bound tests eligibility without
+copying observations for each distinct limit. An `ON` or `USING` clause
+still restricts the search to matching keys. Each left partition keeps
+a list of candidates that can grow to the size of the largest key group.
+
+This search supports one `<`, `<=`, `>`, or `>=` comparison between columns
+of the same integer, `Date32`, or `Date64` type. The right input can be
+`VALUES` or a bounded in-memory scan with aliases, column projections and
+safe filters. A comparison with a `NULL` operand never qualifies. Other
+supported queries, including two bounds or a right-side `LIMIT`, use the
+[correlated subquery](subqueries.md#correlated-subqueries) rewrite to
+evaluate the right input for distinct tuples of captured values. The
+planner rejects correlated right inputs when it cannot preserve their
+evaluation, for example a filter containing `random()`.
+
 ### RIGHT OUTER JOIN
 
 The keywords `RIGHT JOIN` or `RIGHT OUTER JOIN` define a join that includes all rows from the right table even if there

@@ -4244,10 +4244,81 @@ async fn roundtrip_asof_join() -> Result<()> {
                 binary_expr(col("trades.ts"), op, col("prices.ts")),
             )?
             .build()?;
+        use protobuf::logical_plan_node::LogicalPlanType;
         let bytes = logical_plan_to_bytes(&plan)?;
         let round_trip = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
         assert_eq!(format!("{plan:?}"), format!("{round_trip:?}"));
+        assert!(matches!(
+            protobuf::LogicalPlanNode::decode(bytes)
+                .unwrap()
+                .logical_plan_type,
+            Some(LogicalPlanType::AsOfJoin(_))
+        ));
+
+        let LogicalPlan::AsOfJoin(join) = plan else {
+            unreachable!()
+        };
+        let bound =
+            datafusion_expr::AsOfMatch::new(col("trades.id"), op, col("prices.price"));
+        let plan = LogicalPlan::AsOfJoin(join.with_bound(Some(bound))?);
+        let bytes = logical_plan_to_bytes(&plan)?;
+        let decoded = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+        assert_eq!(format!("{plan:?}"), format!("{decoded:?}"));
+        let mut proto = protobuf::LogicalPlanNode::decode(bytes).unwrap();
+        let Some(LogicalPlanType::AsOfJoinWithBound(node)) = &mut proto.logical_plan_type
+        else {
+            panic!("bounded ASOF requires a separate wire variant")
+        };
+        node.bound_operator = protobuf::AsOfMatchOperator::Unspecified.into();
+        assert!(
+            logical_plan_from_bytes(&proto.encode_to_vec(), &ctx.task_ctx()).is_err()
+        );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_optimized_lateral_asof() -> Result<()> {
+    use datafusion::physical_plan::collect;
+    use datafusion_proto::bytes::{physical_plan_from_bytes, physical_plan_to_bytes};
+
+    let mut config = SessionConfig::new();
+    config.options_mut().optimizer.enable_top_down_decorrelation = true;
+    let ctx = SessionContext::new_with_config(config);
+    let plan = ctx
+        .sql(
+            "SELECT l.id, r.ts
+        FROM (VALUES (1, 10, 2), (2, 10, 4)) l(id, ts, upper_v)
+        ASOF JOIN LATERAL (
+            SELECT i.ts FROM (VALUES (7, 1), (9, 3)) i(ts, v)
+            WHERE i.v < l.upper_v
+        ) r MATCH_CONDITION (l.ts >= r.ts)",
+        )
+        .await?
+        .into_optimized_plan()?;
+    let bytes = logical_plan_to_bytes(&plan)?;
+    let decoded = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+    assert_eq!(plan, decoded);
+    #[cfg(feature = "json")]
+    {
+        use datafusion_proto::bytes::{logical_plan_from_json, logical_plan_to_json};
+        let json = logical_plan_to_json(&plan)?;
+        assert_eq!(decoded, logical_plan_from_json(&json, &ctx.task_ctx())?);
+    }
+    let physical = ctx.state().create_physical_plan(&decoded).await?;
+    let bytes = physical_plan_to_bytes(physical)?;
+    let restored = physical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+    datafusion::assert_batches_sorted_eq!(
+        [
+            "+----+----+",
+            "| id | ts |",
+            "+----+----+",
+            "| 1  | 7  |",
+            "| 2  | 9  |",
+            "+----+----+",
+        ],
+        &collect(restored, ctx.task_ctx()).await?
+    );
     Ok(())
 }
 

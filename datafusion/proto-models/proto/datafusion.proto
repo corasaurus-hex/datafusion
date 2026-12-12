@@ -55,6 +55,8 @@ message LogicalPlanNode {
     ScalarOccurrenceNode scalar_occurrence = 38;
     SetOperationNode set_operation = 39;
     TableFunctionExpansionNode table_function_expansion = 40;
+    // Older readers must reject this plan instead of matching ineligible rows.
+    AsOfJoinWithBoundNode as_of_join_with_bound = 41;
   }
 }
 
@@ -337,6 +339,13 @@ message AsOfJoinNode {
   LogicalExprNode right_match_expr = 6;
   AsOfMatchOperator match_operator = 7;
   datafusion_common.JoinConstraint join_constraint = 8;
+}
+
+message AsOfJoinWithBoundNode {
+  AsOfJoinNode join = 1;
+  LogicalExprNode left_bound_expr = 2;
+  LogicalExprNode right_bound_expr = 3;
+  AsOfMatchOperator bound_operator = 4;
 }
 
 message DistinctNode {
