@@ -16,16 +16,26 @@ to the main branch and are awaiting release in this version.
 
 ### ASOF eligibility bounds
 
-`AsOfJoin` has a `bound: Option<Box<AsOfMatch>>` field for
-[ASOF JOIN LATERAL](../../user-guide/sql/select.md#asof-join-lateral).
-Add `bound: None` to struct literals for ordinary joins or use the unchanged
-`AsOfJoin::try_new` constructor. Include `bound` in exhaustive patterns and
-preserve it when rebuilding the join. Dropping it can change which row wins.
+`AsOfJoin` stores the eligibility tests for
+[ASOF JOIN LATERAL](../../user-guide/sql/select.md#asof-join-lateral)
+in `bounds: Arc<[AsOfMatch]>`. Use `bounds: Arc::from([])` in ordinary
+join literals or call the unchanged `AsOfJoin::try_new` constructor.
+If you used the earlier `bound: Some(Box::new(test))` field, use
+`bounds: Arc::from([test])`. Update exhaustive patterns and preserve
+the whole slice when rebuilding a plan. The join tests every comparison
+before choosing a row.
 
-Exhaustive matches on the generated protobuf enums must handle
-`LogicalPlanType::AsOfJoinWithBound` and `PhysicalPlanType::AsOfJoinWithBound`.
-Upgrade readers before sending plans that use those variants. Older readers
-cannot execute them. Ordinary joins keep their existing encodings.
+The logical and physical `try_new` constructors still create ordinary
+joins. The internal `with_bound` methods replace the slice with zero or
+one comparison. Use `AsOfJoin::with_bounds` or `AsOfJoinExec::with_bounds`
+to replace it with several upper or several lower limits on one right
+column. Clones share the immutable slice.
+
+Exhaustive matches on both `LogicalPlanType` and `PhysicalPlanType` must
+handle `AsOfJoinWithBound` and `AsOfJoinWithBounds`. Ordinary joins keep
+logical tag 35 and physical tag 41. One bound keeps tags 41 and 48.
+Several bounds use tags 42 and 49. Upgrade readers before sending these
+plans. Older readers reject the new variants.
 
 ### ASOF right input errors
 

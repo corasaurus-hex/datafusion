@@ -4260,7 +4260,7 @@ async fn roundtrip_asof_join() -> Result<()> {
         };
         let bound =
             datafusion_expr::AsOfMatch::new(col("trades.id"), op, col("prices.price"));
-        let plan = LogicalPlan::AsOfJoin(join.with_bound(Some(bound))?);
+        let plan = LogicalPlan::AsOfJoin(join.clone().with_bound(Some(bound.clone()))?);
         let bytes = logical_plan_to_bytes(&plan)?;
         let decoded = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
         assert_eq!(format!("{plan:?}"), format!("{decoded:?}"));
@@ -4273,6 +4273,41 @@ async fn roundtrip_asof_join() -> Result<()> {
         assert!(
             logical_plan_from_bytes(&proto.encode_to_vec(), &ctx.task_ctx()).is_err()
         );
+
+        let plan =
+            LogicalPlan::AsOfJoin(join.with_bounds(Arc::from([bound.clone(), bound]))?);
+        let bytes = logical_plan_to_bytes(&plan)?;
+        assert_eq!(logical_plan_from_bytes(&bytes, &ctx.task_ctx())?, plan);
+        let proto = protobuf::LogicalPlanNode::decode(bytes).unwrap();
+        let reject = |edit: fn(&mut protobuf::AsOfJoinWithBoundsNode)| {
+            let mut proto = proto.clone();
+            let Some(LogicalPlanType::AsOfJoinWithBounds(node)) =
+                &mut proto.logical_plan_type
+            else {
+                panic!("multiple bounds need a distinct wire variant")
+            };
+            edit(node);
+            assert!(
+                logical_plan_from_bytes(&proto.encode_to_vec(), &ctx.task_ctx()).is_err()
+            );
+        };
+        reject(|node| node.bounds.truncate(1));
+        reject(|node| node.bounds[1].op = 99);
+        reject(|node| node.bounds[1].right = None);
+        reject(|node| {
+            node.bounds[1].left = node
+                .join
+                .as_ref()
+                .unwrap()
+                .left_match_expr
+                .as_deref()
+                .cloned()
+        });
+        reject(|node| node.bounds[1].right = node.bounds[1].left.clone());
+        reject(|node| {
+            let join = node.join.as_mut().unwrap();
+            std::mem::swap(&mut join.left, &mut join.right);
+        });
     }
     Ok(())
 }
@@ -4285,17 +4320,27 @@ async fn roundtrip_optimized_lateral_asof() -> Result<()> {
     let mut config = SessionConfig::new();
     config.options_mut().optimizer.enable_top_down_decorrelation = true;
     let ctx = SessionContext::new_with_config(config);
-    for ty in ["BIGINT", "TIMESTAMP(0)", "DECIMAL(30, 3)", "VARCHAR"] {
+    for (ty, extra) in [
+        ("BIGINT", ""),
+        ("TIMESTAMP(0)", ""),
+        ("DECIMAL(30, 3)", ""),
+        ("VARCHAR", ""),
+        ("BIGINT", "AND l.id >= i.v"),
+    ] {
         let sql = format!(
             "SELECT l.id, r.ts
              FROM (VALUES (1, 10, CAST(2 AS {ty})), (2, 10, CAST(4 AS {ty}))) l(id, ts, upper_v)
              ASOF JOIN LATERAL (
                  SELECT i.ts FROM (VALUES (7, CAST(1 AS {ty})), (9, CAST(3 AS {ty}))) i(ts, v)
-                 WHERE i.v < l.upper_v
+                 WHERE i.v < l.upper_v {extra}
              ) r MATCH_CONDITION (l.ts >= r.ts)"
         );
         let plan = ctx.sql(&sql).await?.into_optimized_plan()?;
-        assert!(plan.display_indent().to_string().contains("bound=["));
+        assert!(
+            plan.display_indent().to_string().contains("bound=["),
+            "{}",
+            plan.display_indent()
+        );
         let bytes = logical_plan_to_bytes(&plan)?;
         let decoded = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
         assert_eq!(plan, decoded);
@@ -4321,7 +4366,11 @@ async fn roundtrip_optimized_lateral_asof() -> Result<()> {
                 "| id | ts |",
                 "+----+----+",
                 "| 1  | 7  |",
-                "| 2  | 9  |",
+                if extra.is_empty() {
+                    "| 2  | 9  |"
+                } else {
+                    "| 2  | 7  |"
+                },
                 "+----+----+",
             ],
             &collect(restored, ctx.task_ctx()).await?

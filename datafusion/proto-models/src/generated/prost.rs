@@ -5,7 +5,7 @@
 pub struct LogicalPlanNode {
     #[prost(
         oneof = "logical_plan_node::LogicalPlanType",
-        tags = "1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41"
+        tags = "1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42"
     )]
     pub logical_plan_type: ::core::option::Option<logical_plan_node::LogicalPlanType>,
 }
@@ -96,6 +96,8 @@ pub mod logical_plan_node {
         /// Older readers must reject this plan instead of matching ineligible rows.
         #[prost(message, tag = "41")]
         AsOfJoinWithBound(::prost::alloc::boxed::Box<super::AsOfJoinWithBoundNode>),
+        #[prost(message, tag = "42")]
+        AsOfJoinWithBounds(::prost::alloc::boxed::Box<super::AsOfJoinWithBoundsNode>),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -625,6 +627,22 @@ pub struct AsOfJoinWithBoundNode {
     >,
     #[prost(enumeration = "AsOfMatchOperator", tag = "4")]
     pub bound_operator: i32,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AsOfJoinWithBoundsNode {
+    #[prost(message, optional, boxed, tag = "1")]
+    pub join: ::core::option::Option<::prost::alloc::boxed::Box<AsOfJoinNode>>,
+    #[prost(message, repeated, tag = "2")]
+    pub bounds: ::prost::alloc::vec::Vec<AsOfBoundNode>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AsOfBoundNode {
+    #[prost(message, optional, tag = "1")]
+    pub left: ::core::option::Option<LogicalExprNode>,
+    #[prost(message, optional, tag = "2")]
+    pub right: ::core::option::Option<LogicalExprNode>,
+    #[prost(enumeration = "AsOfMatchOperator", tag = "3")]
+    pub op: i32,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DistinctNode {
@@ -1566,7 +1584,7 @@ pub mod table_reference {
 pub struct PhysicalPlanNode {
     #[prost(
         oneof = "physical_plan_node::PhysicalPlanType",
-        tags = "3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23, 25, 26, 27, 30, 32, 33, 34, 36, 37, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48"
+        tags = "3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23, 25, 26, 27, 30, 32, 33, 34, 36, 37, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49"
     )]
     pub physical_plan_type: ::core::option::Option<physical_plan_node::PhysicalPlanType>,
 }
@@ -1657,6 +1675,10 @@ pub mod physical_plan_node {
         /// A reader without the bound must reject the plan to avoid returning ineligible rows.
         #[prost(message, tag = "48")]
         AsOfJoinWithBound(::prost::alloc::boxed::Box<super::AsOfJoinWithBoundExecNode>),
+        #[prost(message, tag = "49")]
+        AsOfJoinWithBounds(
+            ::prost::alloc::boxed::Box<super::AsOfJoinWithBoundsExecNode>,
+        ),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -2986,6 +3008,22 @@ pub struct AsOfJoinWithBoundExecNode {
     pub right_bound_expr: ::core::option::Option<PhysicalExprNode>,
     #[prost(enumeration = "AsOfMatchOperator", tag = "4")]
     pub bound_operator: i32,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AsOfJoinWithBoundsExecNode {
+    #[prost(message, optional, boxed, tag = "1")]
+    pub join: ::core::option::Option<::prost::alloc::boxed::Box<AsOfJoinExecNode>>,
+    #[prost(message, repeated, tag = "2")]
+    pub bounds: ::prost::alloc::vec::Vec<AsOfBoundExecNode>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AsOfBoundExecNode {
+    #[prost(message, optional, tag = "1")]
+    pub left: ::core::option::Option<PhysicalExprNode>,
+    #[prost(message, optional, tag = "2")]
+    pub right: ::core::option::Option<PhysicalExprNode>,
+    #[prost(enumeration = "AsOfMatchOperator", tag = "3")]
+    pub op: i32,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct AsyncFuncExecNode {

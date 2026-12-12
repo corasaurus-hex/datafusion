@@ -57,6 +57,7 @@ message LogicalPlanNode {
     TableFunctionExpansionNode table_function_expansion = 40;
     // Older readers must reject this plan instead of matching ineligible rows.
     AsOfJoinWithBoundNode as_of_join_with_bound = 41;
+    AsOfJoinWithBoundsNode as_of_join_with_bounds = 42;
   }
 }
 
@@ -346,6 +347,17 @@ message AsOfJoinWithBoundNode {
   LogicalExprNode left_bound_expr = 2;
   LogicalExprNode right_bound_expr = 3;
   AsOfMatchOperator bound_operator = 4;
+}
+
+message AsOfJoinWithBoundsNode {
+  AsOfJoinNode join = 1;
+  repeated AsOfBoundNode bounds = 2;
+}
+
+message AsOfBoundNode {
+  LogicalExprNode left = 1;
+  LogicalExprNode right = 2;
+  AsOfMatchOperator op = 3;
 }
 
 message DistinctNode {
@@ -988,6 +1000,7 @@ message PhysicalPlanNode {
     TableFunctionExpansionExecNode table_function_expansion = 47;
     // A reader without the bound must reject the plan to avoid returning ineligible rows.
     AsOfJoinWithBoundExecNode as_of_join_with_bound = 48;
+    AsOfJoinWithBoundsExecNode as_of_join_with_bounds = 49;
   }
 }
 
@@ -1913,6 +1926,17 @@ message AsOfJoinWithBoundExecNode {
   PhysicalExprNode left_bound_expr = 2;
   PhysicalExprNode right_bound_expr = 3;
   AsOfMatchOperator bound_operator = 4;
+}
+
+message AsOfJoinWithBoundsExecNode {
+  AsOfJoinExecNode join = 1;
+  repeated AsOfBoundExecNode bounds = 2;
+}
+
+message AsOfBoundExecNode {
+  PhysicalExprNode left = 1;
+  PhysicalExprNode right = 2;
+  AsOfMatchOperator op = 3;
 }
 
 message AsyncFuncExecNode {

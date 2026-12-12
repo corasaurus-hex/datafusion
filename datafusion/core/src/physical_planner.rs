@@ -1994,7 +1994,9 @@ impl DefaultPhysicalPlanner {
                         comparison(&join.match_condition)?,
                         None,
                     )?
-                    .with_bound(join.bound.as_deref().map(comparison).transpose()?)?,
+                    .with_bounds(
+                        join.bounds.iter().map(comparison).collect::<Result<_>>()?,
+                    )?,
                 )
             }
             LogicalPlan::RecursiveQuery(RecursiveQuery {

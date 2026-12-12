@@ -465,9 +465,30 @@ copying observations for each distinct limit. An `ON` or `USING` clause
 still restricts the search to matching keys. Each left partition keeps
 a list of candidates that can grow to the size of the largest key group.
 
-The direct search supports one `<`, `<=`, `>`, or `>=` bound. A `NULL` on either side never
-qualifies. Both comparison values must have the same Arrow type, including its
-parameters. You can use the following types.
+The direct search supports several upper limits or several lower limits on
+the same reading. For example, suppose the request has an inclusive cap
+and an exclusive cutoff.
+
+```sql
+SELECT l.id, r.ts FROM (VALUES
+  (1, 10, 3, 3), (2, 10, 3, 4), (3, 10, NULL, 4), (4, 10, 4, NULL)
+) l(id, ts, cap, cutoff)
+ASOF JOIN LATERAL (
+  SELECT i.ts, i.v FROM (VALUES (7, 1), (9, 3)) i(ts, v)
+  WHERE i.v <= l.cap AND l.cutoff > i.v
+) r MATCH_CONDITION (l.ts >= r.ts)
+ORDER BY l.id;
+```
+
+The first request needs `v < 3` because the limits tie and the cutoff
+excludes `3`. It gets time `7`. The second needs `v <= 3` and gets time
+`9`. The last two keep their left rows with no match. A `NULL` in **any**
+limit or in the reading prevents a match. For lower limits, the largest
+limit wins and a strict comparison still wins a tie.
+
+Every bound uses `<`, `<=`, `>` or `>=`. The reading and all its limits
+must have the same Arrow type, including its parameters. You can use
+the following types.
 
 - Signed and unsigned integers, `Date32` and `Date64`.
 - `Timestamp` and `Duration` in seconds, milliseconds, microseconds or
@@ -532,7 +553,8 @@ through aliases, safe projections and safe filters. A scan may read
 multiple files and partitions. Other providers must guarantee a bounded
 scan whose rows are independent of the current request.
 
-Two bounds or a right-side `LIMIT` can require the
+A mix of upper and lower limits, bounds on different readings or a
+right-side `LIMIT` can require the
 [correlated subquery](subqueries.md#correlated-subqueries) rewrite to
 evaluate the right input for distinct tuples of captured values. That
 rewrite can use `VALUES` and in-memory snapshots. The planner rejects

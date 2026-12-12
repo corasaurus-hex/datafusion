@@ -21,6 +21,7 @@ use arrow::datatypes::Schema;
 use datafusion_common::display::GraphvizBuilder;
 use datafusion_common::tree_node::{TreeNodeRecursion, TreeNodeVisitor};
 use datafusion_common::{Column, DataFusionError, internal_datafusion_err};
+use itertools::Itertools as _;
 use serde::Serialize;
 use serde::ser::SerializeMap;
 
@@ -569,7 +570,7 @@ impl<'a, 'b> PgJsonVisitor<'a, 'b> {
             LogicalPlan::AsOfJoin(AsOfJoin {
                 on,
                 match_condition,
-                bound,
+                bounds,
                 join_constraint,
                 ..
             }) => {
@@ -581,8 +582,8 @@ impl<'a, 'b> PgJsonVisitor<'a, 'b> {
                     "Join Keys": join_expr.join(", "),
                     "Match Condition": match_condition.to_string()
                 );
-                if let Some(bound) = bound {
-                    fields.push("Bound", bound.to_string());
+                if !bounds.is_empty() {
+                    fields.push("Bound", bounds.iter().join(", "));
                 }
                 fields
             }

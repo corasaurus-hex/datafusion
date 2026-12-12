@@ -443,7 +443,8 @@ impl BindingIndex {
                     visit_expr(self, left_expr, EvaluationEdge::Left, left)?;
                     visit_expr(self, right_expr, EvaluationEdge::Right, right)?;
                 }
-                for condition in std::iter::once(&join.match_condition).chain(&join.bound)
+                for condition in std::iter::once(join.match_condition.as_ref())
+                    .chain(join.bounds.iter())
                 {
                     visit_expr(self, &condition.left, EvaluationEdge::Left, left)?;
                     visit_expr(self, &condition.right, EvaluationEdge::Right, right)?;

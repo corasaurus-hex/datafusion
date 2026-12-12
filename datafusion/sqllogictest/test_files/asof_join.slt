@@ -1037,5 +1037,49 @@ ASOF JOIN LATERAL (
 ----
 7
 
+query II
+SELECT l.id, r.ts FROM (VALUES
+  (1, 10, 3, 3), (2, 10, 3, 4), (3, 10, NULL, 4), (4, 10, 4, NULL)
+) l(id, ts, cap, cutoff)
+ASOF JOIN LATERAL (
+  SELECT i.ts, i.v FROM (VALUES (7, 1), (9, 3)) i(ts, v)
+  WHERE i.v <= l.cap AND l.cutoff > i.v
+) r MATCH_CONDITION (l.ts >= r.ts)
+ORDER BY l.id;
+----
+1 7
+2 9
+3 NULL
+4 NULL
+
+query II
+SELECT l.id, r.ts FROM (VALUES
+  (1, 5, 1, 1), (2, 5, 1, 0), (3, 5, 4, 0), (4, 5, NULL, 0)
+) l(id, ts, floor_v, threshold)
+ASOF JOIN LATERAL (
+  SELECT i.ts, i.v FROM (VALUES (7, 1), (9, 3)) i(ts, v)
+  WHERE l.floor_v <= i.v AND i.v > l.threshold
+) r MATCH_CONDITION (l.ts < r.ts)
+ORDER BY l.id;
+----
+1 9
+2 7
+3 NULL
+4 NULL
+
+query II
+SELECT l.id, r.ts FROM (VALUES
+  (1, 10, false, true), (2, 10, false, false), (3, 10, true, true)
+) l(id, ts, cap, cutoff)
+ASOF JOIN LATERAL (
+  SELECT i.ts, i.v FROM (VALUES (7, false), (9, true)) i(ts, v)
+  WHERE i.v <= l.cap AND i.v < l.cutoff
+) r MATCH_CONDITION (l.ts >= r.ts)
+ORDER BY l.id;
+----
+1 7
+2 NULL
+3 7
+
 statement ok
 RESET datafusion.optimizer.enable_top_down_decorrelation;

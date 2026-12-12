@@ -672,7 +672,7 @@ async fn lateral_asof_reads_parquet_on_either_side() -> DFResult<()> {
                     LogicalPlan::TableScan(scan) => {
                         scans.push(scan.table_name.to_string())
                     }
-                    LogicalPlan::AsOfJoin(join) if join.bound.is_some() => direct += 1,
+                    LogicalPlan::AsOfJoin(join) if !join.bounds.is_empty() => direct += 1,
                     LogicalPlan::MaterializedCte(_) => {
                         panic!("{}", plan.display_indent())
                     }
@@ -742,7 +742,7 @@ async fn lateral_asof_compares_parquet_views_and_booleans() -> DFResult<()> {
         let plan = frame.clone().into_optimized_plan()?;
         assert!(
             plan.exists(|node| Ok(
-                matches!(node, LogicalPlan::AsOfJoin(join) if join.bound.is_some())
+                matches!(node, LogicalPlan::AsOfJoin(join) if !join.bounds.is_empty())
             ))?,
             "{name}: {}",
             plan.display_indent()
@@ -983,7 +983,7 @@ async fn lateral_asof_refuses_replay_after_direct_matching_fails() -> DFResult<(
 
     let ctx = enabled()?;
     let calls = register_observations(&ctx)?;
-    let direct = "SELECT r.ts FROM (VALUES (10,2)) l(ts,v)
+    let direct = "SELECT r.ts FROM (VALUES (10,4,2), (10,3,4)) l(ts,v,cap)
         ASOF JOIN LATERAL (SELECT i.ts,i.v FROM obs i WHERE i.v < l.v) r
         MATCH_CONDITION (l.ts >= r.ts)";
     let inherited = "SELECT j.ts FROM (VALUES (2)) o(v) CROSS JOIN LATERAL (
@@ -1026,22 +1026,37 @@ async fn lateral_asof_refuses_replay_after_direct_matching_fails() -> DFResult<(
     assert!(
         !optimized.exists(|node| Ok(matches!(node, LogicalPlan::MaterializedCte(_))))?
     );
-    let plan = Arc::unwrap_or_clone(original)
-        .transform_up(|node| match node {
-            LogicalPlan::AsOfJoin(join) => {
-                Ok(Transformed::yes(LogicalPlan::AsOfJoin(join.with_bound(
-                    Some(AsOfMatch::new(col("l.v"), Operator::GtEq, col("r.v"))),
-                )?)))
-            }
-            node => Ok(Transformed::no(node)),
-        })
-        .data()?;
-    let err = ctx.state().optimize(&plan).unwrap_err();
+    let add_bound = |op| {
+        original
+            .as_ref()
+            .clone()
+            .transform_up(|node| match node {
+                LogicalPlan::AsOfJoin(join) => {
+                    Ok(Transformed::yes(LogicalPlan::AsOfJoin(join.with_bound(
+                        Some(AsOfMatch::new(col("l.cap"), op, col("r.v"))),
+                    )?)))
+                }
+                node => Ok(Transformed::no(node)),
+            })
+            .data()
+    };
+    let err = ctx
+        .state()
+        .optimize(&add_bound(Operator::LtEq)?)
+        .unwrap_err();
     assert!(
         err.to_string()
             .contains("requires a bounded, decorrelatable plan"),
         "{err}"
     );
     assert!(calls.lock().unwrap().is_empty());
+    let combined = ctx.state().optimize(&add_bound(Operator::GtEq)?)?;
+    assert!(combined.exists(|node| Ok(
+        matches!(node, LogicalPlan::AsOfJoin(join) if join.bounds.len() == 2)
+    ))?);
+    let plan = ctx.state().create_physical_plan(&combined).await?;
+    let rows = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;
+    assert_eq!(first_column(&rows)?, [7, 7]);
+    assert_eq!(*calls.lock().unwrap(), ["scan", "execute", "read"]);
     Ok(())
 }

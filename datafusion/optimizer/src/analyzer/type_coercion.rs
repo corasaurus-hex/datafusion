@@ -397,9 +397,9 @@ impl<'a> TypeCoercionRewriter<'a> {
             op: join.match_condition.op,
             right,
         });
-        // A cast would invalidate the direct-column proof for the bound.
-        let bound = join.bound.take().map(|bound| *bound);
-        Ok(LogicalPlan::AsOfJoin(join.with_bound(bound)?))
+        // A cast would invalidate the direct-column proof for the bounds.
+        let bounds = std::mem::take(&mut join.bounds);
+        Ok(LogicalPlan::AsOfJoin(join.with_bounds(bounds)?))
     }
 
     /// Coerce the union’s inputs to a common schema compatible with all inputs.

@@ -118,7 +118,9 @@ pub(super) fn finite_join(
 }
 
 pub(super) fn finite_asof(join: &AsOfJoin, dependencies: bool) -> Result<bool> {
-    for condition in std::iter::once(&join.match_condition).chain(&join.bound) {
+    for condition in
+        std::iter::once(join.match_condition.as_ref()).chain(join.bounds.iter())
+    {
         if !total(&condition.left, join.left.schema(), dependencies)?
             || !total(&condition.right, join.right.schema(), dependencies)?
         {
@@ -324,7 +326,7 @@ impl Frontier<'_> {
             ))
         };
         let match_condition = comparison(&join.match_condition)?;
-        let bound = join.bound.as_deref().map(comparison).transpose()?;
+        let bounds = join.bounds.iter().map(comparison).collect::<Result<_>>()?;
         // Captures from this ASOF left input constrain the search but expire
         // here. Only inherited bindings belong in the join's output map.
         let slots = lateral_slots.unwrap_or(&left.output.representatives);
@@ -343,7 +345,7 @@ impl Frontier<'_> {
                 match_condition,
                 join.join_constraint,
             )?
-            .with_bound(bound)?,
+            .with_bounds(bounds)?,
         );
         self.join_output(original, JoinType::Left, &left, &right, result)
     }

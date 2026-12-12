@@ -2321,19 +2321,24 @@ impl Unparser<'_> {
         let mut right_relation = RelationBuilder::default();
         let nested_right =
             self.join_input_to_nested_relation(join.right.as_ref(), query)?;
-        let right_projection = if let Some(bound) = &join.bound {
+        let right_projection = if !join.bounds.is_empty() {
             // A WHERE on the join result would discard a failed nearest
             // match instead of looking for the next eligible row.
-            let Expr::Column(left) = &bound.left else {
-                return internal_err!("Expected a column for the ASOF bound");
-            };
             let schema = join.left.schema();
-            let field = schema.qualified_field(schema.index_of_column(left)?).1;
-            let predicate = Expr::BinaryExpr(BinaryExpr::new(
-                Box::new(Expr::OuterReferenceColumn(Arc::clone(field), left.clone())),
-                bound.op,
-                Box::new(bound.right.clone()),
-            ));
+            let mut predicates = Vec::with_capacity(join.bounds.len());
+            for bound in join.bounds.iter() {
+                let Expr::Column(left) = &bound.left else {
+                    return internal_err!("Expected a column for the ASOF bound");
+                };
+                let field = schema.qualified_field(schema.index_of_column(left)?).1;
+                predicates.push(Expr::BinaryExpr(BinaryExpr::new(
+                    Box::new(Expr::OuterReferenceColumn(Arc::clone(field), left.clone())),
+                    bound.op,
+                    Box::new(bound.right.clone()),
+                )));
+            }
+            let predicate = datafusion_expr::utils::conjunction(predicates)
+                .expect("non-empty ASOF bounds");
             let filtered =
                 LogicalPlan::Filter(Filter::try_new(predicate, Arc::clone(&join.right))?);
             let qualifier = join.right.schema().iter().find_map(|(q, _)| q);

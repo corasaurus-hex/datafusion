@@ -151,7 +151,9 @@ fn asof_bound_cannot_be_silently_dropped() -> Result<()> {
             .physical_plan_type,
         Some(PhysicalPlanType::AsOfJoin(_))
     ));
-    let bounded = join.with_bound(Some(comparison("v", 1, Operator::Lt)))?;
+    let bounded =
+        join.with_projection(None)?
+            .with_bound(Some(comparison("v", 1, Operator::Lt)))?;
     let bytes = physical_plan_to_bytes(Arc::new(bounded))?;
     let mut plan =
         protobuf::PhysicalPlanNode::decode(bytes).expect("encoded plan must decode");
@@ -162,6 +164,43 @@ fn asof_bound_cannot_be_silently_dropped() -> Result<()> {
     node.bound_operator = protobuf::AsOfMatchOperator::Unspecified.into();
     let ctx = SessionContext::new();
     assert!(physical_plan_from_bytes(&plan.encode_to_vec(), &ctx.task_ctx()).is_err());
+
+    let join = join.with_bounds(Arc::from([
+        comparison("v", 1, Operator::Lt),
+        comparison("v", 1, Operator::LtEq),
+    ]))?;
+    let bytes = physical_plan_to_bytes(Arc::new(join))?;
+    physical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+    let proto = protobuf::PhysicalPlanNode::decode(bytes).unwrap();
+    let reject = |edit: fn(&mut protobuf::AsOfJoinWithBoundsExecNode)| {
+        let mut proto = proto.clone();
+        let Some(PhysicalPlanType::AsOfJoinWithBounds(node)) =
+            &mut proto.physical_plan_type
+        else {
+            panic!("multiple bounds need a distinct wire variant")
+        };
+        edit(node);
+        assert!(
+            physical_plan_from_bytes(&proto.encode_to_vec(), &ctx.task_ctx()).is_err()
+        );
+    };
+    reject(|node| node.bounds.clear());
+    reject(|node| node.bounds.truncate(1));
+    reject(|node| node.bounds[1].op = 99);
+    reject(|node| node.bounds[1].op = protobuf::AsOfMatchOperator::Gt.into());
+    reject(|node| node.bounds[1].right = None);
+    reject(|node| {
+        node.bounds[1].right = node.join.as_ref().unwrap().right_match_expr.clone()
+    });
+    reject(|node| {
+        let left = node.bounds[1].left.as_mut().unwrap();
+        let Some(protobuf::physical_expr_node::ExprType::Column(column)) =
+            &mut left.expr_type
+        else {
+            unreachable!()
+        };
+        column.index = 5;
+    });
     Ok(())
 }
 

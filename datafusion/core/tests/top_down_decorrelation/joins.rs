@@ -294,7 +294,7 @@ async fn lateral_asof_uses_captured_equality_as_a_join_key() -> DFResult<()> {
                 joins += 1;
                 assert_eq!(join.on.len(), 1, "{}", plan.display_indent());
                 assert_eq!(join.on[0].0, col("l.k"));
-                assert!(join.bound.is_none());
+                assert!(join.bounds.is_empty());
             }
             assert!(
                 !matches!(node, LogicalPlan::MaterializedCte(_)),
@@ -606,8 +606,8 @@ async fn check_computed_bounds(parquet: bool) -> DFResult<()> {
             if let LogicalPlan::AsOfJoin(join) = node {
                 joins += 1;
                 let bound = join
-                    .bound
-                    .as_ref()
+                    .bounds
+                    .first()
                     .unwrap_or_else(|| panic!("{}", plan.display_indent()));
                 assert_eq!(bound.right, col("r.reading"));
                 assert_eq!(bound.left.get_type(join.left.schema())?, DataType::Int64);
@@ -688,6 +688,7 @@ async fn lateral_asof_rejects_unsafe_expression_movement() -> DFResult<()> {
         "-i.v < l.v",
         "CAST(i.v AS BIGINT UNSIGNED) < CAST(l.v AS BIGINT UNSIGNED)",
         "i.v * 2 < l.v AND i.v - 1 > l.v",
+        "i.v * 2 < l.v AND i.v - 1 <= l.v",
         "CASE WHEN i.zero <> 0 THEN i.v / i.zero ELSE i.v END < l.v",
         "record_bound(i.v) < l.v",
         "i.v < record_bound(l.v)",
@@ -728,9 +729,14 @@ async fn lateral_asof_rejects_unsafe_expression_movement() -> DFResult<()> {
 async fn lateral_asof_keeps_mixed_and_disjunctive_filters_in_the_domain() -> DFResult<()>
 {
     let ctx = enabled();
-    for predicate in ["i.v + l.hi < l.hi + l.hi", "i.v < l.hi OR i.v = 1"] {
+    for predicate in [
+        "i.v + l.hi < l.hi + l.hi",
+        "i.v < l.hi OR i.v = 1",
+        "i.v < l.hi AND i.ts <= l.ts",
+        "i.v < l.hi AND i.v >= l.lo",
+    ] {
         let sql = format!(
-            "SELECT l.id, r.ts FROM (VALUES (1, 10, 3), (2, 10, 5)) l(id, ts, hi)
+            "SELECT l.id, r.ts FROM (VALUES (1, 10, 3, 1), (2, 10, 5, 2)) l(id, ts, hi, lo)
              ASOF JOIN LATERAL (
                SELECT i.ts FROM (VALUES (7, 1), (9, 3)) i(ts, v)
                WHERE {predicate}
@@ -740,7 +746,7 @@ async fn lateral_asof_keeps_mixed_and_disjunctive_filters_in_the_domain() -> DFR
         let optimized = frame.clone().into_optimized_plan()?;
         assert!(
             optimized.exists(|node| Ok(
-                matches!(node, LogicalPlan::AsOfJoin(join) if join.bound.is_none())
+                matches!(node, LogicalPlan::AsOfJoin(join) if join.bounds.is_empty())
             ))?,
             "{sql}"
         );
@@ -803,7 +809,7 @@ async fn lateral_asof_matches_sql_order_for_bytes_and_booleans() -> DFResult<()>
             assert_eq!(plan.schema(), frame.logical_plan().schema());
             assert!(
                 plan.exists(|node| Ok(
-                    matches!(node, LogicalPlan::AsOfJoin(join) if join.bound.is_some())
+                    matches!(node, LogicalPlan::AsOfJoin(join) if !join.bounds.is_empty())
                 ))?,
                 "{ty} {op}: {}",
                 plan.display_indent()
@@ -869,7 +875,7 @@ async fn lateral_asof_compares_exact_bounds_independently_of_time() -> DFResult<
         let plan = frame.clone().into_optimized_plan()?;
         assert!(
             plan.exists(|node| Ok(
-                matches!(node, LogicalPlan::AsOfJoin(join) if join.bound.is_some())
+                matches!(node, LogicalPlan::AsOfJoin(join) if !join.bounds.is_empty())
             ))?,
             "{ty}: {}",
             plan.display_indent()
@@ -887,5 +893,164 @@ async fn lateral_asof_compares_exact_bounds_independently_of_time() -> DFResult<
             &frame.collect().await?
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn lateral_asof_intersects_limits_before_matching() -> DFResult<()> {
+    let ctx = enabled();
+    for (predicate, loose, tied) in [
+        ("i.v <= l.a AND l.b > i.v AND i.v <= l.a", 4, 7),
+        ("l.a <= i.v AND i.v > l.b AND l.a <= i.v", 0, 8),
+    ] {
+        let sql = format!(
+            "SELECT l.id, r.ts
+             FROM (VALUES (1,10,2,2), (2,10,2,{loose}), (2,10,2,{loose}),
+                          (3,10,NULL,2), (4,10,2,NULL)) l(id,ts,a,b)
+             ASOF JOIN LATERAL (
+               SELECT i.ts,i.v FROM (VALUES (7,1),(8,3),(9,2),(10,NULL)) i(ts,v)
+               WHERE i.ts > 0 AND {predicate}
+             ) r MATCH_CONDITION (l.ts >= r.ts)
+             ORDER BY l.id LIMIT 5"
+        );
+        let frame = ctx.sql(&sql).await?;
+        let plan = frame.clone().into_optimized_plan()?;
+        assert_eq!(plan.schema(), frame.logical_plan().schema());
+        plan.apply(|node| {
+            if let LogicalPlan::AsOfJoin(join) = node {
+                let rebuilt = node
+                    .with_new_exprs(
+                        node.expressions(),
+                        vec![join.left.as_ref().clone(), join.right.as_ref().clone()],
+                    )?
+                    .recompute_schema()?;
+                assert_eq!(join.bounds.len(), 3, "{}", plan.display_indent());
+                assert_eq!(&rebuilt, node);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        for input in [frame.logical_plan(), &plan] {
+            let rendered = datafusion::sql::unparser::plan_to_sql(input)?.to_string();
+            let parsed = ctx.sql(&rendered).await?;
+            assert_eq!(parsed.logical_plan().schema(), input.schema(), "{rendered}");
+            datafusion::assert_batches_eq!(
+                [
+                    "+----+----+",
+                    "| id | ts |",
+                    "+----+----+",
+                    &format!("| 1  | {tied}  |"),
+                    "| 2  | 9  |",
+                    "| 2  | 9  |",
+                    "| 3  |    |",
+                    "| 4  |    |",
+                    "+----+----+"
+                ],
+                &parsed.collect().await?
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn lateral_asof_shares_a_computed_reading_through_renames() -> DFResult<()> {
+    let ctx = enabled();
+    let sql = "SELECT l.id, r.ts
+        FROM (VALUES (1,10,6,6,true), (2,10,6,7,true),
+                     (3,10,6,7,false), (4,10,6,7,NULL)) l(id,ts,a,b,active)
+        ASOF JOIN LATERAL (
+            SELECT s.t AS ts,s.reading AS v FROM (
+                SELECT i.ts AS t,i.v * 2 AS reading FROM (VALUES (7,1),(9,3)) i(ts,v)
+                WHERE i.v * 2 <= l.a
+            ) s WHERE l.b > s.reading AND l.active
+        ) r MATCH_CONDITION (l.ts >= r.ts) ORDER BY l.id";
+    let frame = ctx.sql(sql).await?;
+    let plan = frame.clone().into_optimized_plan()?;
+    assert!(
+        plan.exists(|node| Ok(
+            matches!(node, LogicalPlan::AsOfJoin(join) if join.bounds.len() == 2)
+        ))?,
+        "{}",
+        plan.display_indent()
+    );
+    datafusion::assert_batches_eq!(
+        [
+            "+----+----+",
+            "| id | ts |",
+            "+----+----+",
+            "| 1  | 7  |",
+            "| 2  | 9  |",
+            "| 3  |    |",
+            "| 4  |    |",
+            "+----+----+"
+        ],
+        &frame.collect().await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn lateral_asof_reuses_projected_limits() -> DFResult<()> {
+    let ctx = enabled();
+    let sql = "SELECT l.id, r.ts FROM (VALUES
+                 (1,10,4,4), (2,10,6,4), (3,10,6,NULL)
+               ) l(id,ts,cap,units)
+               ASOF JOIN LATERAL (
+                 SELECT i.ts FROM (VALUES (7,1),(9,3)) i(ts,v)
+                 WHERE i.v * 2 <= l.cap + 1 AND l.units * 2 > i.v * 2
+                   AND i.v * 2 <= l.units * 2
+               ) r MATCH_CONDITION (l.ts >= r.ts) ORDER BY l.id";
+    let frame = ctx.sql(sql).await?;
+    let plan = frame.clone().into_optimized_plan()?;
+    plan.apply(|node| {
+        if let LogicalPlan::AsOfJoin(join) = node {
+            let [a, b, c] = join.bounds.as_ref() else {
+                panic!("{}", plan.display_indent())
+            };
+            assert_ne!(a.left, b.left);
+            assert_eq!(b.left, c.left, "{}", plan.display_indent());
+            assert_eq!(a.right, b.right);
+            assert_eq!(b.right, c.right);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    datafusion::assert_batches_eq!(
+        [
+            "+----+----+",
+            "| id | ts |",
+            "+----+----+",
+            "| 1  | 7  |",
+            "| 2  | 9  |",
+            "| 3  |    |",
+            "+----+----+"
+        ],
+        &frame.collect().await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn lateral_asof_keeps_distinct_slots_with_the_same_name_in_the_domain()
+-> DFResult<()> {
+    let ctx = enabled();
+    let frame = ctx.sql(
+        "SELECT r.ts FROM (VALUES (10, 3, 5)) l(ts,a,b)
+         ASOF JOIN LATERAL (
+           SELECT s.ts FROM (
+             SELECT i.ts, i.other AS v FROM (VALUES (7,1,4), (8,4,1), (9,1,6)) i(ts,v,other)
+             WHERE i.v < l.a
+           ) s WHERE s.v < l.b
+         ) r MATCH_CONDITION (l.ts >= r.ts)"
+    ).await?;
+    let plan = frame.clone().into_optimized_plan()?;
+    assert!(
+        plan.exists(|node| Ok(matches!(node, LogicalPlan::MaterializedCte(_))))?,
+        "{}",
+        plan.display_indent()
+    );
+    datafusion::assert_batches_eq!(
+        ["+----+", "| ts |", "+----+", "| 7  |", "+----+"],
+        &frame.collect().await?
+    );
     Ok(())
 }

@@ -1318,7 +1318,9 @@ pub trait PhysicalPlanNodeExt: Sized {
             PhysicalPlanType::SortMergeJoin(_) => {
                 SortMergeJoinExec::try_from_proto(self.node(), &decode_ctx)
             }
-            PhysicalPlanType::AsOfJoin(_) | PhysicalPlanType::AsOfJoinWithBound(_) => {
+            PhysicalPlanType::AsOfJoin(_)
+            | PhysicalPlanType::AsOfJoinWithBound(_)
+            | PhysicalPlanType::AsOfJoinWithBounds(_) => {
                 AsOfJoinExec::try_from_proto(self.node(), &decode_ctx)
             }
             PhysicalPlanType::AsyncFunc(_) => {
