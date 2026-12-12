@@ -961,6 +961,34 @@ without including an input sort.
 ./bench.sh run asof_join
 ```
 
+### Lateral ASOF joins
+
+Each request asks for the latest observation at or before its timestamp
+whose value falls within the request's bounds. The `lateral` subgroup sets
+`datafusion.optimizer.enable_top_down_decorrelation = true` for each case.
+It builds 65,536 requests and 16,384 observations in memory before timing.
+Run it from `benchmarks/` without generating Parquet files.
+
+```bash
+cargo run --release --bin benchmark_runner -- asof_join --subgroup lateral --result-mode validate
+```
+
+- **Q12** uses one upper bound per key across 256 keys.
+- **Q13** pairs each key with all 256 upper bounds. Restricting candidates
+  to observed key and bound pairs cannot eliminate any pairs here.
+- **Q14** uses the same bounds as Q12 without an equality key.
+- **Q15** repeats each request twice and accepts values in `[k - 8, k)`
+  within key `k`.
+- **Q16** skews Q12's requests toward key 11. It gets 57,376 requests
+  while each of the other 255 keys gets 32.
+
+Validation checks the request count, match count, and sums of the matched
+timestamps and values. To see how many rows enter the join, add `--debug`
+and read `output_rows` on the second child of `AsOfJoinExec` in the physical
+plan with metrics. The runner rounds large counts. In Q12, pairing each
+observation with every distinct upper bound it satisfies sends 2,088,960
+rows (`2.09 M`) into the join. The final aggregate returns one row.
+
 ## Nested Loop Join
 
 This benchmark focuses on the performance of queries with nested loop joins, minimizing other overheads such as scanning data sources or evaluating predicates.
