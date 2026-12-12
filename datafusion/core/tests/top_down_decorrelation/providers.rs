@@ -701,6 +701,59 @@ async fn lateral_asof_reads_parquet_on_either_side() -> DFResult<()> {
 
 #[cfg(feature = "parquet")]
 #[tokio::test]
+async fn lateral_asof_compares_parquet_views_and_booleans() -> DFResult<()> {
+    use datafusion::logical_expr::LogicalPlan;
+
+    let ctx = enabled()?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("readings.parquet");
+    ctx.sql(&format!(
+        "COPY (SELECT ts, tag, code, active FROM (VALUES
+           (7, 'shared prefix a', X'00FF', false),
+           (9, 'shared prefix b', X'FF00', true)
+         ) i(ts, tag, code, active)) TO '{}' STORED AS PARQUET",
+        path.display()
+    ))
+    .await?
+    .collect()
+    .await?;
+    ctx.register_parquet("readings", path.to_str().unwrap(), Default::default())
+        .await?;
+    let table = ctx.table("readings").await?;
+    for (name, ty) in [
+        ("tag", DataType::Utf8View),
+        ("code", DataType::BinaryView),
+        ("active", DataType::Boolean),
+    ] {
+        assert_eq!(
+            table
+                .schema()
+                .field_with_unqualified_name(name)?
+                .data_type(),
+            &ty
+        );
+        let frame = ctx
+            .sql(&format!(
+                "SELECT r.ts FROM readings l
+             ASOF JOIN LATERAL (SELECT i.ts FROM readings i WHERE l.{name} > i.{name}) r
+             MATCH_CONDITION (l.ts >= r.ts) WHERE l.ts = 9"
+            ))
+            .await?;
+        let plan = frame.clone().into_optimized_plan()?;
+        assert!(
+            plan.exists(|node| Ok(
+                matches!(node, LogicalPlan::AsOfJoin(join) if join.bound.is_some())
+            ))?,
+            "{name}: {}",
+            plan.display_indent()
+        );
+        assert_eq!(first_column(&frame.collect().await?)?, [7]);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "parquet")]
+#[tokio::test]
 async fn lateral_asof_validates_a_decimal_parquet_bound() -> DFResult<()> {
     use datafusion::common::tree_node::Transformed;
     use datafusion::logical_expr::{LogicalPlan, col, lit};

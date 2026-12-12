@@ -488,14 +488,14 @@ async fn lateral_asof_reads_each_observation_once_for_256_limits() -> DFResult<(
 }
 
 #[tokio::test]
-async fn lateral_asof_keeps_non_column_and_unsupported_bounds_in_the_domain()
+async fn lateral_asof_keeps_computed_and_disjunctive_filters_in_the_domain()
 -> DFResult<()> {
     let ctx = enabled();
-    for predicate in ["i.v + 1 < l.hi", "i.s < l.tag", "i.v < l.hi OR i.v = 1"] {
+    for predicate in ["i.v + 1 < l.hi", "i.v < l.hi OR i.v = 1"] {
         let sql = format!(
-            "SELECT l.id, r.ts FROM (VALUES (1, 10, 3, 'b'), (2, 10, 5, 'd')) l(id, ts, hi, tag)
+            "SELECT l.id, r.ts FROM (VALUES (1, 10, 3), (2, 10, 5)) l(id, ts, hi)
              ASOF JOIN LATERAL (
-               SELECT i.ts FROM (VALUES (7, 1, 'a'), (9, 3, 'c')) i(ts, v, s)
+               SELECT i.ts FROM (VALUES (7, 1), (9, 3)) i(ts, v)
                WHERE {predicate}
              ) r MATCH_CONDITION (l.ts >= r.ts)"
         );
@@ -518,6 +518,75 @@ async fn lateral_asof_keeps_non_column_and_unsupported_bounds_in_the_domain()
             ],
             &frame.collect().await?
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn lateral_asof_matches_sql_order_for_bytes_and_booleans() -> DFResult<()> {
+    use datafusion::common::test_util::batches_to_string;
+
+    let ctx = enabled();
+    for ty in [
+        "Utf8",
+        "LargeUtf8",
+        "Utf8View",
+        "Binary",
+        "LargeBinary",
+        "BinaryView",
+        "FixedSizeBinary(2)",
+        "Boolean",
+    ] {
+        let source = match ty {
+            "Boolean" => "s > 'b'",
+            "FixedSizeBinary(2)" => "code",
+            _ => "s",
+        };
+        ctx.sql(&format!(
+            "CREATE OR REPLACE TABLE readings AS
+             SELECT ts, arrow_cast({source}, '{ty}') AS tag FROM (VALUES
+               (1, '', X'0000'), (2, 'a', X'0080'), (3, 'b', X'00FF'),
+               (4, 'é shared prefix a', X'FF00'), (5, 'é shared prefix b', X'FF01'),
+               (6, 'é shared prefix a', X'FF00'), (7, NULL, NULL)
+             ) i(ts,s,code)"
+        ))
+        .await?;
+        let table = ctx.table("readings").await?;
+        assert_eq!(table.schema().field(1).data_type().to_string(), ty);
+        for op in ["<", "<=", ">", ">="] {
+            let frame = ctx
+                .sql(&format!(
+                    "SELECT l.ts AS id, r.ts FROM readings l
+                     ASOF JOIN LATERAL (
+                       SELECT i.ts FROM readings i WHERE i.tag {op} l.tag
+                     ) r MATCH_CONDITION (l.ts >= r.ts) ORDER BY id"
+                ))
+                .await?;
+            let plan = frame.clone().into_optimized_plan()?;
+            assert_eq!(plan.schema(), frame.logical_plan().schema());
+            assert!(
+                plan.exists(|node| Ok(
+                    matches!(node, LogicalPlan::AsOfJoin(join) if join.bound.is_some())
+                ))?,
+                "{ty} {op}: {}",
+                plan.display_indent()
+            );
+            let expected = ctx
+                .sql(&format!(
+                    "SELECT l.ts AS id, max(i.ts) AS ts FROM readings l
+                     LEFT JOIN readings i ON l.ts >= i.ts AND i.tag {op} l.tag
+                     GROUP BY l.ts ORDER BY id"
+                ))
+                .await?
+                .collect()
+                .await?;
+            let actual = frame.collect().await?;
+            assert_eq!(
+                batches_to_string(&actual),
+                batches_to_string(&expected),
+                "{ty} {op}"
+            );
+        }
     }
     Ok(())
 }

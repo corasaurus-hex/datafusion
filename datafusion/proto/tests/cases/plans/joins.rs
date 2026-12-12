@@ -219,6 +219,16 @@ fn asof_reader_checks_bound_metadata_against_both_children() -> Result<()> {
     let price = DataType::Decimal128(22, 4);
     read(price.clone(), price.clone())?;
     assert!(read(price, DataType::Decimal128(22, 3)).is_err());
+    for ty in [
+        DataType::Utf8View,
+        DataType::LargeBinary,
+        DataType::FixedSizeBinary(8),
+        DataType::Boolean,
+    ] {
+        read(ty.clone(), ty)?;
+    }
+    assert!(read(DataType::Utf8View, DataType::BinaryView).is_err());
+    assert!(read(DataType::FixedSizeBinary(1), DataType::FixedSizeBinary(2)).is_err());
     Ok(())
 }
 

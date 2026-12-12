@@ -562,7 +562,15 @@ impl ExecutionPlan for AsOfJoinExec {
                     .iter()
                     .any(|column| column.side == JoinSide::Right)
             })
-            .map(|expr| BoundSearch::new(expr, &context, partition, &self.metrics));
+            .map(|expr| {
+                BoundSearch::new(
+                    expr,
+                    &right.schema(),
+                    &context,
+                    partition,
+                    &self.metrics,
+                )
+            });
         let batch_size = context.session_config().batch_size();
         let stream = stream::once(async move {
             let mut left = InputCursor::new(left_stream, left_keys, left_match);
@@ -951,12 +959,102 @@ struct Candidate {
     key_batch_id: usize,
 }
 
-/// References the shared right input without retaining evaluated arrays from
-/// each batch. All signed and unsigned 64-bit values fit in an i128.
+#[derive(Clone, Copy)]
 struct BoundCandidate {
-    value: i128,
     batch_index: usize,
     row: usize,
+}
+
+impl BoundCandidate {
+    fn compare_bytes(
+        self,
+        batches: &[RecordBatch],
+        column: usize,
+        other: &dyn Array,
+        row: usize,
+    ) -> Ordering {
+        use arrow::compute::kernels::cmp::compare_byte_view;
+
+        let array = batches[self.batch_index].column(column);
+        match array.data_type() {
+            DataType::Utf8 => array
+                .as_string::<i32>()
+                .value(self.row)
+                .cmp(other.as_string::<i32>().value(row)),
+            DataType::LargeUtf8 => array
+                .as_string::<i64>()
+                .value(self.row)
+                .cmp(other.as_string::<i64>().value(row)),
+            DataType::Binary => array
+                .as_binary::<i32>()
+                .value(self.row)
+                .cmp(other.as_binary::<i32>().value(row)),
+            DataType::LargeBinary => array
+                .as_binary::<i64>()
+                .value(self.row)
+                .cmp(other.as_binary::<i64>().value(row)),
+            DataType::FixedSizeBinary(_) => array
+                .as_fixed_size_binary()
+                .value(self.row)
+                .cmp(other.as_fixed_size_binary().value(row)),
+            DataType::Utf8View => compare_byte_view(
+                array.as_string_view(),
+                self.row,
+                other.as_string_view(),
+                row,
+            ),
+            DataType::BinaryView => compare_byte_view(
+                array.as_binary_view(),
+                self.row,
+                other.as_binary_view(),
+                row,
+            ),
+            ty => unreachable!("expected a byte column, found {ty}"),
+        }
+    }
+}
+
+// The broadcast input owns the byte buffers even after the cursor advances.
+// A partition only needs to reserve space for the row positions.
+enum BoundCandidates {
+    Exact(CandidateList<(i128, BoundCandidate)>),
+    Bytes(CandidateList<BoundCandidate>),
+}
+
+struct CandidateList<T> {
+    rows: Vec<T>,
+    reservation: MemoryReservation,
+    peak_memory: Gauge,
+}
+
+impl<T> CandidateList<T> {
+    fn new(reservation: MemoryReservation, peak_memory: Gauge) -> Self {
+        Self {
+            rows: Vec::new(),
+            reservation,
+            peak_memory,
+        }
+    }
+
+    fn insert(&mut self, row: T, superseded: impl Fn(&T) -> bool) -> Result<()> {
+        while self.rows.last().is_some_and(&superseded) {
+            self.rows.pop();
+        }
+        if self.rows.len() == self.rows.capacity() {
+            let additional = self.rows.capacity().max(4);
+            let bytes = additional * size_of::<T>();
+            self.reservation.try_grow(bytes)?;
+            self.rows.reserve_exact(additional);
+            self.peak_memory.add(bytes);
+        }
+        self.rows.push(row);
+        Ok(())
+    }
+
+    fn nearest(&self, eligible: impl Fn(&T) -> bool) -> Option<&T> {
+        let end = self.rows.partition_point(eligible);
+        self.rows[..end].last()
+    }
 }
 
 /// For `left.limit > right.value`, a newer value of 3 supersedes every older
@@ -970,14 +1068,13 @@ struct BoundSearch {
     left: usize,
     right: usize,
     op: Operator,
-    candidates: Vec<BoundCandidate>,
-    reservation: MemoryReservation,
-    peak_memory: Gauge,
+    candidates: BoundCandidates,
 }
 
 impl BoundSearch {
     fn new(
         expr: &AsOfMatchExpr,
+        schema: &Schema,
         context: &TaskContext,
         partition: usize,
         metrics: &ExecutionPlanMetricsSet,
@@ -987,53 +1084,82 @@ impl BoundSearch {
                 .expect("with_bound requires a column")
                 .index()
         };
+        let right = index(&expr.right);
+        let ty = schema.field(right).data_type();
+        let reservation =
+            MemoryConsumer::new("AsOfJoinCandidates").register(context.memory_pool());
+        let peak = MetricBuilder::new(metrics)
+            .peak_memory_usage("candidate_mem_used", partition);
+        let candidates = if ty.is_string() || ty.is_binary() {
+            BoundCandidates::Bytes(CandidateList::new(reservation, peak))
+        } else {
+            BoundCandidates::Exact(CandidateList::new(reservation, peak))
+        };
         Self {
             left: index(&expr.left),
-            right: index(&expr.right),
+            right,
             op: expr.op,
-            candidates: Vec::new(),
-            reservation: MemoryConsumer::new("AsOfJoinCandidates")
-                .register(context.memory_pool()),
-            peak_memory: MetricBuilder::new(metrics)
-                .peak_memory_usage("candidate_mem_used", partition),
+            candidates,
         }
     }
 
-    fn insert(&mut self, right: &InputCursor) -> Result<()> {
-        let Some(value) = right.bound_value(self.right) else {
+    fn clear(&mut self) {
+        match &mut self.candidates {
+            BoundCandidates::Exact(list) => list.rows.clear(),
+            BoundCandidates::Bytes(list) => list.rows.clear(),
+        }
+    }
+
+    fn insert(&mut self, right: &InputCursor, batches: &[RecordBatch]) -> Result<()> {
+        let Some(array) = right.bound_column(self.right) else {
             return Ok(());
         };
-        let upper_bound = matches!(self.op, Operator::Gt | Operator::GtEq);
-        while self.candidates.last().is_some_and(|older| {
-            if upper_bound {
-                older.value >= value
-            } else {
-                older.value <= value
-            }
-        }) {
-            self.candidates.pop();
-        }
-        if self.candidates.len() == self.candidates.capacity() {
-            let additional = self.candidates.capacity().max(4);
-            let bytes = additional * size_of::<BoundCandidate>();
-            self.reservation.try_grow(bytes)?;
-            self.candidates.reserve_exact(additional);
-            self.peak_memory.add(bytes);
-        }
-        self.candidates.push(BoundCandidate {
-            value,
+        let candidate = BoundCandidate {
             batch_index: right.key_batch_id - 1,
             row: right.row,
-        });
-        Ok(())
+        };
+        let upper_bound = matches!(self.op, Operator::Gt | Operator::GtEq);
+        let superseded = |order: Ordering| {
+            if upper_bound {
+                order.is_ge()
+            } else {
+                order.is_le()
+            }
+        };
+        match &mut self.candidates {
+            BoundCandidates::Exact(list) => {
+                let value = right.exact_bound(array);
+                list.insert((value, candidate), |(older, _)| {
+                    superseded(older.cmp(&value))
+                })
+            }
+            BoundCandidates::Bytes(list) => list.insert(candidate, |older| {
+                superseded(older.compare_bytes(batches, self.right, array, right.row))
+            }),
+        }
     }
 
-    fn nearest(&self, left: &InputCursor) -> Option<&BoundCandidate> {
-        let limit = left.bound_value(self.left)?;
-        let end = self
-            .candidates
-            .partition_point(|row| is_eligible(self.op, row.value.cmp(&limit)));
-        self.candidates[..end].last()
+    fn nearest(
+        &self,
+        left: &InputCursor,
+        batches: &[RecordBatch],
+    ) -> Option<BoundCandidate> {
+        let array = left.bound_column(self.left)?;
+        match &self.candidates {
+            BoundCandidates::Exact(list) => {
+                let limit = left.exact_bound(array);
+                list.nearest(|(v, _)| is_eligible(self.op, v.cmp(&limit)))
+                    .map(|(_, row)| *row)
+            }
+            BoundCandidates::Bytes(list) => list
+                .nearest(|row| {
+                    is_eligible(
+                        self.op,
+                        row.compare_bytes(batches, self.right, array, left.row),
+                    )
+                })
+                .copied(),
+        }
     }
 }
 
@@ -1152,18 +1278,20 @@ impl InputCursor {
             .is_some_and(|validity| validity.is_null(self.row))
     }
 
-    fn bound_value(&self, column: usize) -> Option<i128> {
+    fn bound_column(&self, column: usize) -> Option<&dyn Array> {
         let array = self.batch.as_ref()?.column(column);
-        if array.is_null(self.row) {
-            return None;
-        }
+        array.is_valid(self.row).then_some(array.as_ref())
+    }
+
+    fn exact_bound(&self, array: &dyn Array) -> i128 {
         macro_rules! value {
             ($ty:ty) => {
                 i128::from(array.as_primitive::<$ty>().value(self.row))
             };
         }
-        Some(downcast_integer! {
+        downcast_integer! {
             array.data_type() => (value),
+            DataType::Boolean => i128::from(array.as_boolean().value(self.row)),
             DataType::Duration(TimeUnit::Second) => value!(DurationSecondType),
             DataType::Duration(TimeUnit::Millisecond) => value!(DurationMillisecondType),
             DataType::Duration(TimeUnit::Microsecond) => value!(DurationMicrosecondType),
@@ -1175,7 +1303,7 @@ impl InputCursor {
                 ty => (value),
                 _ => unreachable!("with_bound validated {ty}"),
             },
-        })
+        }
     }
 
     fn batch_row(&self) -> Result<(Arc<RecordBatch>, usize)> {
@@ -1552,7 +1680,7 @@ impl AsOfJoinStream {
                 self.candidate = None;
                 self.candidate_group_comparator = None;
                 if let Some(bound) = &mut self.bound {
-                    bound.candidates.clear();
+                    bound.clear();
                 }
             }
             if null_key {
@@ -1588,7 +1716,7 @@ impl AsOfJoinStream {
                     break;
                 }
                 if let Some(bound) = &mut self.bound {
-                    bound.insert(&self.right)?;
+                    bound.insert(&self.right, &self.right_input.batches)?;
                 }
                 let (batch, row) = self.right.batch_row()?;
                 // A NULL bound value cannot win, but the row still identifies
@@ -1615,7 +1743,8 @@ impl AsOfJoinStream {
             return Ok(());
         }
         if let Some(bound) = &self.bound {
-            if let Some(candidate) = bound.nearest(&self.left) {
+            if let Some(candidate) = bound.nearest(&self.left, &self.right_input.batches)
+            {
                 let index = candidate.batch_index;
                 self.pending_right.push_source(index, candidate.row, || {
                     Arc::new(self.right_input.batches[index].clone())
@@ -1787,7 +1916,8 @@ mod tests {
     use crate::test::TestMemoryExec;
     use crate::test::exec::{BlockingExec, ErrorExec, MockExec};
     use arrow::array::{
-        Date32Array, Float64Array, Int32Array, Int64Array, StringArray, UInt64Array,
+        BinaryViewArray, BooleanArray, Date32Array, Float64Array, Int32Array, Int64Array,
+        StringArray, StringViewArray, UInt64Array,
     };
     use arrow::datatypes::{Field, Int64Type};
     use datafusion_common::ScalarValue;
@@ -2079,6 +2209,14 @@ mod tests {
                 Arc::new(Date32Array::from(vec![0])),
                 Arc::new(Date32Array::from(vec![-1, 1])),
             ),
+            (
+                Arc::new(BooleanArray::from(vec![true])),
+                Arc::new(BooleanArray::from(vec![false, true])),
+            ),
+            (
+                Arc::new(BinaryViewArray::from(vec![b"\x80".as_slice()])),
+                Arc::new(BinaryViewArray::from(vec![b"\0".as_slice(), b"\xff"])),
+            ),
         ] {
             let left = input("limit", limits)?;
             let right = input("v", Arc::clone(&values))?;
@@ -2177,6 +2315,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn asof_view_candidates_across_batches_and_cancellation() -> Result<()> {
+        let tag = |i: usize| format!("{}-{i:03}", "é\0".repeat(1024));
+        let readings = RecordBatch::try_from_iter([
+            (
+                "ts",
+                Arc::new(Int64Array::from_iter_values(0..128)) as ArrayRef,
+            ),
+            (
+                "tag",
+                Arc::new(StringViewArray::from_iter_values((0..128).map(tag))),
+            ),
+        ])?;
+        let requests = RecordBatch::try_from_iter([
+            ("ts", Arc::new(Int64Array::from(vec![128, 129])) as ArrayRef),
+            (
+                "tag",
+                Arc::new(StringViewArray::from_iter_values([tag(2), tag(100)])),
+            ),
+        ])?;
+        let right = vec![
+            readings.slice(0, 64),
+            RecordBatch::new_empty(readings.schema()),
+            readings.slice(64, 64),
+        ];
+        let mut counter = RecordBatchMemoryCounter::new();
+        let build = right
+            .iter()
+            .map(|batch| counter.count_batch(batch))
+            .sum::<usize>();
+        let join = || -> Result<Arc<AsOfJoinExec>> {
+            let column = |name, index| Arc::new(PhysicalColumn::new(name, index));
+            let join = AsOfJoinExec::try_new(
+                TestMemoryExec::try_new_exec(
+                    &[vec![requests.clone()]],
+                    requests.schema(),
+                    None,
+                )?,
+                TestMemoryExec::try_new_exec(
+                    std::slice::from_ref(&right),
+                    readings.schema(),
+                    None,
+                )?,
+                vec![],
+                AsOfMatchExpr::new(column("ts", 0), Operator::GtEq, column("ts", 0)),
+                Some(vec![2]),
+            )?
+            .with_bound(Some(AsOfMatchExpr::new(
+                column("tag", 1),
+                Operator::Gt,
+                column("tag", 1),
+            )))?;
+            Ok(Arc::new(join))
+        };
+        let context = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_batch_size(1)),
+        );
+        let exec = join()?;
+        let mut stream = exec.execute(0, Arc::clone(&context))?;
+        let first = stream.next().await.unwrap()?;
+        assert_eq!(first.column(0).as_primitive::<Int64Type>().value(0), 1);
+        let candidates = exec
+            .metrics()
+            .unwrap()
+            .sum_by_name("candidate_mem_used")
+            .unwrap()
+            .as_usize();
+        assert_eq!(
+            candidates,
+            readings.num_rows() * size_of::<BoundCandidate>()
+        );
+        assert_eq!(context.memory_pool().reserved(), build + candidates);
+        drop(stream);
+        assert_eq!(context.memory_pool().reserved(), build);
+        drop(exec);
+        assert_eq!(context.memory_pool().reserved(), 0);
+        let result = collect(join()?, Arc::clone(&context)).await?;
+        assert_eq!(result[1].column(0).as_primitive::<Int64Type>().value(0), 99);
+        assert_eq!(context.memory_pool().reserved(), 0);
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(build + candidates / 2, 1.0)
+            .build_arc()?;
+        let context = Arc::new(TaskContext::default().with_runtime(runtime));
+        let err = collect(join()?, Arc::clone(&context)).await.unwrap_err();
+        assert!(err.to_string().contains("AsOfJoinCandidates"), "{err}");
+        assert_eq!(context.memory_pool().reserved(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn asof_bound_without_observations() -> Result<()> {
         let exec = price_below_id(vec![1, 4], vec![])?;
         let batches = collect(exec, Arc::new(TaskContext::default())).await?;
@@ -2191,7 +2419,6 @@ mod tests {
         let left = || Arc::new(PhysicalColumn::new("id", 2)) as PhysicalExprRef;
         let right = || Arc::new(PhysicalColumn::new("price", 2)) as PhysicalExprRef;
         for bound in [
-            AsOfMatchExpr::new(key(), Operator::Gt, key()),
             AsOfMatchExpr::new(left(), Operator::Gt, key()),
             AsOfMatchExpr::new(left(), Operator::Gt, left()),
             AsOfMatchExpr::new(left(), Operator::Eq, right()),

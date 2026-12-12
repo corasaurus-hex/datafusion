@@ -998,5 +998,15 @@ DROP TABLE price_caps;
 statement ok
 DROP TABLE quotes;
 
+query II
+SELECT l.id, r.ts FROM (VALUES (1, 10, 'b'), (2, 10, 'd')) l(id, ts, tag)
+ASOF JOIN LATERAL (
+  SELECT i.ts, i.s FROM (VALUES (7, 'a'), (9, 'c')) i(ts, s) WHERE i.s < l.tag
+) r MATCH_CONDITION (l.ts >= r.ts)
+ORDER BY l.id;
+----
+1 7
+2 9
+
 statement ok
 RESET datafusion.optimizer.enable_top_down_decorrelation;

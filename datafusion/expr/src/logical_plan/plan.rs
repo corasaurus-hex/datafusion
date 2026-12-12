@@ -5056,12 +5056,20 @@ impl AsOfJoin {
             return false;
         }
         match *left {
-            DataType::Date32
+            DataType::Boolean
+            | DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+            | DataType::Date32
             | DataType::Date64
             | DataType::Timestamp(_, _)
             | DataType::Time32(TimeUnit::Second | TimeUnit::Millisecond)
             | DataType::Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond)
             | DataType::Duration(_) => true,
+            DataType::FixedSizeBinary(width) => width >= 0,
             DataType::Decimal32(p, s) => {
                 validate_decimal_precision_and_scale::<Decimal32Type>(p, s).is_ok()
             }
@@ -7977,6 +7985,14 @@ mod tests {
             Decimal32(9, 2),
             Decimal64(18, -1),
             Decimal128(38, 12),
+            DataType::Utf8,
+            DataType::LargeUtf8,
+            DataType::Utf8View,
+            DataType::Binary,
+            DataType::LargeBinary,
+            DataType::BinaryView,
+            DataType::FixedSizeBinary(2),
+            DataType::Boolean,
         ] {
             bound(ty.clone(), ty)?;
         }
@@ -7991,6 +8007,11 @@ mod tests {
             (Decimal128(15, 2), Decimal128(15, 3)),
             (Decimal128(39, 2), Decimal128(39, 2)),
             (Decimal256(38, 2), Decimal256(38, 2)),
+            (DataType::Utf8, DataType::Utf8View),
+            (DataType::Binary, DataType::Utf8),
+            (DataType::FixedSizeBinary(1), DataType::FixedSizeBinary(2)),
+            (DataType::FixedSizeBinary(-1), DataType::FixedSizeBinary(-1)),
+            (DataType::Float64, DataType::Float64),
         ] {
             assert!(
                 bound(left.clone(), right.clone()).is_err(),

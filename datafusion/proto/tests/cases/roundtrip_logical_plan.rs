@@ -4285,7 +4285,7 @@ async fn roundtrip_optimized_lateral_asof() -> Result<()> {
     let mut config = SessionConfig::new();
     config.options_mut().optimizer.enable_top_down_decorrelation = true;
     let ctx = SessionContext::new_with_config(config);
-    for ty in ["BIGINT", "TIMESTAMP(0)", "DECIMAL(30, 3)"] {
+    for ty in ["BIGINT", "TIMESTAMP(0)", "DECIMAL(30, 3)", "VARCHAR"] {
         let sql = format!(
             "SELECT l.id, r.ts
              FROM (VALUES (1, 10, CAST(2 AS {ty})), (2, 10, CAST(4 AS {ty}))) l(id, ts, upper_v)

@@ -476,11 +476,26 @@ parameters. You can use the following types.
   nanoseconds.
 - `Decimal32`, `Decimal64` and `Decimal128` with matching precision and scale.
   The search compares the stored coefficients without rounding.
+- `Utf8`, `LargeUtf8` and `Utf8View` in UTF-8 byte order.
+- `Binary`, `LargeBinary`, `BinaryView` and `FixedSizeBinary` in lexicographic
+  byte order. Fixed-size columns must have the same width.
+- `Boolean`, with `false` before `true`.
 
-For example, `MATCH_CONDITION (l.ts >= r.ts)` can order readings by
+For example, if the observations at times `7` and `9` have tags `'a'` and
+`'c'`, a request with `WHERE i.tag < l.tag` and limit `'b'` matches time `7`.
+Each candidate stores the batch and row where the tag appears. The memory
+pool accounts for the shared right buffers once and for each partition's
+candidate list separately.
+
+`MATCH_CONDITION (l.ts >= r.ts)` can order readings by
 timestamp while `WHERE i.price < l.budget` tests a decimal price. The
 timestamp comparison says nothing about the two price columns. If their
 scales differ, the direct search cannot use them as a bound.
+
+The same rule applies to encodings. A Parquet scan can produce `Utf8View`
+even if the original table used `Utf8`. Use `arrow_typeof` to check both
+columns. The direct search also excludes floating-point bounds, which
+need special handling for signed zero and NaN.
 
 You can replace either or both `VALUES` inputs above with in-memory tables
 or Parquet tables. The direct search can read each table once, including
