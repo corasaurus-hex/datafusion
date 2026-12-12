@@ -81,11 +81,11 @@ use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::utils::memory::RecordBatchMemoryCounter;
 use datafusion_common::{
     ColumnStatistics, JoinSide, JoinType, NullEquality, Result, Statistics,
-    assert_eq_or_internal_err, internal_err, plan_err, project_schema,
+    assert_eq_or_internal_err, internal_err, not_impl_err, plan_err, project_schema,
 };
 use datafusion_execution::TaskContext;
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
-use datafusion_expr::{AsOfJoin, Operator};
+use datafusion_expr::{AsOfBoundShape, Operator};
 use datafusion_physical_expr::PhysicalSortExpr;
 use datafusion_physical_expr::expressions::Column as PhysicalColumn;
 use datafusion_physical_expr::projection::{ProjectionMapping, ProjectionRef};
@@ -142,6 +142,7 @@ pub struct AsOfJoinExec {
     on: JoinOn,
     match_condition: AsOfMatchExpr,
     bounds: Arc<[AsOfMatchExpr]>,
+    bound_plan: Option<Arc<BoundPlan>>,
     /// Unprojected left-join schema used to interpret `projection`.
     join_schema: SchemaRef,
     /// Information of index and left/right placement of columns.
@@ -238,6 +239,7 @@ impl AsOfJoinExec {
             on,
             match_condition,
             bounds: Arc::from([]),
+            bound_plan: None,
             join_schema,
             column_indices,
             projection,
@@ -251,7 +253,7 @@ impl AsOfJoinExec {
 
     /// Restricts eligible rows with `left.limit op right.value` without changing
     /// the required sort order. Both columns must satisfy
-    /// [`AsOfJoin::supports_bound`]. A NULL operand never matches.
+    /// [`datafusion_expr::AsOfJoin::supports_bound`]. A NULL operand never matches.
     ///
     /// # Public Only for Internal Use:
     ///
@@ -274,32 +276,36 @@ impl AsOfJoinExec {
     pub fn with_bounds(mut self, bounds: Arc<[AsOfMatchExpr]>) -> Result<Self> {
         let left = self.left.schema();
         let right = self.right.schema();
-        let mut search = None;
-        for expr in bounds.iter() {
-            validate_operator(expr.op)?;
-            let (Some(_), Some(column)) = (
+        let mut limits = Vec::with_capacity(bounds.len());
+        let resolved = bounds.iter().map(|expr| {
+            let (Some(limit), Some(value)) = (
                 expr.left.downcast_ref::<PhysicalColumn>(),
                 expr.right.downcast_ref::<PhysicalColumn>(),
             ) else {
                 return plan_err!("AsOfJoinExec bound operands must be columns");
             };
-            let upper = matches!(expr.op, Operator::Gt | Operator::GtEq);
-            let key = (column.index(), upper);
-            if *search.get_or_insert(key) != key {
-                return plan_err!(
-                    "AsOfJoinExec bounds require one right column and one direction"
-                );
-            }
             validate_expr_side(&expr.left, &left, "left bound")?;
             validate_expr_side(&expr.right, &right, "right bound")?;
-            let left_type = expr.left.data_type(&left)?;
-            let right_type = expr.right.data_type(&right)?;
-            if !AsOfJoin::supports_bound(&left_type, &right_type) {
-                return plan_err!(
-                    "AsOfJoinExec bound requires identical supported column types, found {left_type} and {right_type}"
-                );
+            limits.push((limit.index(), expr.op));
+            Ok((limit.index(), expr.op, value.index()))
+        });
+        let shape = AsOfBoundShape::classify(&left, &right, resolved)?;
+        self.bound_plan = match shape {
+            AsOfBoundShape::Ordinary => None,
+            AsOfBoundShape::Upper(right) | AsOfBoundShape::Lower(right) => {
+                Some(Arc::new(BoundPlan {
+                    right,
+                    upper: matches!(shape, AsOfBoundShape::Upper(_)),
+                    limits,
+                }))
             }
-        }
+            AsOfBoundShape::Interval(_) => {
+                return not_impl_err!("AsOfJoinExec does not support interval bounds");
+            }
+            AsOfBoundShape::MultipleColumns => {
+                return plan_err!("AsOfJoinExec bounds require one right column");
+            }
+        };
         self.bounds = bounds;
         Ok(self)
     }
@@ -513,6 +519,7 @@ impl ExecutionPlan for AsOfJoinExec {
                 on: self.on.clone(),
                 match_condition: self.match_condition.clone(),
                 bounds: Arc::clone(&self.bounds),
+                bound_plan: self.bound_plan.clone(),
                 join_schema: Arc::clone(&self.join_schema),
                 column_indices: self.column_indices.clone(),
                 projection: self.projection.clone(),
@@ -584,19 +591,23 @@ impl ExecutionPlan for AsOfJoinExec {
                 .collect(),
             None => self.column_indices.clone(),
         };
-        let bound = (!self.bounds.is_empty()
-            && column_indices
-                .iter()
-                .any(|column| column.side == JoinSide::Right))
-        .then(|| {
-            BoundSearch::new(
-                &self.bounds,
-                &right.schema(),
-                &context,
-                partition,
-                &self.metrics,
-            )
-        });
+        let bound = self
+            .bound_plan
+            .as_ref()
+            .filter(|_| {
+                column_indices
+                    .iter()
+                    .any(|column| column.side == JoinSide::Right)
+            })
+            .map(|plan| {
+                BoundSearch::new(
+                    Arc::clone(plan),
+                    &right.schema(),
+                    &context,
+                    partition,
+                    &self.metrics,
+                )
+            });
         let batch_size = context.session_config().batch_size();
         let stream = stream::once(async move {
             let mut left = InputCursor::new(left_stream, left_keys, left_match);
@@ -711,6 +722,7 @@ impl ExecutionPlan for AsOfJoinExec {
             on,
             match_condition,
             bounds,
+            bound_plan: _,
             projection,
             // derived from the children's schemas by `try_new` on decode
             join_schema: _,
@@ -1121,6 +1133,14 @@ impl<T> CandidateList<T> {
     }
 }
 
+/// All partitions use the same resolved endpoints. Only candidate rows vary.
+#[derive(Debug)]
+struct BoundPlan {
+    limits: Vec<(usize, Operator)>,
+    right: usize,
+    upper: bool,
+}
+
 /// For `left.limit > right.value`, a newer value of 3 supersedes every older
 /// value >= 3. Any request that accepts the older row also accepts the newer
 /// one. The surviving values increase strictly in scan order, so the last
@@ -1129,26 +1149,19 @@ impl<T> CandidateList<T> {
 /// Each row enters and leaves at most once. A partition reserves enough space
 /// for the largest list it has seen, which can be an entire equality group.
 struct BoundSearch {
-    limits: Box<[(usize, Operator)]>,
-    right: usize,
+    plan: Arc<BoundPlan>,
     candidates: BoundCandidates,
 }
 
 impl BoundSearch {
     fn new(
-        bounds: &[AsOfMatchExpr],
+        plan: Arc<BoundPlan>,
         schema: &Schema,
         context: &TaskContext,
         partition: usize,
         metrics: &ExecutionPlanMetricsSet,
     ) -> Self {
-        let index = |expr: &PhysicalExprRef| {
-            expr.downcast_ref::<PhysicalColumn>()
-                .expect("with_bound requires a column")
-                .index()
-        };
-        let right = index(&bounds[0].right);
-        let ty = schema.field(right).data_type();
+        let ty = schema.field(plan.right).data_type();
         let reservation =
             MemoryConsumer::new("AsOfJoinCandidates").register(context.memory_pool());
         let peak = MetricBuilder::new(metrics)
@@ -1158,11 +1171,7 @@ impl BoundSearch {
         } else {
             BoundCandidates::Exact(CandidateList::new(reservation, peak))
         };
-        Self {
-            limits: bounds.iter().map(|b| (index(&b.left), b.op)).collect(),
-            right,
-            candidates,
-        }
+        Self { plan, candidates }
     }
 
     fn clear(&mut self) {
@@ -1173,16 +1182,15 @@ impl BoundSearch {
     }
 
     fn insert(&mut self, right: &InputCursor, batches: &[RecordBatch]) -> Result<()> {
-        let Some(array) = right.bound_column(self.right) else {
+        let Some(array) = right.bound_column(self.plan.right) else {
             return Ok(());
         };
         let candidate = BoundCandidate {
             batch_index: right.key_batch_id - 1,
             row: right.row,
         };
-        let upper_bound = matches!(self.limits[0].1, Operator::Gt | Operator::GtEq);
         let superseded = |order: Ordering| {
-            if upper_bound {
+            if self.plan.upper {
                 order.is_ge()
             } else {
                 order.is_le()
@@ -1196,7 +1204,12 @@ impl BoundSearch {
                 })
             }
             BoundCandidates::Bytes(list) => list.insert(candidate, |older| {
-                superseded(older.compare_bytes(batches, self.right, array, right.row))
+                superseded(older.compare_bytes(
+                    batches,
+                    self.plan.right,
+                    array,
+                    right.row,
+                ))
             }),
         }
     }
@@ -1206,9 +1219,9 @@ impl BoundSearch {
         value: impl Fn(usize) -> Option<T>,
         compare: impl Fn(&T, &T) -> Ordering,
     ) -> Option<(T, Operator)> {
-        let (column, mut op) = self.limits[0];
+        let (&(column, mut op), rest) = self.plan.limits.split_first()?;
         let mut limit = value(column)?;
-        for &(column, next_op) in &self.limits[1..] {
+        for &(column, next_op) in rest {
             let next = value(column)?;
             // The current endpoint fails the new test exactly when the new
             // limit is tighter or the values tie and the new test is strict.
@@ -1242,7 +1255,7 @@ impl BoundSearch {
                 list.nearest(|row| {
                     is_eligible(
                         op,
-                        row.compare_bytes(batches, self.right, array, left.row),
+                        row.compare_bytes(batches, self.plan.right, array, left.row),
                     )
                 })
                 .copied()
@@ -2008,8 +2021,8 @@ mod tests {
         StringArray, StringViewArray, UInt64Array,
     };
     use arrow::datatypes::{Field, Int64Type};
-    use datafusion_common::ScalarValue;
     use datafusion_common::test_util::batches_to_sort_string;
+    use datafusion_common::{DataFusionError, ScalarValue};
     use datafusion_execution::config::SessionConfig;
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
     use datafusion_expr::ColumnarValue;
@@ -2507,6 +2520,36 @@ mod tests {
         let exec = price_below_id(vec![1, 4], vec![])?;
         let batches = collect(exec, Arc::new(TaskContext::default())).await?;
         assert_eq!(batches[0].column(0).null_count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn asof_validates_the_entire_interval_before_selecting_a_search() -> Result<()> {
+        let base = test_exec()?;
+        let bound = |op| {
+            AsOfMatchExpr::new(
+                Arc::new(PhysicalColumn::new("id", 2)),
+                op,
+                Arc::new(PhysicalColumn::new("price", 2)),
+            )
+        };
+        for (a, b) in [
+            (Operator::LtEq, Operator::Gt),
+            (Operator::Gt, Operator::LtEq),
+        ] {
+            let check = |last| {
+                base.with_projection(None)?.with_bounds(Arc::from([
+                    bound(a),
+                    bound(b),
+                    bound(last),
+                ]))
+            };
+            assert!(matches!(check(Operator::Eq), Err(DataFusionError::Plan(_))));
+            assert!(matches!(
+                check(a),
+                Err(DataFusionError::NotImplemented(message)) if message.contains("interval")
+            ));
+        }
         Ok(())
     }
 

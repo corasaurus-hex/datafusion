@@ -3,7 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use super::*;
-use datafusion_expr::{AsOfMatch, TableScan, when};
+use datafusion_expr::{AsOfBoundShape, AsOfMatch, TableScan, when};
 use indexmap::IndexSet;
 
 pub(super) enum AsOfInput {
@@ -485,15 +485,6 @@ impl Frontier<'_> {
             plan: Arc::clone(&left.plan),
             output: left.output.clone(),
         };
-        let upper = |op| matches!(op, Operator::Gt | Operator::GtEq);
-        if let Some(first) = bounds.first()
-            && bounds
-                .iter()
-                .skip(1)
-                .any(|b| b.right != first.right || upper(b.op) != upper(first.op))
-        {
-            return Ok(None);
-        }
         let mut condition = *join.match_condition.clone();
         let mut guarded_time = None;
         if let Some(guard) = guard {
@@ -541,14 +532,20 @@ impl Frontier<'_> {
             .into_iter()
             .map(|b| AsOfMatch::new(b.left, b.op, b.right))
             .collect();
-        let result = AsOfJoin::try_new(
+        let mut result = AsOfJoin::try_new(
             Arc::clone(&left.plan),
             Arc::clone(&right.plan),
             on,
             condition,
             join.join_constraint,
-        )?
-        .with_bounds(bounds)?;
+        )?;
+        result.bounds = bounds;
+        if matches!(
+            result.bound_shape()?,
+            AsOfBoundShape::MultipleColumns | AsOfBoundShape::Interval(_)
+        ) {
+            return Ok(None);
+        }
         self.join_output(
             original,
             JoinType::Left,

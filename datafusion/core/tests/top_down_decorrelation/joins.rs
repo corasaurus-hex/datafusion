@@ -738,6 +738,7 @@ async fn lateral_asof_keeps_mixed_and_disjunctive_filters_in_the_domain() -> DFR
         "i.v < l.hi OR i.v = 1",
         "i.v < l.hi AND i.ts <= l.ts",
         "i.v < l.hi AND i.v >= l.lo",
+        "l.lo <= i.v AND l.hi > i.v",
     ] {
         let sql = format!(
             "SELECT l.id, r.ts FROM (VALUES (1, 10, 3, 1), (2, 10, 5, 2)) l(id, ts, hi, lo)

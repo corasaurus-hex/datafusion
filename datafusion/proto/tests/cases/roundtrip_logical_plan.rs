@@ -4313,6 +4313,73 @@ async fn roundtrip_asof_join() -> Result<()> {
 }
 
 #[tokio::test]
+async fn roundtrip_lateral_asof_interval() -> Result<()> {
+    use Operator::{Gt, GtEq, Lt, LtEq};
+    use datafusion_common::tree_node::{Transformed, TreeNode};
+    use datafusion_expr::AsOfBoundShape;
+
+    let mut config = SessionConfig::new();
+    config.options_mut().optimizer.enable_top_down_decorrelation = true;
+    let ctx = SessionContext::new_with_config(config);
+    for (predicate, ops) in [
+        ("i.v <= l.a AND l.b > i.v", [GtEq, Gt]),
+        ("l.b > i.v AND i.v <= l.a", [Gt, GtEq]),
+        ("i.v >= l.a AND l.b < i.v", [LtEq, Lt]),
+        ("l.b < i.v AND i.v >= l.a", [Lt, LtEq]),
+    ] {
+        let sql = format!(
+            "SELECT l.id, r.ts FROM (VALUES (1,10,2,2), (2,10,3,NULL)) l(id,ts,a,b)
+             ASOF JOIN LATERAL (
+               SELECT i.ts FROM (VALUES (7,1),(8,3),(9,2)) i(ts,v)
+               WHERE {predicate}
+             ) r MATCH_CONDITION (l.ts >= r.ts)"
+        );
+        let plan = ctx.sql(&sql).await?.into_optimized_plan()?;
+        let interval = plan.transform_up(|node| {
+            let LogicalPlan::AsOfJoin(join) = node else {
+                return Ok(Transformed::no(node));
+            };
+            let [a, b] = join.bounds.as_ref() else {
+                panic!("expected both limits for {predicate}");
+            };
+            assert_eq!([a.op, b.op], ops);
+            assert_ne!(a.left, b.left);
+            assert_eq!(a.right, b.right);
+            let slot = match join.bound_shape()? {
+                AsOfBoundShape::Upper(slot) if ops[0] == Gt || ops[0] == GtEq => slot,
+                AsOfBoundShape::Lower(slot) if ops[0] == Lt || ops[0] == LtEq => slot,
+                other => panic!("{predicate}: {other:?}"),
+            };
+            // SQL still uses a domain for an interval. Reverse one comparison
+            // on the decorrelated plan to exercise its native representation.
+            let mut bounds = join.bounds.to_vec();
+            bounds[1].op = b.op.swap().unwrap();
+            let join = join.with_bounds(bounds.into())?;
+            assert_eq!(join.bound_shape()?, AsOfBoundShape::Interval(slot));
+            Ok(Transformed::yes(LogicalPlan::AsOfJoin(join)))
+        })?;
+        assert!(interval.transformed);
+        let plan = interval.data;
+        let bytes = logical_plan_to_bytes(&plan)?;
+        let decoded = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+        assert_eq!(decoded, plan);
+        #[cfg(feature = "json")]
+        {
+            use datafusion_proto::bytes::{logical_plan_from_json, logical_plan_to_json};
+            let json = logical_plan_to_json(&plan)?;
+            assert_eq!(logical_plan_from_json(&json, &ctx.task_ctx())?, plan);
+        }
+        let err = ctx
+            .state()
+            .create_physical_plan(&decoded)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("interval bounds"), "{err}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn roundtrip_optimized_lateral_asof() -> Result<()> {
     use datafusion::physical_plan::collect;
     use datafusion_proto::bytes::{physical_plan_from_bytes, physical_plan_to_bytes};

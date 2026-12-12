@@ -28,8 +28,23 @@ before choosing a row.
 The logical and physical `try_new` constructors still create ordinary
 joins. The internal `with_bound` methods replace the slice with zero or
 one comparison. Use `AsOfJoin::with_bounds` or `AsOfJoinExec::with_bounds`
-to replace it with several upper or several lower limits on one right
-column. Clones share the immutable slice.
+for several comparisons. Clones share the immutable slice.
+
+Both builders resolve each comparison against its inputs.
+`AsOfBoundShape::classify` checks the operators and exact column types
+and identifies the right column by position. The builders reject bounds
+on different right columns. `AsOfJoin::bound_shape` distinguishes upper
+limits, lower limits and two-sided intervals on one column. These helpers
+are internal to DataFusion.
+
+A logical plan can carry an interval through a native round trip.
+`AsOfJoinExec::with_bounds` rejects intervals because the direct search
+can discard a row that satisfies both endpoints. For example, a newer
+value of 2 can replace an older 3 under an upper limit of 5, but only 3
+qualifies for `3 <= value AND value < 5`. For a correlated interval, the
+SQL optimizer still needs a valid rewrite over distinct request values.
+The [supported direct comparison types](../../user-guide/sql/select.md#asof-join-lateral)
+are unchanged.
 
 Exhaustive matches on both `LogicalPlanType` and `PhysicalPlanType` must
 handle `AsOfJoinWithBound` and `AsOfJoinWithBounds`. Ordinary joins keep

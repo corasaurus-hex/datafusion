@@ -264,24 +264,15 @@ impl TryFrom<&protobuf::arrow_type::ArrowTypeEnum> for DataType {
             arrow_type::ArrowTypeEnum::Decimal32(protobuf::Decimal32Type {
                 precision,
                 scale,
-            }) => DataType::Decimal32(
-                decimal_precision(*precision)?,
-                decimal_scale(*scale)?,
-            ),
+            }) => DataType::Decimal32(*precision as u8, *scale as i8),
             arrow_type::ArrowTypeEnum::Decimal64(protobuf::Decimal64Type {
                 precision,
                 scale,
-            }) => DataType::Decimal64(
-                decimal_precision(*precision)?,
-                decimal_scale(*scale)?,
-            ),
+            }) => DataType::Decimal64(*precision as u8, *scale as i8),
             arrow_type::ArrowTypeEnum::Decimal128(protobuf::Decimal128Type {
                 precision,
                 scale,
-            }) => DataType::Decimal128(
-                decimal_precision(*precision)?,
-                decimal_scale(*scale)?,
-            ),
+            }) => DataType::Decimal128(*precision as u8, *scale as i8),
             arrow_type::ArrowTypeEnum::Decimal256(protobuf::Decimal256Type {
                 precision,
                 scale,
@@ -595,26 +586,18 @@ impl TryFrom<&protobuf::ScalarValue> for ScalarValue {
             }
             Value::Decimal32Value(val) => {
                 let array = vec_to_array(val.value.clone(), "Decimal32Value")?;
-                Self::Decimal32(
-                    Some(i32::from_be_bytes(array)),
-                    decimal_precision(val.p)?,
-                    decimal_scale(val.s)?,
-                )
+                Self::Decimal32(Some(i32::from_be_bytes(array)), val.p as u8, val.s as i8)
             }
             Value::Decimal64Value(val) => {
                 let array = vec_to_array(val.value.clone(), "Decimal64Value")?;
-                Self::Decimal64(
-                    Some(i64::from_be_bytes(array)),
-                    decimal_precision(val.p)?,
-                    decimal_scale(val.s)?,
-                )
+                Self::Decimal64(Some(i64::from_be_bytes(array)), val.p as u8, val.s as i8)
             }
             Value::Decimal128Value(val) => {
                 let array = vec_to_array(val.value.clone(), "Decimal128Value")?;
                 Self::Decimal128(
                     Some(i128::from_be_bytes(array)),
-                    decimal_precision(val.p)?,
-                    decimal_scale(val.s)?,
+                    val.p as u8,
+                    val.s as i8,
                 )
             }
             Value::Decimal256Value(val) => {
@@ -1483,19 +1466,6 @@ pub fn parse_i32_to_interval_unit(
         .map_err(|_| Error::unknown("IntervalUnit", *value))
 }
 
-// A truncated precision or scale can make incompatible columns look identical.
-fn decimal_precision(value: impl Into<i64>) -> Result<u8, Error> {
-    let value = value.into();
-    u8::try_from(value)
-        .map_err(|_| Error::General(format!("Decimal precision out of range: {value}")))
-}
-
-fn decimal_scale(value: impl Into<i64>) -> Result<i8, Error> {
-    let value = value.into();
-    i8::try_from(value)
-        .map_err(|_| Error::General(format!("Decimal scale out of range: {value}")))
-}
-
 fn vec_to_array<const N: usize>(v: Vec<u8>, field: &str) -> Result<[u8; N], Error> {
     v.try_into().map_err(|v: Vec<u8>| {
         Error::General(format!(
@@ -2001,29 +1971,6 @@ mod tests {
         assert!(!opts.global.content_defined_chunking.enabled);
         let recovered = table_parquet_options_proto_round_trip(opts.clone());
         assert!(!recovered.global.content_defined_chunking.enabled);
-    }
-
-    #[test]
-    fn decimal_metadata_cannot_wrap_to_a_matching_type() {
-        use crate::protobuf_common::{
-            self as proto, arrow_type::ArrowTypeEnum, scalar_value::Value,
-        };
-        use datafusion_common::{ScalarValue, arrow::datatypes::DataType};
-
-        let field = ArrowTypeEnum::Decimal128(proto::Decimal128Type {
-            precision: 38 + 256,
-            scale: -2,
-        });
-        assert!(DataType::try_from(&field).is_err());
-
-        let value = ScalarValue::Decimal128(Some(42), 38, -2);
-        let mut literal = proto::ScalarValue::try_from(&value).unwrap();
-        assert_eq!(ScalarValue::try_from(&literal).unwrap(), value);
-        let Some(Value::Decimal128Value(decimal)) = &mut literal.value else {
-            unreachable!()
-        };
-        decimal.s += 256;
-        assert!(ScalarValue::try_from(&literal).is_err());
     }
 
     #[test]

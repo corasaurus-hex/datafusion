@@ -4939,6 +4939,79 @@ impl Display for AsOfMatch {
     }
 }
 
+/// Limits on the right value in `left.limit op right.value`.
+/// A single-column search identifies its right input by position.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsOfBoundShape {
+    /// No eligibility tests.
+    Ordinary,
+    /// Every comparison sets an upper limit.
+    Upper(usize),
+    /// Every comparison sets a lower limit.
+    Lower(usize),
+    /// The value must satisfy both lower and upper limits.
+    Interval(usize),
+    /// No single search can enforce the comparisons on different columns.
+    MultipleColumns,
+}
+
+impl AsOfBoundShape {
+    /// Validate resolved `(left column, operator, right column)` comparisons.
+    /// The original sequence retains each endpoint and its strictness.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn classify(
+        left: &Schema,
+        right: &Schema,
+        bounds: impl IntoIterator<Item = Result<(usize, Operator, usize)>>,
+    ) -> Result<Self> {
+        let mut column = None;
+        let mut multiple = false;
+        let mut lower = false;
+        let mut upper = false;
+        for bound in bounds {
+            let (limit, op, value) = bound?;
+            match op {
+                Operator::Gt | Operator::GtEq => upper = true,
+                Operator::Lt | Operator::LtEq => lower = true,
+                _ => return plan_err!("ASOF bound requires <, <=, >, or >=, found {op}"),
+            }
+            multiple |= *column.get_or_insert(value) != value;
+            let (Some(limit), Some(value)) =
+                (left.fields().get(limit), right.fields().get(value))
+            else {
+                return plan_err!("ASOF bound column outside its input");
+            };
+            let left = limit.data_type();
+            let right = value.data_type();
+            if !AsOfJoin::supports_bound(left, right) {
+                return plan_err!(
+                    "ASOF bound requires identical supported column types, found {left} and {right}"
+                );
+            }
+        }
+        Ok(match column {
+            None => Self::Ordinary,
+            Some(_) if multiple => Self::MultipleColumns,
+            Some(slot) if upper && lower => Self::Interval(slot),
+            Some(slot) if upper => Self::Upper(slot),
+            Some(slot) => Self::Lower(slot),
+        })
+    }
+}
+
 /// Match each left row with at most one ordered row from the right input.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AsOfJoin {
@@ -5099,8 +5172,8 @@ impl AsOfJoin {
         self.with_bounds(bound.into_iter().collect())
     }
 
-    /// Replaces all eligibility tests. Bounds must compare limits of the same
-    /// type and direction against one right column.
+    /// Replaces all eligibility tests. Every limit must have the exact type
+    /// of the same right column. Execution may support fewer shapes.
     ///
     /// # Public Only for Internal Use:
     ///
@@ -5109,39 +5182,52 @@ impl AsOfJoin {
     /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
     #[doc(hidden)]
     pub fn with_bounds(mut self, bounds: Arc<[AsOfMatch]>) -> Result<Self> {
-        let mut search = None;
-        for bound in bounds.iter() {
-            if !matches!(
-                bound.op,
-                Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
-            ) {
-                return plan_err!(
-                    "ASOF bound requires <, <=, >, or >=, found {}",
-                    bound.op
-                );
-            }
-            let (Expr::Column(_), Expr::Column(column)) = (&bound.left, &bound.right)
-            else {
+        self.bounds = bounds;
+        if self.bound_shape()? == AsOfBoundShape::MultipleColumns {
+            return plan_err!("ASOF bounds require one right column");
+        }
+        Ok(self)
+    }
+
+    /// Resolve the eligibility tests against both inputs. The optimizer can
+    /// inspect a proposed set of bounds before selecting a search.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn bound_shape(&self) -> Result<AsOfBoundShape> {
+        let left = self.left.schema();
+        let right = self.right.schema();
+        let resolve = |expr: &Expr, schema: &DFSchema| {
+            let Expr::Column(column) = expr else {
                 return plan_err!("ASOF bound operands must be columns");
             };
-            let slot = self.right.schema().index_of_column(column)?;
-            let upper = matches!(bound.op, Operator::Gt | Operator::GtEq);
-            let key = (slot, upper);
-            if *search.get_or_insert(key) != key {
-                return plan_err!(
-                    "ASOF bounds require one right column and one direction"
-                );
+            let index = schema.index_of_column(column)?;
+            // Physical planning uses the first matching index. Type resolution
+            // can prefer an unqualified alias or reject an ambiguous name.
+            if column.relation.is_none() {
+                let (qualifier, _) =
+                    schema.qualified_field_with_unqualified_name(&column.name)?;
+                if schema.qualified_field(index).0 != qualifier {
+                    return plan_err!("ASOF bound has an ambiguous column {column}");
+                }
             }
-            let left = bound.left.get_type(self.left.schema())?;
-            let right = bound.right.get_type(self.right.schema())?;
-            if !Self::supports_bound(&left, &right) {
-                return plan_err!(
-                    "ASOF bound requires identical supported column types, found {left} and {right}"
-                );
-            }
-        }
-        self.bounds = bounds;
-        Ok(self)
+            Ok(index)
+        };
+        AsOfBoundShape::classify(
+            left.as_arrow(),
+            right.as_arrow(),
+            self.bounds.iter().map(|bound| {
+                Ok((
+                    resolve(&bound.left, left)?,
+                    bound.op,
+                    resolve(&bound.right, right)?,
+                ))
+            }),
+        )
     }
 
     fn validate_side(expr: &Expr, schema: &DFSchema, name: &str) -> Result<()> {
@@ -8047,6 +8133,65 @@ mod tests {
     }
 
     #[test]
+    fn asof_bounds_resolve_each_reading_after_a_join() -> Result<()> {
+        let input = |name| {
+            table_scan(
+                Some(name),
+                &Schema::new(vec![
+                    Field::new("ts", DataType::Int64, false),
+                    Field::new("v", DataType::Int64, true),
+                ]),
+                None,
+            )
+        };
+        let left = input("l")?.build()?;
+        let right = input("a")?.cross_join(input("b")?.build()?)?.build()?;
+        let mut join = AsOfJoin::try_new(
+            Arc::new(left),
+            Arc::new(right),
+            vec![],
+            AsOfMatch::new(col("l.ts"), Operator::GtEq, col("a.ts")),
+            JoinConstraint::On,
+        )?;
+        let bounds = |name| {
+            Arc::from([
+                AsOfMatch::new(col("l.ts"), Operator::Gt, col("a.v")),
+                AsOfMatch::new(col("l.v"), Operator::LtEq, col(name)),
+            ])
+        };
+        let interval = join.clone().with_bounds(bounds("a.v"))?;
+        assert_eq!(interval.bound_shape()?, AsOfBoundShape::Interval(1));
+        assert!(join.clone().with_bounds(bounds("b.v")).is_err());
+        assert!(join.clone().with_bounds(bounds("v")).is_err());
+
+        let schema = join.right.schema();
+        for pair in [(usize::MAX, Operator::Lt, 1), (1, Operator::Gt, usize::MAX)] {
+            assert!(
+                AsOfBoundShape::classify(
+                    join.left.schema().as_arrow(),
+                    schema.as_arrow(),
+                    [Ok(pair)]
+                )
+                .is_err()
+            );
+        }
+        // A replacement can leave one unqualified alias after a qualified
+        // field of the same name. Resolving a type and an index must agree.
+        let schema = schema.with_field_specific_qualified_schema(vec![
+            Some("a".into()),
+            Some("a".into()),
+            Some("b".into()),
+            None,
+        ])?;
+        join.right = Arc::new(LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::new(schema),
+        }));
+        assert!(join.with_bounds(bounds("v")).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn asof_rebuild_uses_rewritten_bound_columns() -> Result<()> {
         let schema = Schema::new(vec![
             Field::new("ts", DataType::Int64, false),
@@ -8065,7 +8210,7 @@ mod tests {
             )?
             .with_bounds(Arc::from([
                 AsOfMatch::new(col("l.ts"), Operator::LtEq, col("r.v")),
-                AsOfMatch::new(col("l.v"), Operator::Lt, col("r.v")),
+                AsOfMatch::new(col("l.v"), Operator::Gt, col("r.v")),
             ]))?,
         );
         let mapped = plan
@@ -8096,7 +8241,7 @@ mod tests {
             join.bounds.as_ref(),
             [
                 AsOfMatch::new(col("l.ts"), Operator::LtEq, col("r.replacement")),
-                AsOfMatch::new(col("l.replacement"), Operator::Lt, col("r.replacement")),
+                AsOfMatch::new(col("l.replacement"), Operator::Gt, col("r.replacement")),
             ]
         );
         Ok(())
