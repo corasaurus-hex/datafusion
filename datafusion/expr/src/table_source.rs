@@ -124,6 +124,20 @@ pub trait TableSource: Any + Sync + Send {
         false
     }
 
+    /// Whether the planner can prepare one bounded scan before any rows
+    /// demand it. Preparation may fail. This does not authorize replay or
+    /// evaluation for distinct tuples of outer values.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn supports_single_bounded_scan(&self) -> bool {
+        false
+    }
+
     /// Whether executing this scan reads a bounded in-memory snapshot with no provider calls.
     ///
     /// # Public Only for Internal Use:

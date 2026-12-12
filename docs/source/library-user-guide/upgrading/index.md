@@ -27,6 +27,15 @@ Exhaustive matches on the generated protobuf enums must handle
 Upgrade readers before sending plans that use those variants. Older readers
 cannot execute them. Ordinary joins keep their existing encodings.
 
+### ASOF right input errors
+
+If you call `AsOfJoinExec::execute` directly, handle errors when polling
+the output stream. For both ordinary and lateral ASOF joins, the first
+left row now starts the shared right input. Errors from starting that input
+can surface on a poll. If every left partition is empty, the join skips
+right execution entirely. Planning can still fail while listing files
+or reading their metadata.
+
 ### Removed temporary aggregation migration flag
 
 The `datafusion.execution.enable_migration_aggregate` flag provided a temporary

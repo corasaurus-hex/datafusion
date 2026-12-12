@@ -18,9 +18,9 @@
 //! on either side of the bound never matches. Ties in time among eligible rows
 //! have no specified order.
 //!
-//! The right input is collected and shared by all output partitions. The left
-//! input remains partitioned, and each partition performs an independent
-//! monotonic scan over the ordered right input.
+//! The first partition with a left row starts the shared right input. Each
+//! left partition performs an independent monotonic scan over the collected
+//! right batches. Empty left partitions can finish without waiting for the build.
 //!
 //! [`AsOfJoinExec::input_distribution_requirements`] requires a single right
 //! partition but leaves the left distribution unrestricted.
@@ -104,7 +104,7 @@ use crate::metrics::{
 };
 use crate::projection::{EmbeddedProjection, ProjectionExec, try_embed_projection};
 use crate::statistics::{ChildStats, StatisticsArgs};
-use crate::stream::RecordBatchStreamAdapter;
+use crate::stream::{EmptyRecordBatchStream, RecordBatchStreamAdapter};
 use crate::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, Distribution, ExecutionPlan,
     ExecutionPlanProperties, InputDistributionRequirements, PlanProperties,
@@ -150,7 +150,7 @@ pub struct AsOfJoinExec {
     /// Required global ordering for the single right partition.
     right_ordering: LexOrdering,
     /// Shared collection future that materializes the right input only once.
-    right_fut: OnceAsync<BroadcastRightInput>,
+    right_fut: Arc<OnceAsync<BroadcastRightInput>>,
     cache: Arc<PlanProperties>,
 }
 
@@ -537,17 +537,9 @@ impl ExecutionPlan for AsOfJoinExec {
         );
         let left_stream = self.left.execute(partition, Arc::clone(&context))?;
         let metrics = AsOfJoinMetrics::new(partition, &self.metrics);
-        let build_metrics = metrics.clone();
-        let right_fut = self.right_fut.try_once(|| {
-            let right_stream = self.right.execute(0, Arc::clone(&context))?;
-            let reservation =
-                MemoryConsumer::new("AsOfJoinInput").register(context.memory_pool());
-            Ok(collect_right_input(
-                right_stream,
-                reservation,
-                build_metrics,
-            ))
-        })?;
+        let parallel = self.left.output_partitioning().partition_count() > 1;
+        let build = Arc::clone(&self.right_fut);
+        let right = Arc::clone(&self.right);
         let (left_keys, right_keys) = self.on.iter().cloned().unzip();
         let output_schema = self.schema();
         let stream_schema = Arc::clone(&output_schema);
@@ -572,12 +564,43 @@ impl ExecutionPlan for AsOfJoinExec {
             .map(|expr| BoundSearch::new(expr, &context, partition, &self.metrics));
         let batch_size = context.session_config().batch_size();
         let stream = stream::once(async move {
-            let mut right_fut = right_fut;
-            let right_input = poll_fn(|cx| right_fut.get_shared(cx)).await?;
+            let mut left = InputCursor::new(left_stream, left_keys, left_match);
+            if !poll_fn(|cx| left.poll_ensure_row(cx, metrics.baseline.elapsed_compute()))
+                .await?
+            {
+                metrics.baseline.done();
+                return Ok(Box::pin(EmptyRecordBatchStream::new(stream_schema))
+                    as SendableRecordBatchStream);
+            }
+            let mut yield_after_build = false;
+            let mut right_fut = build.try_once(|| {
+                yield_after_build = parallel;
+                let right_stream = right.execute(0, Arc::clone(&context))?;
+                let reservation =
+                    MemoryConsumer::new("AsOfJoinInput").register(context.memory_pool());
+                Ok(collect_right_input(
+                    right_stream,
+                    reservation,
+                    metrics.clone(),
+                ))
+            })?;
+            let right_input = poll_fn(|cx| -> Poll<Result<_>> {
+                let input = ready!(right_fut.get_shared(cx))?;
+                // When the build completes synchronously, the partition that
+                // started it can starve a newly woken peer while consuming its
+                // buffered rows. Give that peer a chance to run.
+                if yield_after_build {
+                    yield_after_build = false;
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                Poll::Ready(Ok(input))
+            })
+            .await?;
             let right_stream = right_input.stream()?;
             let stream = AsOfJoinStream::new(
                 Arc::clone(&stream_schema),
-                InputCursor::new(left_stream, left_keys, left_match),
+                left,
                 InputCursor::new(right_stream, right_keys, right_match),
                 match_op,
                 bound,
@@ -1753,6 +1776,7 @@ mod tests {
     use super::*;
     use crate::collect;
     use crate::test::TestMemoryExec;
+    use crate::test::exec::{BlockingExec, ErrorExec, MockExec};
     use arrow::array::{
         Date32Array, Float64Array, Int32Array, Int64Array, StringArray, UInt64Array,
     };
@@ -2166,6 +2190,90 @@ mod tests {
         ] {
             assert!(base.with_projection(None)?.with_bound(Some(bound)).is_err());
         }
+        Ok(())
+    }
+
+    fn demand_join(
+        left: Arc<dyn ExecutionPlan>,
+        right: Arc<dyn ExecutionPlan>,
+    ) -> Result<AsOfJoinExec> {
+        let time: PhysicalExprRef = Arc::new(PhysicalColumn::new("dummy", 0));
+        AsOfJoinExec::try_new(
+            left,
+            right,
+            vec![],
+            AsOfMatchExpr::new(Arc::clone(&time), Operator::GtEq, time),
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn asof_does_not_execute_right_before_a_left_row() -> Result<()> {
+        let context = Arc::new(TaskContext::default());
+        let right = Arc::new(ErrorExec::new());
+        let schema = right.schema();
+        let empty = RecordBatch::new_empty(Arc::clone(&schema));
+        let row = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![10]))],
+        )?;
+        let left = TestMemoryExec::try_new_exec(
+            &[vec![empty.clone()], vec![empty, row]],
+            schema,
+            None,
+        )?;
+        let exec = demand_join(left, right)?;
+        let mut idle = exec.execute(0, Arc::clone(&context))?;
+        assert!(idle.try_next().await?.is_none());
+        let mut active = exec.execute(1, context)?;
+        let error = active.try_next().await.unwrap_err();
+        assert!(error.to_string().contains("ErrorExec"), "{error}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn asof_left_error_precedes_first_right_poll() -> Result<()> {
+        let failing = |side| {
+            Arc::new(
+                MockExec::new(
+                    vec![datafusion_common::exec_err!("{side} failed")],
+                    ErrorExec::new().schema(),
+                )
+                .with_unknown_statistics(),
+            )
+        };
+        let exec = demand_join(failing("left"), failing("right"))?;
+        let mut stream = exec.execute(0, Arc::new(TaskContext::default()))?;
+        let error = stream.try_next().await.unwrap_err();
+        assert!(error.to_string().contains("left failed"), "{error}");
+
+        let schema = ErrorExec::new().schema();
+        let row = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![10]))],
+        )?;
+        let left = TestMemoryExec::try_new_exec(&[vec![row]], schema, None)?;
+        let exec = demand_join(left, failing("right"))?;
+        let mut stream = exec.execute(0, Arc::new(TaskContext::default()))?;
+        let error = stream.try_next().await.unwrap_err();
+        assert!(error.to_string().contains("right failed"), "{error}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn asof_cancel_while_left_is_pending() -> Result<()> {
+        let schema = ErrorExec::new().schema();
+        let left = Arc::new(BlockingExec::new(Arc::clone(&schema), 1));
+        let right = Arc::new(BlockingExec::new(schema, 1));
+        let (left_refs, right_refs) = (left.refs(), right.refs());
+        let exec = demand_join(left, right)?;
+        let mut stream = exec.execute(0, Arc::new(TaskContext::default()))?;
+        assert!(futures::poll!(stream.next()).is_pending());
+        assert_eq!(left_refs.strong_count(), 2);
+        assert_eq!(right_refs.strong_count(), 1);
+        drop((stream, exec));
+        assert_eq!(left_refs.strong_count(), 0);
+        assert_eq!(right_refs.strong_count(), 0);
         Ok(())
     }
 

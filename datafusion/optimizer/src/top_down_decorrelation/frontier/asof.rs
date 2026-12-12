@@ -3,14 +3,15 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use super::*;
-use datafusion_expr::AsOfMatch;
+use datafusion_expr::{AsOfMatch, TableScan};
 
 pub(super) enum AsOfInput {
-    Direct(DirectInput),
+    Direct(RewrittenSubtree),
     KeyedDomain,
+    Domain,
 }
 
-pub(super) struct DirectInput {
+struct DirectInput {
     plan: Arc<LogicalPlan>,
     keys: Vec<Comparison>,
     bound: Option<Comparison>,
@@ -27,21 +28,75 @@ struct Comparison {
     right: usize,
 }
 
+fn flat_child(plan: &LogicalPlan) -> Result<Option<&Arc<LogicalPlan>>> {
+    Ok(match plan {
+        LogicalPlan::SubqueryAlias(alias) => Some(&alias.input),
+        LogicalPlan::Projection(projection)
+            if projection
+                .expr
+                .iter()
+                .all(|e| matches!(unalias(e), Expr::Column(_))) =>
+        {
+            Some(&projection.input)
+        }
+        LogicalPlan::Filter(filter)
+            if total(&filter.predicate, filter.input.schema(), true)? =>
+        {
+            Some(&filter.input)
+        }
+        _ => None,
+    })
+}
+
+// A non-memory scan under these operators still needs a direct search.
+// The same scan in a sibling branch has its own admission check.
+pub(super) fn deferred_scan(mut plan: &LogicalPlan) -> Result<Option<&TableScan>> {
+    while let Some(child) = flat_child(plan)? {
+        plan = child;
+    }
+    Ok(match plan {
+        LogicalPlan::TableScan(scan)
+            if scan.filters.is_empty()
+                && !scan.source.is_bounded_memory_scan()
+                && scan.source.cte_work_table_name().is_none() =>
+        {
+            Some(scan)
+        }
+        _ => None,
+    })
+}
+
 impl<'a> Frontier<'a> {
-    pub(super) fn classify_asof_inputs(&mut self) -> Result<()> {
-        for (id, dependency) in self.index.dependencies.iter().enumerate() {
-            if matches!(dependency.consumer, Consumer::AsOf)
-                && !dependency.accesses.is_empty()
-                && let Some(path) = self.flat_asof_input(id)?
+    pub(super) fn asof_input(
+        &mut self,
+        original: &LogicalPlan,
+        join: &AsOfJoin,
+        left: &RewrittenSubtree,
+        id: usize,
+    ) -> Result<AsOfInput> {
+        let dependency = &self.index.dependencies[id];
+        let mut input = AsOfInput::Domain;
+        if !dependency.accesses.is_empty()
+            && let Some(path) = self.flat_asof_input(id)?
+        {
+            input = if let Some(candidate) = self.direct_asof_input(id, path)?
+                && let Some(result) = self.direct_asof(original, join, left, candidate)?
             {
-                let input = match self.direct_asof_input(id, path)? {
-                    Some(input) => AsOfInput::Direct(input),
-                    None => AsOfInput::KeyedDomain,
-                };
-                self.asof_inputs.insert(id, input);
+                AsOfInput::Direct(result)
+            } else {
+                AsOfInput::KeyedDomain
+            };
+        }
+        for operand in [&join.left, &dependency.right.plan] {
+            if let Some(scan) = deferred_scan(operand)?
+                && !(matches!(input, AsOfInput::Direct(_))
+                    && dependency.parent.is_none()
+                    && scan.source.supports_single_bounded_scan())
+            {
+                return unsupported_lateral_asof();
             }
         }
-        Ok(())
+        Ok(input)
     }
 
     // Neither splitting the domain by key nor moving a predicate into the
@@ -50,29 +105,17 @@ impl<'a> Frontier<'a> {
         let mut source = &self.index.dependencies[id].right.plan;
         let mut edge = InputEdge::Dependent(id);
         let mut path = vec![];
-        loop {
+        while let Some(input) = flat_child(source)? {
             let operator = self.operators[&edge];
-            let input = match source.as_ref() {
-                LogicalPlan::SubqueryAlias(alias) => &alias.input,
-                LogicalPlan::Projection(projection)
-                    if projection
-                        .expr
-                        .iter()
-                        .all(|e| matches!(unalias(e), Expr::Column(_))) =>
-                {
-                    &projection.input
-                }
-                LogicalPlan::Filter(filter)
-                    if total(&filter.predicate, filter.input.schema(), true)? =>
-                {
-                    &filter.input
-                }
-                LogicalPlan::TableScan(_) | LogicalPlan::Values(_) => break,
-                _ => return Ok(None),
-            };
             path.push((source.as_ref(), operator));
             source = input;
             edge = InputEdge::Child(operator, 0);
+        }
+        if !matches!(
+            source.as_ref(),
+            LogicalPlan::TableScan(_) | LogicalPlan::Values(_)
+        ) {
+            return Ok(None);
         }
         Ok(Some(FlatInput { source, path }))
     }
@@ -131,16 +174,17 @@ impl<'a> Frontier<'a> {
         input: FlatInput<'_>,
     ) -> Result<Option<DirectInput>> {
         if self.join_applies.contains(&id)
-            || !finite(
-                input.source,
-                false,
-                false,
-                BoundedAdmission {
-                    memory_scans: true,
-                    speculative: true,
-                    ..BoundedAdmission::default()
-                },
-            )?
+            || deferred_scan(input.source)?.is_none()
+                && !finite(
+                    input.source,
+                    false,
+                    false,
+                    BoundedAdmission {
+                        memory_scans: true,
+                        speculative: true,
+                        ..BoundedAdmission::default()
+                    },
+                )?
         {
             return Ok(None);
         }
@@ -203,7 +247,7 @@ impl<'a> Frontier<'a> {
         Ok(Some(DirectInput { plan, keys, bound }))
     }
 
-    pub(super) fn direct_asof(
+    fn direct_asof(
         &mut self,
         original: &LogicalPlan,
         join: &AsOfJoin,

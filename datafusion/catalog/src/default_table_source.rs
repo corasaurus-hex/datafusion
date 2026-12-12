@@ -66,6 +66,10 @@ impl TableSource for DefaultTableSource {
         self.table_provider.supports_skip_pushdown()
     }
 
+    fn supports_single_bounded_scan(&self) -> bool {
+        self.table_provider.supports_single_bounded_scan()
+    }
+
     fn is_bounded_memory_scan(&self) -> bool {
         self.table_provider.is::<crate::MemTable>()
     }

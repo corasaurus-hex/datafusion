@@ -127,6 +127,7 @@ pub(super) fn rewrite(
     }
     let aggregate_admission = BoundedAdmission {
         memory_scans,
+        defer_asof_scans: lateral_asof,
         retained_output: true,
         fallible_operands: fully_demanded_lateral(&plan),
         join_operand: false,
@@ -147,10 +148,6 @@ pub(super) fn rewrite(
         ),
     };
     join_applies.extend(&cte_applies);
-    let mut frontier = Frontier::new(index, &plan, time_zone, join_applies)?;
-    if lateral_asof {
-        frontier.classify_asof_inputs()?;
-    }
     let admission = if admissible && finite(&plan, true, true, aggregate_admission)? {
         Admission::Bounded
     } else if let Some(join) = streaming_equality(&plan, index)? {
@@ -161,6 +158,7 @@ pub(super) fn rewrite(
 
     let result = match admission {
         Admission::Bounded => {
+            let mut frontier = Frontier::new(index, &plan, time_zone, join_applies)?;
             let result = frontier.rewrite(&plan, InputEdge::Root, None)?;
             if frontier.processed.len() != index.dependencies.len() {
                 return internal_err!(
@@ -189,7 +187,7 @@ pub(super) fn rewrite(
         Admission::Original if !cte_applies.is_empty() => {
             return sharing::unsupported_cte();
         }
-        Admission::Original if !frontier.join_applies.is_empty() => {
+        Admission::Original if !join_applies.is_empty() => {
             return datafusion_common::not_impl_err!(
                 "No occurrence-preserving plan for this observable join evaluation"
             );
@@ -408,6 +406,7 @@ fn computed_mark_values_overlap_correlation(
 #[derive(Clone, Copy, Default)]
 struct BoundedAdmission {
     memory_scans: bool,
+    defer_asof_scans: bool,
     retained_output: bool,
     fallible_operands: bool,
     join_operand: bool,
@@ -436,6 +435,7 @@ impl BoundedAdmission {
     fn speculative(self) -> Self {
         Self {
             speculative: true,
+            defer_asof_scans: false,
             ..self.total()
         }
     }
@@ -502,6 +502,7 @@ fn finite(
                 dependencies,
                 false,
                 BoundedAdmission {
+                    defer_asof_scans: false,
                     recursive_step: aggregate_admission.fallible_operands,
                     ..aggregate_admission.total()
                 },
@@ -673,14 +674,23 @@ fn finite(
         }
         LogicalPlan::AsOfJoin(join) if joins::finite_asof(join, dependencies)? => {
             if let Some(subquery) = lateral_subquery(&join.right) {
-                return Ok(dependencies
-                    && joins::finite_operands(
-                        &join.left,
-                        &subquery.subquery,
+                // Only the actual lowering sees inherited bindings and the final
+                // USING keys. It must approve each deferred scan at that occurrence.
+                let operand = |plan: &LogicalPlan| -> Result<bool> {
+                    Ok(finite(
+                        plan,
+                        true,
                         false,
-                        dependencies,
-                        aggregate_admission,
-                    )?);
+                        BoundedAdmission {
+                            defer_asof_scans: false,
+                            ..aggregate_admission.total()
+                        },
+                    )? || aggregate_admission.defer_asof_scans
+                        && asof::deferred_scan(plan)?.is_some())
+                };
+                return Ok(dependencies
+                    && operand(&join.left)?
+                    && operand(&subquery.subquery)?);
             }
             return joins::finite_operands(
                 &join.left,
@@ -915,7 +925,6 @@ struct Frontier<'a> {
     join_applies: BTreeSet<usize>,
     names: HashSet<String>,
     next_name: usize,
-    asof_inputs: BTreeMap<usize, asof::AsOfInput>,
     processed: BTreeSet<usize>,
 }
 
@@ -988,7 +997,6 @@ impl<'a> Frontier<'a> {
             join_applies,
             names,
             next_name: 0,
-            asof_inputs: BTreeMap::new(),
             processed: BTreeSet::new(),
         })
     }

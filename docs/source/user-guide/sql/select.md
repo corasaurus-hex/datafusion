@@ -420,11 +420,15 @@ a `USING` clause, divides rows into equality groups before the ordered match.
 An unqualified `USING` key appears once in wildcard output, while both qualified
 input keys remain addressable.
 
-Without equality keys, all rows belong to one group. The initial execution
-strategy collects one ordered right partition and shares it across every left
-partition, so output partitioning follows the left input. The complete right
-input must fit in memory and may be scanned once per left partition; spilling
-and repartitioned ASOF execution are not yet supported.
+Without equality keys, all rows belong to one group. The first left partition
+to produce a row starts the right input. If the left input is empty, the join
+never starts the right input. Planning can still list files, read metadata
+and report errors before execution.
+
+The join collects one ordered right partition in memory. Each left partition
+can scan those shared batches independently, so output partitioning follows
+the left input. The complete right input must fit in memory. ASOF execution
+does not yet support spilling or repartitioning the join.
 
 A `NULL` in either ordered expression or in any equality key does not match.
 Both inputs must be bounded. If multiple right rows have the same equality keys
@@ -462,14 +466,21 @@ still restricts the search to matching keys. Each left partition keeps
 a list of candidates that can grow to the size of the largest key group.
 
 This search supports one `<`, `<=`, `>`, or `>=` comparison between columns
-of the same integer, `Date32`, or `Date64` type. The right input can be
-`VALUES` or a bounded in-memory scan with aliases, column projections and
-safe filters. A comparison with a `NULL` operand never qualifies. Other
-supported queries, including two bounds or a right-side `LIMIT`, use the
+of the same integer, `Date32`, or `Date64` type. A comparison with a `NULL`
+operand never qualifies.
+
+You can replace either or both `VALUES` inputs above with in-memory tables
+or Parquet tables. The direct search can read each table once, including
+through aliases, column projections and safe filters. A scan may read
+multiple files and partitions. Other providers must guarantee a bounded
+scan whose rows are independent of the current request.
+
+Two bounds or a right-side `LIMIT` can require the
 [correlated subquery](subqueries.md#correlated-subqueries) rewrite to
-evaluate the right input for distinct tuples of captured values. The
-planner rejects correlated right inputs when it cannot preserve their
-evaluation, for example a filter containing `random()`.
+evaluate the right input for distinct tuples of captured values. That
+rewrite can use `VALUES` and in-memory snapshots. The planner rejects
+Parquet inputs that would require this rewrite, or a correlated filter
+containing a volatile expression such as `random()`.
 
 ### RIGHT OUTER JOIN
 

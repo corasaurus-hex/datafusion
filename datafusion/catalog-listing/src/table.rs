@@ -538,6 +538,10 @@ impl TableProvider for ListingTable {
         Some(&self.constraints)
     }
 
+    fn supports_single_bounded_scan(&self) -> bool {
+        self.options.format.supports_single_bounded_scan()
+    }
+
     fn table_type(&self) -> TableType {
         TableType::Base
     }

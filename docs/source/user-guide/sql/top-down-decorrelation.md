@@ -105,6 +105,11 @@ which readings compete, so the optimizer keeps the binding relation in
 that case. It also keeps the binding relation if moving the equality would
 add a column to a `USING` list.
 
+The direct search can use a Parquet table for either input in this example.
+If the optimizer needs a binding relation, it rejects the Parquet scan.
+See [ASOF execution](select.md#asof-join) for when the join starts reading
+the right table.
+
 ## Supported plans and limits
 
 - The optimizer uses a bounded input when it needs to build a distinct binding

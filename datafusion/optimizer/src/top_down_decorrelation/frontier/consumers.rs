@@ -467,18 +467,17 @@ impl Frontier<'_> {
     ) -> Result<RewrittenSubtree> {
         let mut slots = self.binding_slots(&left, id)?;
         let dependency = &self.index.dependencies[id];
-        let keys = if let LogicalPlan::AsOfJoin(join) = original
-            && let Some(input) = self.asof_inputs.remove(&id)
-        {
-            if let asof::AsOfInput::Direct(input) = input
-                && let Some(result) = self.direct_asof(original, join, &left, input)?
-            {
-                return Ok(result);
+        let mut keys = vec![];
+        if let LogicalPlan::AsOfJoin(join) = original {
+            match self.asof_input(original, join, &left, id)? {
+                asof::AsOfInput::Direct(result) => return Ok(result),
+                asof::AsOfInput::KeyedDomain => {
+                    keys =
+                        add_asof_domain_keys(join, dependency, &left.output, &mut slots)?;
+                }
+                asof::AsOfInput::Domain => {}
             }
-            add_asof_domain_keys(join, dependency, &left.output, &mut slots)?
-        } else {
-            vec![]
-        };
+        }
         let mut inputs = self.dependent_inputs(left.plan, id, slots)?;
         let mut predicates = vec![];
         for (binding, slot) in &keys {

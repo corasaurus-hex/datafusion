@@ -607,3 +607,329 @@ async fn guarded_aggregate_ignores_unrequested_fallible_groups() -> DFResult<()>
     assert_eq!(first_column(&rows)?, [25, 20, -1]);
     Ok(())
 }
+
+#[cfg(feature = "parquet")]
+#[tokio::test]
+async fn lateral_asof_reads_parquet_on_either_side() -> DFResult<()> {
+    use datafusion::logical_expr::LogicalPlan;
+    use datafusion::prelude::ParquetReadOptions;
+
+    let dir = tempfile::tempdir()?;
+    let files = [
+        (
+            "requests",
+            "(VALUES (1,10,2),(2,10,4),(3,10,NULL)) l(id,ts,hi)",
+        ),
+        ("observations", "(VALUES (7,1),(9,3)) i(ts,v)"),
+    ];
+    for (table, rows) in files {
+        let path = dir.path().join(format!("{table}.parquet"));
+        enabled()?
+            .sql(&format!(
+                "COPY (SELECT * FROM {rows}) TO '{}' STORED AS PARQUET",
+                path.display()
+            ))
+            .await?
+            .collect()
+            .await?;
+    }
+    for (partitions, batch_size) in [(4, 8192), (1, 1), (4, 2), (8, 128)] {
+        let mut config = SessionConfig::new()
+            .with_target_partitions(partitions)
+            .with_batch_size(batch_size);
+        config.options_mut().set(DECORRELATION_OPTION, "true")?;
+        let ctx = SessionContext::new_with_config(config);
+        for (table, rows) in files {
+            let path = dir.path().join(format!("{table}.parquet"));
+            ctx.register_parquet(
+                table,
+                path.to_str().unwrap(),
+                ParquetReadOptions::default(),
+            )
+            .await?;
+            ctx.sql(&format!("CREATE TABLE mem_{table} AS SELECT * FROM {rows}"))
+                .await?
+                .collect()
+                .await?;
+        }
+        for (left, right) in [
+            ("requests", "mem_observations"),
+            ("mem_requests", "observations"),
+            ("requests", "observations"),
+        ] {
+            let sql = format!(
+                "SELECT l.id, r.ts FROM {left} l
+                ASOF JOIN LATERAL (SELECT i.ts FROM {right} i WHERE i.v < l.hi) r
+                MATCH_CONDITION (l.ts >= r.ts) ORDER BY l.id"
+            );
+            let frame = ctx.sql(&sql).await?;
+            let plan = frame.clone().into_optimized_plan()?;
+            assert_eq!(plan.schema(), frame.logical_plan().schema());
+            let mut scans = vec![];
+            let mut direct = 0;
+            plan.apply(|node| {
+                match node {
+                    LogicalPlan::TableScan(scan) => {
+                        scans.push(scan.table_name.to_string())
+                    }
+                    LogicalPlan::AsOfJoin(join) if join.bound.is_some() => direct += 1,
+                    LogicalPlan::MaterializedCte(_) => {
+                        panic!("{}", plan.display_indent())
+                    }
+                    _ => {}
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+            assert_eq!(scans, [left, right]);
+            assert_eq!(direct, 1);
+            datafusion::assert_batches_eq!(
+                [
+                    "+----+----+",
+                    "| id | ts |",
+                    "+----+----+",
+                    "| 1  | 7  |",
+                    "| 2  | 9  |",
+                    "| 3  |    |",
+                    "+----+----+",
+                ],
+                &frame.collect().await?
+            );
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct Observations {
+    schema: arrow::datatypes::SchemaRef,
+    bounded: bool,
+    calls: Arc<Mutex<Vec<&'static str>>>,
+}
+
+#[async_trait::async_trait]
+impl TableProvider for Observations {
+    fn supports_single_bounded_scan(&self) -> bool {
+        self.bounded
+    }
+
+    fn schema(&self) -> arrow::datatypes::SchemaRef {
+        Arc::clone(&self.schema)
+    }
+
+    fn table_type(&self) -> datafusion::datasource::TableType {
+        datafusion::datasource::TableType::Base
+    }
+
+    async fn scan(
+        &self,
+        _: &dyn datafusion::catalog::Session,
+        projection: Option<&[usize]>,
+        _: &[Expr],
+        limit: Option<usize>,
+    ) -> DFResult<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        self.calls.lock().unwrap().push("scan");
+        Ok(Arc::new(
+            datafusion::physical_plan::streaming::StreamingTableExec::try_new(
+                self.schema(),
+                vec![Arc::new(self.clone())],
+                projection,
+                [],
+                false,
+                limit,
+            )?,
+        ))
+    }
+}
+
+impl datafusion::physical_plan::streaming::PartitionStream for Observations {
+    fn schema(&self) -> &arrow::datatypes::SchemaRef {
+        &self.schema
+    }
+
+    fn execute(
+        &self,
+        _: Arc<datafusion::execution::TaskContext>,
+    ) -> datafusion::execution::SendableRecordBatchStream {
+        self.calls.lock().unwrap().push("execute");
+        let calls = Arc::clone(&self.calls);
+        let schema = Arc::clone(&self.schema);
+        Box::pin(
+            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                Arc::clone(&schema),
+                futures::stream::once(async move {
+                    calls.lock().unwrap().push("read");
+                    Ok(RecordBatch::try_new(
+                        schema,
+                        vec![
+                            Arc::new(Int64Array::from(vec![7, 9])),
+                            Arc::new(Int64Array::from(vec![1, 3])),
+                        ],
+                    )?)
+                }),
+            ),
+        )
+    }
+}
+
+fn register_observations(
+    ctx: &SessionContext,
+) -> DFResult<Arc<Mutex<Vec<&'static str>>>> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let calls = Arc::new(Mutex::new(vec![]));
+    for (table, bounded) in [("obs", true), ("unknown", false)] {
+        ctx.register_table(
+            table,
+            Arc::new(Observations {
+                schema: Arc::clone(&schema),
+                bounded,
+                calls: Arc::clone(&calls),
+            }),
+        )?;
+    }
+    Ok(calls)
+}
+
+#[tokio::test]
+async fn lateral_asof_shares_one_demanded_provider_read() -> DFResult<()> {
+    let mut config = SessionConfig::new().with_target_partitions(4);
+    config.options_mut().set(DECORRELATION_OPTION, "true")?;
+    let ctx = SessionContext::new_with_config(config);
+    let calls = register_observations(&ctx)?;
+    let sql = "SELECT r.ts FROM (VALUES (10,2), (10,4)) l(ts,hi)
+        ASOF JOIN LATERAL (SELECT i.ts FROM obs i WHERE i.v < l.hi) r
+        MATCH_CONDITION (l.ts >= r.ts) ORDER BY r.ts";
+    let err = ctx
+        .sql(&sql.replace("obs i", "unknown i"))
+        .await?
+        .collect()
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("requires a bounded, decorrelatable plan"),
+        "{err}"
+    );
+    assert!(calls.lock().unwrap().is_empty());
+    let empty = ctx.sql(&format!("{sql} LIMIT 0")).await?.collect().await?;
+    assert!(empty.is_empty());
+    assert!(calls.lock().unwrap().is_empty());
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Int64, false),
+        Field::new("hi", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![10, 10])),
+            Arc::new(Int64Array::from(vec![2, 4])),
+        ],
+    )?;
+    let empty = RecordBatch::new_empty(Arc::clone(&schema));
+    for (name, partitions) in [
+        ("idle", vec![vec![empty.clone()]]),
+        (
+            "requests",
+            vec![
+                vec![empty],
+                vec![batch.slice(0, 1)],
+                vec![batch.slice(1, 1)],
+            ],
+        ),
+    ] {
+        ctx.register_table(
+            name,
+            Arc::new(MemTable::try_new(Arc::clone(&schema), partitions)?),
+        )?;
+    }
+    let from = "(VALUES (10,2), (10,4)) l(ts,hi)";
+    let plan = ctx
+        .sql(&sql.replace(from, "idle l"))
+        .await?
+        .create_physical_plan()
+        .await?;
+    assert_eq!(*calls.lock().unwrap(), ["scan"]);
+    let empty = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;
+    assert!(empty.is_empty());
+    assert_eq!(*calls.lock().unwrap(), ["scan"]);
+    calls.lock().unwrap().clear();
+    let sql = format!("{} LIMIT 2", sql.replace(from, "requests l"));
+    assert_eq!(
+        first_column(&ctx.sql(&sql).await?.collect().await?)?,
+        [7, 9]
+    );
+    assert_eq!(*calls.lock().unwrap(), ["scan", "execute", "read"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn lateral_asof_refuses_replay_after_direct_matching_fails() -> DFResult<()> {
+    use datafusion::common::tree_node::{Transformed, TransformedResult};
+    use datafusion::logical_expr::{AsOfMatch, LogicalPlan, Operator, col};
+
+    let ctx = enabled()?;
+    let calls = register_observations(&ctx)?;
+    let direct = "SELECT r.ts FROM (VALUES (10,2)) l(ts,v)
+        ASOF JOIN LATERAL (SELECT i.ts,i.v FROM obs i WHERE i.v < l.v) r
+        MATCH_CONDITION (l.ts >= r.ts)";
+    let inherited = "SELECT j.ts FROM (VALUES (2)) o(v) CROSS JOIN LATERAL (
+        SELECT r.ts FROM (SELECT * FROM (VALUES (10,2)) a(ts,v) WHERE a.v = o.v) l
+        ASOF JOIN LATERAL (SELECT i.ts FROM obs i WHERE i.v < l.v) r
+        MATCH_CONDITION (l.ts >= r.ts)) j";
+    let using = "SELECT r.ts FROM (VALUES (10,2,1)) l(ts,v,k)
+        ASOF JOIN LATERAL (SELECT i.ts,i.v AS k FROM obs i WHERE i.v = l.v) r
+        MATCH_CONDITION (l.ts >= r.ts) USING (k)";
+    let left_only = "SELECT r.ts FROM obs l
+        ASOF JOIN LATERAL (SELECT i.ts FROM (VALUES (7,1)) i(ts,v) WHERE i.v < l.v LIMIT 1) r
+        MATCH_CONDITION (l.ts >= r.ts)";
+    for rejected in [
+        inherited,
+        using,
+        left_only,
+        "SELECT ts FROM obs",
+        "SELECT r.ts FROM (VALUES (10,2)) l(ts,v)
+            ASOF JOIN LATERAL (SELECT i.ts FROM obs i WHERE i.v <> l.v) r
+            MATCH_CONDITION (l.ts >= r.ts)",
+    ] {
+        for sql in [
+            format!("{direct} UNION ALL {rejected}"),
+            format!("{rejected} UNION ALL {direct}"),
+        ] {
+            let err = ctx.sql(&sql).await?.collect().await.unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("requires a bounded, decorrelatable plan"),
+                "{sql}: {err}"
+            );
+        }
+    }
+    let original = Arc::new(ctx.sql(direct).await?.into_unoptimized_plan());
+    let repeated = LogicalPlan::Union(datafusion::logical_expr::Union::try_new(vec![
+        Arc::clone(&original),
+        Arc::clone(&original),
+    ])?);
+    let optimized = ctx.state().optimize(&repeated)?;
+    assert!(
+        !optimized.exists(|node| Ok(matches!(node, LogicalPlan::MaterializedCte(_))))?
+    );
+    let plan = Arc::unwrap_or_clone(original)
+        .transform_up(|node| match node {
+            LogicalPlan::AsOfJoin(join) => {
+                Ok(Transformed::yes(LogicalPlan::AsOfJoin(join.with_bound(
+                    Some(AsOfMatch::new(col("l.v"), Operator::GtEq, col("r.v"))),
+                )?)))
+            }
+            node => Ok(Transformed::no(node)),
+        })
+        .data()?;
+    let err = ctx.state().optimize(&plan).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("requires a bounded, decorrelatable plan"),
+        "{err}"
+    );
+    assert!(calls.lock().unwrap().is_empty());
+    Ok(())
+}

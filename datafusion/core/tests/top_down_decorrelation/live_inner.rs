@@ -348,3 +348,29 @@ async fn skipped_correlated_scalar_keeps_an_unbounded_input_unopened() -> DFResu
     assert_eq!(counts.starts.load(Ordering::SeqCst), 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn asof_rejects_unbounded_inputs_before_execution() -> DFResult<()> {
+    let (ctx, _feed, counts) = live_fixture(true)?;
+    for (operand, reason) in [
+        ("live r", "AsOfJoinExec requires bounded inputs"),
+        (
+            "LATERAL (SELECT k FROM live WHERE k < l.k) r",
+            "requires a bounded, decorrelatable plan",
+        ),
+    ] {
+        let sql = format!(
+            "SELECT r.k FROM (VALUES (10)) l(k)
+            ASOF JOIN {operand} MATCH_CONDITION (l.k >= r.k)"
+        );
+        let err = ctx
+            .sql(&sql)
+            .await?
+            .create_physical_plan()
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+        assert_eq!(counts.starts.load(Ordering::SeqCst), 0);
+    }
+    Ok(())
+}
