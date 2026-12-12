@@ -466,7 +466,7 @@ still restricts the search to matching keys. Each left partition keeps
 a list of candidates that can grow to the size of the largest key group.
 
 The direct search supports one `<`, `<=`, `>`, or `>=` bound. A `NULL` on either side never
-qualifies. Both columns must have the same Arrow type, including its
+qualifies. Both comparison values must have the same Arrow type, including its
 parameters. You can use the following types.
 
 - Signed and unsigned integers, `Date32` and `Date64`.
@@ -497,9 +497,38 @@ even if the original table used `Utf8`. Use `arrow_typeof` to check both
 columns. The direct search also excludes floating-point bounds, which
 need special handling for signed zero and NaN.
 
+Each side can compute its own comparison value. For example, suppose
+`i.v` is an `Int32` reading and `l.upper_v` is an `Int64` limit.
+
+```sql
+SELECT l.id, r.ts
+FROM requests l
+ASOF JOIN LATERAL (
+  SELECT i.ts FROM readings i
+  WHERE i.verified
+    AND CAST(i.v AS BIGINT) < CASE WHEN l.active THEN l.upper_v END
+) r MATCH_CONDITION (l.ts >= r.ts);
+```
+
+The direct plan filters out unverified readings, widens the remaining
+values on the right and computes the limit on the left. If `l.active`
+is false or `NULL`, the limit is `NULL` and the request survives with
+no match. The predicate `CAST(i.v AS BIGINT) < l.upper_v AND l.active`
+has the same effect. Moving `l.active` to a filter on the join result
+would remove the request.
+
+The planner can move an expression only when it gives repeatable results
+and cannot fail on any additional row. This includes integer widening
+that preserves the full input range, `CASE` with safe conditions and
+branches, and `+`, `-` and `*` on two `Int64` operands. Those integer
+operations wrap on overflow. An expression such as
+`CAST(i.text_value AS BIGINT)` can fail on a reading that no request
+would use. The direct search excludes such casts, division and
+`abs` on signed integers.
+
 You can replace either or both `VALUES` inputs above with in-memory tables
 or Parquet tables. The direct search can read each table once, including
-through aliases, column projections and safe filters. A scan may read
+through aliases, safe projections and safe filters. A scan may read
 multiple files and partitions. Other providers must guarantee a bounded
 scan whose rows are independent of the current request.
 

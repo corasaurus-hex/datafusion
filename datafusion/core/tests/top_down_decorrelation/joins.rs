@@ -322,6 +322,50 @@ async fn lateral_asof_uses_captured_equality_as_a_join_key() -> DFResult<()> {
 }
 
 #[tokio::test]
+async fn lateral_asof_guards_a_captured_key_without_filtering_requests() -> DFResult<()> {
+    let ctx = enabled();
+    for constraint in ["", "ON l.k = r.k", "USING (k)"] {
+        let sql = format!(
+            "SELECT l.id, l.k, r.ts FROM (VALUES
+               (1, 10, 1, true), (2, 10, 1, false), (3, 10, 1, NULL), (4, 10, NULL, true)
+             ) l(id, ts, k, active)
+             ASOF JOIN LATERAL (
+               SELECT i.ts, i.k FROM (VALUES (7, 1), (9, NULL)) i(ts, k)
+               WHERE i.k = l.k AND l.active
+             ) r MATCH_CONDITION (l.ts >= r.ts) {constraint} ORDER BY l.id"
+        );
+        let frame = ctx.sql(&sql).await?;
+        let plan = frame.clone().into_optimized_plan()?;
+        assert_eq!(plan.schema(), frame.logical_plan().schema());
+        assert!(
+            !plan.exists(|node| Ok(matches!(node, LogicalPlan::MaterializedCte(_))))?,
+            "{}",
+            plan.display_indent()
+        );
+        let rendered = datafusion::sql::unparser::plan_to_sql(&plan)?.to_string();
+        if constraint.starts_with("USING") {
+            assert!(rendered.contains("USING(k)"), "{rendered}");
+        }
+        for df in [frame, ctx.sql(&rendered).await?] {
+            datafusion::assert_batches_eq!(
+                [
+                    "+----+---+----+",
+                    "| id | k | ts |",
+                    "+----+---+----+",
+                    "| 1  | 1 | 7  |",
+                    "| 2  | 1 |    |",
+                    "| 3  | 1 |    |",
+                    "| 4  |   |    |",
+                    "+----+---+----+"
+                ],
+                &df.collect().await?
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn lateral_asof_keeps_inherited_and_extra_using_keys_in_the_domain() -> DFResult<()>
 {
     let ctx = enabled();
@@ -488,10 +532,203 @@ async fn lateral_asof_reads_each_observation_once_for_256_limits() -> DFResult<(
 }
 
 #[tokio::test]
-async fn lateral_asof_keeps_computed_and_disjunctive_filters_in_the_domain()
--> DFResult<()> {
+async fn lateral_asof_projects_computed_bounds() -> DFResult<()> {
+    check_computed_bounds(false).await
+}
+
+#[cfg(feature = "parquet")]
+#[tokio::test]
+async fn lateral_asof_projects_computed_parquet_bounds() -> DFResult<()> {
+    check_computed_bounds(true).await
+}
+
+async fn check_computed_bounds(parquet: bool) -> DFResult<()> {
+    use datafusion::logical_expr::ExprSchemable;
+
     let ctx = enabled();
-    for predicate in ["i.v + 1 < l.hi", "i.v < l.hi OR i.v = 1"] {
+    let dir = tempfile::tempdir()?;
+    for (table, rows) in [
+        (
+            "requests",
+            "(VALUES (1,10,2,true), (2,10,4,true), (3,10,4,false),
+                          (4,10,4,NULL), (5,10,NULL,true))",
+        ),
+        (
+            "observations",
+            "(VALUES (1,7,1,true), (2,9,3,true), (3,10,1,false))",
+        ),
+    ] {
+        let source = format!(
+            "SELECT *, CAST(v AS INT) AS small_v FROM {rows} t(id, ts, v, active)"
+        );
+        if parquet {
+            let path = dir.path().join(format!("{table}.parquet"));
+            ctx.sql(&format!(
+                "COPY ({source}) TO '{}' STORED AS PARQUET",
+                path.display()
+            ))
+            .await?
+            .collect()
+            .await?;
+            ctx.sql(&format!(
+                "CREATE EXTERNAL TABLE {table} STORED AS PARQUET LOCATION '{}'",
+                path.display()
+            ))
+            .await?;
+        } else {
+            ctx.sql(&format!("CREATE TABLE {table} AS {source}"))
+                .await?;
+        }
+    }
+    for (value, limit, guard) in [
+        ("i.v * 1", "l.v - 0", "AND l.active"),
+        ("CAST(i.small_v AS BIGINT)", "l.v", "AND l.active"),
+        ("i.v", "CAST(l.small_v AS BIGINT)", "AND l.active"),
+        ("CASE WHEN i.ts = 7 THEN i.v END", "l.v", "AND l.active"),
+        ("i.v", "CASE WHEN l.active THEN l.v END", ""),
+        ("i.v + 1", "l.v + 1", "AND l.active"),
+    ] {
+        let sql = format!(
+            "SELECT l.id, r.ts, r.reading FROM requests l
+             ASOF JOIN LATERAL (
+               SELECT i.ts, {value} AS reading FROM observations i
+               WHERE i.ts < 10 AND {value} < {limit} {guard}
+             ) r MATCH_CONDITION (l.ts >= r.ts) ORDER BY l.id"
+        );
+        let frame = ctx.sql(&sql).await?;
+        let plan = frame
+            .clone()
+            .into_optimized_plan()
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        assert_eq!(plan.schema(), frame.logical_plan().schema());
+        let mut joins = 0;
+        plan.apply(|node| {
+            if let LogicalPlan::AsOfJoin(join) = node {
+                joins += 1;
+                let bound = join
+                    .bound
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{}", plan.display_indent()));
+                assert_eq!(bound.right, col("r.reading"));
+                assert_eq!(bound.left.get_type(join.left.schema())?, DataType::Int64);
+                assert_eq!(bound.right.get_type(join.right.schema())?, DataType::Int64);
+            }
+            assert!(
+                !matches!(node, LogicalPlan::MaterializedCte(_)),
+                "{}",
+                plan.display_indent()
+            );
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        assert_eq!(joins, 1);
+        let (first, time, second) = match value {
+            "i.v + 1" => (2, 9, 4),
+            "CASE WHEN i.ts = 7 THEN i.v END" => (1, 7, 1),
+            _ => (1, 9, 3),
+        };
+        let direct = frame.clone().collect().await?;
+        for input in [frame.logical_plan(), &plan] {
+            let rendered = datafusion::sql::unparser::plan_to_sql(input)?.to_string();
+            let parsed = ctx.sql(&rendered).await?;
+            assert_eq!(parsed.logical_plan().schema(), input.schema(), "{rendered}");
+            let rows = parsed
+                .collect()
+                .await
+                .unwrap_or_else(|error| panic!("{rendered}: {error}"));
+            assert_eq!(
+                datafusion::common::test_util::batches_to_string(&rows),
+                datafusion::common::test_util::batches_to_string(&direct),
+                "{rendered}"
+            );
+            datafusion::assert_batches_eq!(
+                [
+                    "+----+----+---------+",
+                    "| id | ts | reading |",
+                    "+----+----+---------+",
+                    &format!("| 1  | 7  | {first}       |"),
+                    &format!("| 2  | {time}  | {second}       |"),
+                    "| 3  |    |         |",
+                    "| 4  |    |         |",
+                    "| 5  |    |         |",
+                    "+----+----+---------+"
+                ],
+                &rows
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn lateral_asof_rejects_unsafe_expression_movement() -> DFResult<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let ctx = enabled();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    ctx.register_udf(create_udf(
+        "record_bound",
+        vec![DataType::Int64],
+        DataType::Int64,
+        Volatility::Volatile,
+        Arc::new(move |args| {
+            observed.fetch_add(
+                ColumnarValue::values_to_arrays(args)?[0].len(),
+                Ordering::Relaxed,
+            );
+            Ok(args[0].clone())
+        }),
+    ));
+    for predicate in [
+        "CAST(i.bad AS BIGINT) < l.v",
+        "CAST(i.v AS INT) < l.v",
+        "ABS(i.v) < l.v",
+        "i.v / i.zero < l.v",
+        "i.v / -1 < l.v",
+        "-i.v < l.v",
+        "CAST(i.v AS BIGINT UNSIGNED) < CAST(l.v AS BIGINT UNSIGNED)",
+        "i.v * 2 < l.v AND i.v - 1 > l.v",
+        "CASE WHEN i.zero <> 0 THEN i.v / i.zero ELSE i.v END < l.v",
+        "record_bound(i.v) < l.v",
+        "i.v < record_bound(l.v)",
+        "i.v < l.v AND record_bound(l.v) > 0",
+        "CAST(i.v AS TIMESTAMP) < CAST(l.v AS TIMESTAMP)",
+        "i.v < CAST(l.bad AS BIGINT)",
+        "i.v < l.v / l.zero",
+        "CASE WHEN i.zero = 0 THEN i.v ELSE record_bound(i.v) END < l.v",
+    ] {
+        let sql = format!(
+            "SELECT r.ts FROM (SELECT 10 AS ts, 4 AS v, 'bad' AS bad, 0 AS zero WHERE FALSE) l
+             ASOF JOIN LATERAL (
+               SELECT i.ts FROM (VALUES (9, -9223372036854775808, 'bad', 0)) i(ts, v, bad, zero)
+               WHERE {predicate}
+             ) r MATCH_CONDITION (l.ts >= r.ts)"
+        );
+        let error = ctx.sql(&sql).await?.into_optimized_plan().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("requires a bounded, decorrelatable plan"),
+            "{sql}: {error}"
+        );
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    let sql = "SELECT CASE WHEN r.ts IS NOT NULL THEN record_bound(r.ts) END
+        FROM (VALUES (10,2), (10,2), (10,NULL)) l(ts,v)
+        ASOF JOIN LATERAL (
+          SELECT i.ts FROM (VALUES (7,1), (9,3)) i(ts,v)
+          WHERE i.v + 1 <= l.v
+        ) r MATCH_CONDITION (l.ts >= r.ts)";
+    ctx.sql(sql).await?.collect().await?;
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn lateral_asof_keeps_mixed_and_disjunctive_filters_in_the_domain() -> DFResult<()>
+{
+    let ctx = enabled();
+    for predicate in ["i.v + l.hi < l.hi + l.hi", "i.v < l.hi OR i.v = 1"] {
         let sql = format!(
             "SELECT l.id, r.ts FROM (VALUES (1, 10, 3), (2, 10, 5)) l(id, ts, hi)
              ASOF JOIN LATERAL (

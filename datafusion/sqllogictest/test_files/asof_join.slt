@@ -1008,5 +1008,34 @@ ORDER BY l.id;
 1 7
 2 9
 
+# Int64 addition, subtraction and multiplication wrap at the signed limits.
+query II
+SELECT l.id, r.ts FROM (VALUES
+  (1, 10, 9223372036854775807, true),
+  (2, 10, -9223372036854775808, true),
+  (3, 10, 1, NULL), (4, 10, 1, true)
+) l(id, ts, v, active)
+ASOF JOIN LATERAL (
+  SELECT i.ts, i.v * 2 AS doubled FROM (VALUES
+    (7, 9223372036854775807), (9, 1)
+  ) i(ts, v) WHERE i.v * 2 < CASE WHEN l.active THEN l.v - 1 END
+) r MATCH_CONDITION (l.ts >= r.ts)
+ORDER BY l.id;
+----
+1 9
+2 9
+3 NULL
+4 7
+
+query I
+SELECT r.ts FROM (VALUES (10, 1)) l(ts, v)
+ASOF JOIN LATERAL (
+  SELECT i.ts, i.v + 1 AS next_v FROM (VALUES
+    (7, 9223372036854775807), (9, 1)
+  ) i(ts, v) WHERE i.v + 1 < l.v
+) r MATCH_CONDITION (l.ts >= r.ts);
+----
+7
+
 statement ok
 RESET datafusion.optimizer.enable_top_down_decorrelation;

@@ -249,26 +249,37 @@ fn exact_type(data_type: &DataType) -> bool {
 // The eager bounded route can change which rows evaluate an expression.
 // Restrict it to repeatable operations that cannot fail on those rows.
 pub(super) fn total(expr: &Expr, schema: &DFSchema, outer: bool) -> Result<bool> {
-    total_with_consumers(expr, schema, outer, &|_| Ok(false))
+    total_with_consumers(expr, schema, Totality::Domain { outer }, &|_| Ok(false))
+}
+
+#[derive(Clone, Copy)]
+enum Totality {
+    Domain { outer: bool },
+    DirectAsOf,
 }
 
 fn total_with_consumers(
     expr: &Expr,
     schema: &DFSchema,
-    outer: bool,
+    scope: Totality,
     admit_consumer: &impl Fn(&Expr) -> Result<bool>,
 ) -> Result<bool> {
-    let total = |expr| total_with_consumers(expr, schema, outer, admit_consumer);
+    let total = |expr| total_with_consumers(expr, schema, scope, admit_consumer);
     Ok(match expr {
         Expr::Column(_) | Expr::Literal(_, _) => true,
-        Expr::OuterReferenceColumn(field, _) => outer && exact_type(field.data_type()),
+        Expr::OuterReferenceColumn(field, _) => match scope {
+            Totality::Domain { outer } => outer && exact_type(field.data_type()),
+            Totality::DirectAsOf => {
+                AsOfJoin::supports_bound(field.data_type(), field.data_type())
+            }
+        },
         Expr::Alias(alias) => total(&alias.expr)?,
-        Expr::BinaryExpr(BinaryExpr {
-            left,
-            op: Operator::Plus,
-            right,
-        }) => {
-            // The ordinary SQL Int64 addition kernel wraps on overflow.
+        Expr::BinaryExpr(BinaryExpr { left, op, right })
+            if *op == Operator::Plus
+                || matches!(scope, Totality::DirectAsOf)
+                    && matches!(op, Operator::Minus | Operator::Multiply) =>
+        {
+            // Ordinary SQL uses the wrapping Int64 kernels for these operators.
             left.get_type(schema)? == DataType::Int64
                 && right.get_type(schema)? == DataType::Int64
                 && total(left)?
@@ -324,6 +335,10 @@ fn total_with_consumers(
                 && (&source == target
                     || matches!(cast.expr.as_ref(), Expr::Literal(value, _) if value.cast_to(target).is_ok())
                     || source == DataType::Null
+                    || (matches!(scope, Totality::DirectAsOf)
+                        && source.is_integer() && target.is_integer()
+                        && (source.is_unsigned_integer() || target.is_signed_integer())
+                        && source.primitive_width() < target.primitive_width())
                     // Arrow's integer formatter can represent every signed or
                     // unsigned integer as UTF-8, and propagates NULL unchanged.
                     || (source.is_integer() && target.is_string())
@@ -552,7 +567,14 @@ fn finite(
                 };
                 if !(independent
                     || outside && retained_projection(expr, &admit_consumer)?
-                    || total_with_consumers(expr, schema, dependencies, &admit_consumer)?
+                    || total_with_consumers(
+                        expr,
+                        schema,
+                        Totality::Domain {
+                            outer: dependencies,
+                        },
+                        &admit_consumer,
+                    )?
                     || aggregate_admission.recursive_step
                         && sharing::iteration_projection(
                             expr,
