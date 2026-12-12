@@ -146,6 +146,11 @@ pub(super) fn rewrite(
             },
         ),
     };
+    join_applies.extend(&cte_applies);
+    let mut frontier = Frontier::new(index, &plan, time_zone, join_applies)?;
+    if lateral_asof {
+        frontier.classify_asof_inputs()?;
+    }
     let admission = if admissible && finite(&plan, true, true, aggregate_admission)? {
         Admission::Bounded
     } else if let Some(join) = streaming_equality(&plan, index)? {
@@ -156,8 +161,6 @@ pub(super) fn rewrite(
 
     let result = match admission {
         Admission::Bounded => {
-            join_applies.extend(cte_applies);
-            let mut frontier = Frontier::new(index, &plan, time_zone, join_applies)?;
             let result = frontier.rewrite(&plan, InputEdge::Root, None)?;
             if frontier.processed.len() != index.dependencies.len() {
                 return internal_err!(
@@ -186,7 +189,7 @@ pub(super) fn rewrite(
         Admission::Original if !cte_applies.is_empty() => {
             return sharing::unsupported_cte();
         }
-        Admission::Original if !join_applies.is_empty() => {
+        Admission::Original if !frontier.join_applies.is_empty() => {
             return datafusion_common::not_impl_err!(
                 "No occurrence-preserving plan for this observable join evaluation"
             );
@@ -912,6 +915,7 @@ struct Frontier<'a> {
     join_applies: BTreeSet<usize>,
     names: HashSet<String>,
     next_name: usize,
+    asof_inputs: BTreeMap<usize, asof::AsOfInput>,
     processed: BTreeSet<usize>,
 }
 
@@ -984,6 +988,7 @@ impl<'a> Frontier<'a> {
             join_applies,
             names,
             next_name: 0,
+            asof_inputs: BTreeMap::new(),
             processed: BTreeSet::new(),
         })
     }

@@ -468,10 +468,11 @@ impl Frontier<'_> {
         let mut slots = self.binding_slots(&left, id)?;
         let dependency = &self.index.dependencies[id];
         let keys = if let LogicalPlan::AsOfJoin(join) = original
-            && !dependency.accesses.is_empty()
-            && let Some(input) = self.flat_asof_input(id)?
+            && let Some(input) = self.asof_inputs.remove(&id)
         {
-            if let Some(result) = self.ordered_asof(original, join, &left, id, input)? {
+            if let asof::AsOfInput::Direct(input) = input
+                && let Some(result) = self.direct_asof(original, join, &left, input)?
+            {
                 return Ok(result);
             }
             add_asof_domain_keys(join, dependency, &left.output, &mut slots)?

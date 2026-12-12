@@ -270,6 +270,120 @@ async fn lateral_asof_restricts_candidates_by_both_keys() -> DFResult<()> {
 }
 
 #[tokio::test]
+async fn lateral_asof_uses_captured_equality_as_a_join_key() -> DFResult<()> {
+    let ctx = enabled();
+    for (projection, predicate, constraint) in [
+        ("i.ts", "i.g = l.k", ""),
+        ("i.ts, i.g AS k", "l.k = i.g", "USING (k)"),
+    ] {
+        let sql = format!(
+            "SELECT l.id, r.ts
+             FROM (VALUES (1, 10, 1), (2, 10, 1), (3, 10, NULL), (4, 10, 3)) l(id, ts, k)
+             ASOF JOIN LATERAL (
+               SELECT {projection} FROM (VALUES (7, 1), (8, NULL), (9, 2), (10, 1)) i(ts, g)
+               WHERE {predicate} AND i.ts < 10
+             ) r MATCH_CONDITION (l.ts >= r.ts) {constraint}
+             ORDER BY l.id"
+        );
+        let frame = ctx.sql(&sql).await?;
+        let plan = frame.clone().into_optimized_plan()?;
+        assert_eq!(plan.schema(), frame.logical_plan().schema());
+        let mut joins = 0;
+        plan.apply(|node| {
+            if let LogicalPlan::AsOfJoin(join) = node {
+                joins += 1;
+                assert_eq!(join.on.len(), 1, "{}", plan.display_indent());
+                assert_eq!(join.on[0].0, col("l.k"));
+                assert!(join.bound.is_none());
+            }
+            assert!(
+                !matches!(node, LogicalPlan::MaterializedCte(_)),
+                "{}",
+                plan.display_indent()
+            );
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        assert_eq!(joins, 1);
+        datafusion::assert_batches_eq!(
+            [
+                "+----+----+",
+                "| id | ts |",
+                "+----+----+",
+                "| 1  | 7  |",
+                "| 2  | 7  |",
+                "| 3  |    |",
+                "| 4  |    |",
+                "+----+----+",
+            ],
+            &frame.collect().await?
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn lateral_asof_keeps_inherited_and_extra_using_keys_in_the_domain() -> DFResult<()>
+{
+    let ctx = enabled();
+    for (sql, second) in [
+        (
+            "SELECT o.k, j.ts FROM (VALUES (1), (2)) o(k)
+          CROSS JOIN LATERAL (
+            SELECT r.ts FROM (VALUES (1, 10)) l(k, ts)
+            ASOF JOIN LATERAL (
+              SELECT i.ts FROM (VALUES (7, 1, 1), (9, 1, 2)) i(ts, k, g)
+              WHERE i.k = l.k AND i.g = o.k
+            ) r MATCH_CONDITION (l.ts >= r.ts)
+          ) j ORDER BY o.k",
+            "| 2 | 9  |",
+        ),
+        (
+            "SELECT l.k, r.ts FROM (VALUES (1, 10, 2), (2, 10, 2)) l(k, ts, g)
+          ASOF JOIN LATERAL (
+            SELECT i.k, i.ts FROM (VALUES (1, 7, 2), (1, 9, 1), (2, 8, 1)) i(k, ts, g)
+            WHERE i.g = l.g
+          ) r MATCH_CONDITION (l.ts >= r.ts) USING (k) ORDER BY l.k",
+            "| 2 |    |",
+        ),
+    ] {
+        let frame = ctx.sql(sql).await?;
+        let plan = frame.clone().into_optimized_plan()?;
+        assert!(plan.exists(|node| Ok(matches!(node, LogicalPlan::MaterializedCte(_))))?);
+        datafusion::assert_batches_eq!(
+            [
+                "+---+----+",
+                "| k | ts |",
+                "+---+----+",
+                "| 1 | 7  |",
+                second,
+                "+---+----+"
+            ],
+            &frame.collect().await?
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn lateral_asof_rejects_a_volatile_sibling() -> DFResult<()> {
+    let branch = "SELECT r.ts FROM (VALUES (1, 10)) l(k, ts)
+        ASOF JOIN LATERAL (
+          SELECT i.ts FROM (VALUES (7, 1)) i(ts, k) WHERE i.k = l.k
+        ) r MATCH_CONDITION (l.ts >= r.ts)";
+    let volatile = branch.replace("i.k = l.k", "i.k = l.k AND random() < 1");
+    let frame = enabled()
+        .sql(&format!("{branch} UNION ALL {volatile}"))
+        .await?;
+    let err = frame.collect().await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("requires a bounded, decorrelatable plan"),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn asof_roundtrip_preserves_lateral_eligibility() -> DFResult<()> {
     let ctx = enabled();
     let frame = ctx

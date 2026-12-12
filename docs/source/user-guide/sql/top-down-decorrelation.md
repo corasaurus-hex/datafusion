@@ -75,6 +75,36 @@ ORDER BY o.id;
 RESET datafusion.optimizer.enable_top_down_decorrelation;
 ```
 
+## Equality keys in an ASOF join
+
+In an [ASOF JOIN LATERAL](select.md#asof-join-lateral), the optimizer can use
+an equality such as `i.k = l.k` as a join key without building a table of
+distinct bindings. Each request still gets its own result. Both requests
+for key `1` below match time `7`. The request with a `NULL` key has no
+match, even though the readings include a `NULL` key.
+
+```sql
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+SELECT l.id, r.ts
+FROM (VALUES (1, 10, 1), (2, 10, 1), (3, 10, NULL)) AS l(id, ts, k)
+ASOF JOIN LATERAL (
+  SELECT i.ts
+  FROM (VALUES (7, 1), (8, NULL), (9, 2)) AS i(ts, k)
+  WHERE i.k = l.k
+) AS r MATCH_CONDITION (l.ts >= r.ts)
+ORDER BY l.id;
+
+RESET datafusion.optimizer.enable_top_down_decorrelation;
+```
+
+The equality must compare a column of the immediate left input with a
+right column of the same supported type. The right query can rename or
+omit that column in its output. A `LIMIT` inside the right query can change
+which readings compete, so the optimizer keeps the binding relation in
+that case. It also keeps the binding relation if moving the equality would
+add a column to a `USING` list.
+
 ## Supported plans and limits
 
 - The optimizer uses a bounded input when it needs to build a distinct binding
