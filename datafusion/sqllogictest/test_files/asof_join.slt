@@ -955,3 +955,48 @@ DROP TABLE asof_dec_left;
 
 statement ok
 DROP TABLE asof_dec_right;
+
+statement ok
+SET datafusion.optimizer.enable_top_down_decorrelation = true;
+
+# Prices a cent apart straddle 2^64 in the stored coefficients.
+statement ok
+CREATE TABLE price_caps AS
+SELECT id, 10 AS ts, CAST(amount AS DECIMAL(38, 2)) AS budget
+FROM (VALUES (1, '184467440737095516.16'), (2, '184467440737095516.17')) l(id, amount);
+
+statement ok
+CREATE TABLE quotes AS
+SELECT ts, CAST(amount AS DECIMAL(38, 2)) AS price
+FROM (VALUES (7, '184467440737095516.15'), (9, '184467440737095516.16')) i(ts, amount);
+
+query II
+SELECT l.id, r.ts FROM price_caps l
+ASOF JOIN LATERAL (
+  SELECT ts, price FROM quotes i WHERE i.price < l.budget
+) r MATCH_CONDITION (l.ts >= r.ts)
+ORDER BY l.id;
+----
+1 7
+2 9
+
+query I
+SELECT r.ts
+FROM (VALUES (10, TIMESTAMP '1970-01-01 00:00:00')) l(ts, cutoff)
+ASOF JOIN LATERAL (
+  SELECT ts FROM (VALUES
+    (7, TIMESTAMP '1969-12-31 23:59:59.999999999'),
+    (9, TIMESTAMP '1970-01-01 00:00:00.000000001')
+  ) i(ts, recorded) WHERE i.recorded <= l.cutoff
+) r MATCH_CONDITION (l.ts >= r.ts);
+----
+7
+
+statement ok
+DROP TABLE price_caps;
+
+statement ok
+DROP TABLE quotes;
+
+statement ok
+RESET datafusion.optimizer.enable_top_down_decorrelation;

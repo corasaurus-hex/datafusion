@@ -521,3 +521,65 @@ async fn lateral_asof_keeps_non_column_and_unsupported_bounds_in_the_domain()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn lateral_asof_compares_exact_bounds_independently_of_time() -> DFResult<()> {
+    let ctx = enabled();
+    for ty in [
+        "Timestamp(Nanosecond, None)",
+        r#"Timestamp(Microsecond, Some("UTC"))"#,
+        "Time32(Millisecond)",
+        "Time64(Nanosecond)",
+        "Duration(Second)",
+        "Decimal32(9, 2)",
+        "Decimal64(18, 2)",
+        "Decimal128(38, 2)",
+    ] {
+        let value = if ty.starts_with("Time32") {
+            "CAST(v AS INT)"
+        } else {
+            "v"
+        };
+        ctx.sql(&format!(
+            "CREATE OR REPLACE TABLE readings AS
+             SELECT ts, arrow_cast({value}, '{ty}') AS v
+             FROM (VALUES (7, 1), (9, 3), (10, NULL)) i(ts,v)"
+        ))
+        .await?;
+        ctx.sql(&format!(
+            "CREATE OR REPLACE TABLE requests AS
+             SELECT id, 10 AS ts, arrow_cast({value}, '{ty}') AS hi
+             FROM (VALUES (1, 3), (2, 4), (3, NULL)) i(id,v)"
+        ))
+        .await?;
+        let frame = ctx
+            .sql(
+                "SELECT l.id, r.ts FROM requests l
+             ASOF JOIN LATERAL (
+               SELECT i.ts FROM readings i WHERE i.v < l.hi
+             ) r MATCH_CONDITION (l.ts >= r.ts) ORDER BY l.id",
+            )
+            .await?;
+        let plan = frame.clone().into_optimized_plan()?;
+        assert!(
+            plan.exists(|node| Ok(
+                matches!(node, LogicalPlan::AsOfJoin(join) if join.bound.is_some())
+            ))?,
+            "{ty}: {}",
+            plan.display_indent()
+        );
+        datafusion::assert_batches_eq!(
+            [
+                "+----+----+",
+                "| id | ts |",
+                "+----+----+",
+                "| 1  | 7  |",
+                "| 2  | 9  |",
+                "| 3  |    |",
+                "+----+----+"
+            ],
+            &frame.collect().await?
+        );
+    }
+    Ok(())
+}

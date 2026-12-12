@@ -699,6 +699,65 @@ async fn lateral_asof_reads_parquet_on_either_side() -> DFResult<()> {
     Ok(())
 }
 
+#[cfg(feature = "parquet")]
+#[tokio::test]
+async fn lateral_asof_validates_a_decimal_parquet_bound() -> DFResult<()> {
+    use datafusion::common::tree_node::Transformed;
+    use datafusion::logical_expr::{LogicalPlan, col, lit};
+
+    let ctx = enabled()?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("readings.parquet");
+    ctx.sql(&format!(
+        "COPY (SELECT ts, CAST(v AS DECIMAL(20,2)) AS v FROM (VALUES (7,1),(9,3)) i(ts,v))
+         TO '{}' STORED AS PARQUET", path.display()
+    ))
+    .await?
+    .collect()
+    .await?;
+    ctx.register_parquet("readings", path.to_str().unwrap(), Default::default())
+        .await?;
+    ctx.sql(
+        "CREATE TABLE requests AS SELECT 10 AS ts, CAST(2 AS DECIMAL(20,2)) AS hi,
+             CAST(2 AS DECIMAL(20,3)) AS other_scale",
+    )
+    .await?;
+    let sql = "SELECT r.ts FROM requests l
+        ASOF JOIN LATERAL (SELECT i.ts FROM readings i WHERE l.hi > i.v) r
+        MATCH_CONDITION (l.ts >= r.ts)";
+    assert_eq!(first_column(&ctx.sql(sql).await?.collect().await?)?, [7]);
+    let filtered = ctx
+        .sql(sql)
+        .await?
+        .into_unoptimized_plan()
+        .transform_up_with_subqueries(|plan| match plan {
+            LogicalPlan::TableScan(mut scan) if scan.table_name.table() == "readings" => {
+                scan.filters.push(col("ts").lt(lit(9i64)));
+                Ok(Transformed::yes(LogicalPlan::TableScan(scan)))
+            }
+            plan => Ok(Transformed::no(plan)),
+        })?;
+    assert!(filtered.transformed);
+    for rejected in [
+        filtered.data,
+        ctx.sql(&sql.replace("l.hi", "l.other_scale"))
+            .await?
+            .into_unoptimized_plan(),
+        ctx.sql(&sql.replace("l.hi > i.v", "l.hi > i.v AND random() < 0.5"))
+            .await?
+            .into_unoptimized_plan(),
+    ] {
+        let error = ctx.state().optimize(&rejected).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("requires a bounded, decorrelatable plan"),
+            "{error}"
+        );
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 struct Observations {
     schema: arrow::datatypes::SchemaRef,

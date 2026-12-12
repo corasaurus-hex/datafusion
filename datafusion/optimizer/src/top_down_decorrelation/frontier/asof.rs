@@ -28,40 +28,109 @@ struct Comparison {
     right: usize,
 }
 
-fn flat_child(plan: &LogicalPlan) -> Result<Option<&Arc<LogicalPlan>>> {
+struct CapturedComparison<'a> {
+    field: &'a FieldRef,
+    outer: &'a Column,
+    op: Operator,
+    right: usize,
+}
+
+fn asof_comparison<'a>(
+    predicate: &'a Expr,
+    right: &DFSchema,
+) -> Result<Option<CapturedComparison<'a>>> {
+    let Expr::BinaryExpr(expr) = predicate else {
+        return Ok(None);
+    };
+    let (field, outer, op, column) = match (expr.left.as_ref(), expr.right.as_ref()) {
+        (Expr::OuterReferenceColumn(field, outer), Expr::Column(column)) => {
+            (field, outer, expr.op, column)
+        }
+        (Expr::Column(column), Expr::OuterReferenceColumn(field, outer)) => {
+            let Some(op) = expr.op.swap() else {
+                return Ok(None);
+            };
+            (field, outer, op, column)
+        }
+        _ => return Ok(None),
+    };
+    let right_slot = right.index_of_column(column)?;
+    let left_type = field.data_type();
+    let right_type = right.field(right_slot).data_type();
+    let supported = match op {
+        Operator::Eq => exact_type(left_type) && left_type == right_type,
+        Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq => {
+            AsOfJoin::supports_bound(left_type, right_type)
+        }
+        _ => false,
+    };
+    Ok(supported.then_some(CapturedComparison {
+        field,
+        outer,
+        op,
+        right: right_slot,
+    }))
+}
+
+fn flat_child(plan: &LogicalPlan) -> Result<Option<(&Arc<LogicalPlan>, bool)>> {
     Ok(match plan {
-        LogicalPlan::SubqueryAlias(alias) => Some(&alias.input),
+        LogicalPlan::SubqueryAlias(alias) => Some((&alias.input, false)),
         LogicalPlan::Projection(projection)
             if projection
                 .expr
                 .iter()
                 .all(|e| matches!(unalias(e), Expr::Column(_))) =>
         {
-            Some(&projection.input)
+            Some((&projection.input, false))
         }
-        LogicalPlan::Filter(filter)
-            if total(&filter.predicate, filter.input.schema(), true)? =>
-        {
-            Some(&filter.input)
+        LogicalPlan::Filter(filter) => {
+            let schema = filter.input.schema();
+            let mut requires_bound = false;
+            for predicate in split_conjunction(&filter.predicate) {
+                if total(predicate, schema, true)? {
+                    continue;
+                }
+                if asof_comparison(predicate, schema)?.is_none() {
+                    return Ok(None);
+                }
+                requires_bound = true;
+            }
+            Some((&filter.input, requires_bound))
         }
         _ => None,
     })
 }
 
-// A non-memory scan under these operators still needs a direct search.
-// The same scan in a sibling branch has its own admission check.
-pub(super) fn deferred_scan(mut plan: &LogicalPlan) -> Result<Option<&TableScan>> {
-    while let Some(child) = flat_child(plan)? {
+pub(super) enum DeferredInput<'a> {
+    Scan(&'a TableScan),
+    Bound,
+}
+
+// A direct search can compare a captured value even if we have no proof
+// that a distinct binding relation would preserve it.
+pub(super) fn deferred_input(
+    mut plan: &LogicalPlan,
+    side: JoinSide,
+) -> Result<Option<DeferredInput<'_>>> {
+    let mut requires_bound = false;
+    while let Some((child, bound)) = flat_child(plan)? {
+        if bound && side != JoinSide::Right {
+            return Ok(None);
+        }
+        requires_bound |= bound;
         plan = child;
     }
     Ok(match plan {
         LogicalPlan::TableScan(scan)
-            if scan.filters.is_empty()
-                && !scan.source.is_bounded_memory_scan()
-                && scan.source.cte_work_table_name().is_none() =>
+            if scan.filters.is_empty() && scan.source.cte_work_table_name().is_none() =>
         {
-            Some(scan)
+            if scan.source.is_bounded_memory_scan() {
+                requires_bound.then_some(DeferredInput::Bound)
+            } else {
+                Some(DeferredInput::Scan(scan))
+            }
         }
+        LogicalPlan::Values(_) if requires_bound => Some(DeferredInput::Bound),
         _ => None,
     })
 }
@@ -87,11 +156,18 @@ impl<'a> Frontier<'a> {
                 AsOfInput::KeyedDomain
             };
         }
-        for operand in [&join.left, &dependency.right.plan] {
-            if let Some(scan) = deferred_scan(operand)?
-                && !(matches!(input, AsOfInput::Direct(_))
-                    && dependency.parent.is_none()
-                    && scan.source.supports_single_bounded_scan())
+        for (operand, side) in [
+            (&join.left, JoinSide::Left),
+            (&dependency.right.plan, JoinSide::Right),
+        ] {
+            let Some(requirement) = deferred_input(operand, side)? else {
+                continue;
+            };
+            if !matches!(input, AsOfInput::Direct(_)) || dependency.parent.is_some() {
+                return unsupported_lateral_asof();
+            }
+            if let DeferredInput::Scan(scan) = requirement
+                && !scan.source.supports_single_bounded_scan()
             {
                 return unsupported_lateral_asof();
             }
@@ -105,7 +181,7 @@ impl<'a> Frontier<'a> {
         let mut source = &self.index.dependencies[id].right.plan;
         let mut edge = InputEdge::Dependent(id);
         let mut path = vec![];
-        while let Some(input) = flat_child(source)? {
+        while let Some((input, _)) = flat_child(source)? {
             let operator = self.operators[&edge];
             path.push((source.as_ref(), operator));
             source = input;
@@ -120,61 +196,13 @@ impl<'a> Frontier<'a> {
         Ok(Some(FlatInput { source, path }))
     }
 
-    fn asof_comparison(
-        &self,
-        predicate: &Expr,
-        operator: OperatorId,
-        owner: Evaluation,
-        right: &DFSchema,
-    ) -> Result<Option<Comparison>> {
-        let Expr::BinaryExpr(expr) = predicate else {
-            return Ok(None);
-        };
-        let (field, outer, op, column) = match (expr.left.as_ref(), expr.right.as_ref()) {
-            (Expr::OuterReferenceColumn(field, outer), Expr::Column(column)) => {
-                (field, outer, expr.op, column)
-            }
-            (Expr::Column(column), Expr::OuterReferenceColumn(field, outer)) => {
-                let Some(op) = expr.op.swap() else {
-                    return Ok(None);
-                };
-                (field, outer, op, column)
-            }
-            _ => return Ok(None),
-        };
-        let binding = self.binding(operator, field, outer)?;
-        let BindingSlot::Value(slot) = binding.slot else {
-            return Ok(None);
-        };
-        if binding.owner != owner {
-            return Ok(None);
-        }
-        // The totality check proved identical operand types. Ordered search
-        // supports a narrower set than the general comparison kernels.
-        let ty = field.data_type();
-        if op != Operator::Eq
-            && !(matches!(
-                op,
-                Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
-            ) && (ty.is_integer()
-                || matches!(ty, DataType::Date32 | DataType::Date64)))
-        {
-            return Ok(None);
-        }
-        Ok(Some(Comparison {
-            left: slot,
-            op,
-            right: right.index_of_column(column)?,
-        }))
-    }
-
     fn direct_asof_input(
         &mut self,
         id: usize,
         input: FlatInput<'_>,
     ) -> Result<Option<DirectInput>> {
         if self.join_applies.contains(&id)
-            || deferred_scan(input.source)?.is_none()
+            || deferred_input(input.source, JoinSide::Right)?.is_none()
                 && !finite(
                     input.source,
                     false,
@@ -202,10 +230,21 @@ impl<'a> Frontier<'a> {
                             local.push(predicate.clone());
                             continue;
                         }
-                        let Some(comparison) =
-                            self.asof_comparison(predicate, operator, owner, schema)?
-                        else {
+                        let Some(capture) = asof_comparison(predicate, schema)? else {
                             return Ok(None);
+                        };
+                        let binding =
+                            self.binding(operator, capture.field, capture.outer)?;
+                        let BindingSlot::Value(slot) = binding.slot else {
+                            return Ok(None);
+                        };
+                        if binding.owner != owner {
+                            return Ok(None);
+                        }
+                        let comparison = Comparison {
+                            left: slot,
+                            op: capture.op,
+                            right: capture.right,
                         };
                         if comparison.op == Operator::Eq {
                             keys.push(comparison);

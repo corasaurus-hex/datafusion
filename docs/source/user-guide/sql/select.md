@@ -465,9 +465,22 @@ copying observations for each distinct limit. An `ON` or `USING` clause
 still restricts the search to matching keys. Each left partition keeps
 a list of candidates that can grow to the size of the largest key group.
 
-This search supports one `<`, `<=`, `>`, or `>=` comparison between columns
-of the same integer, `Date32`, or `Date64` type. A comparison with a `NULL`
-operand never qualifies.
+The direct search supports one `<`, `<=`, `>`, or `>=` bound. A `NULL` on either side never
+qualifies. Both columns must have the same Arrow type, including its
+parameters. You can use the following types.
+
+- Signed and unsigned integers, `Date32` and `Date64`.
+- `Timestamp` and `Duration` in seconds, milliseconds, microseconds or
+  nanoseconds. Timestamps must also have identical time zone metadata.
+- `Time32` in seconds or milliseconds and `Time64` in microseconds or
+  nanoseconds.
+- `Decimal32`, `Decimal64` and `Decimal128` with matching precision and scale.
+  The search compares the stored coefficients without rounding.
+
+For example, `MATCH_CONDITION (l.ts >= r.ts)` can order readings by
+timestamp while `WHERE i.price < l.budget` tests a decimal price. The
+timestamp comparison says nothing about the two price columns. If their
+scales differ, the direct search cannot use them as a bound.
 
 You can replace either or both `VALUES` inputs above with in-memory tables
 or Parquet tables. The direct search can read each table once, including

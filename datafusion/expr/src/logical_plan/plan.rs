@@ -4947,7 +4947,7 @@ pub struct AsOfJoin {
     /// Ordered match condition.
     pub match_condition: Box<AsOfMatch>,
     /// Additional eligibility test applied before choosing the nearest match.
-    /// Both operands are columns of the same integer or date type.
+    /// Both columns must have the same supported type, including its metadata.
     pub bound: Option<Box<AsOfMatch>>,
     /// Whether equality keys came from `ON` or `USING`.
     pub join_constraint: JoinConstraint,
@@ -5039,6 +5039,42 @@ impl AsOfJoin {
         })
     }
 
+    /// True when the candidate search can compare the two columns without conversion.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn supports_bound(left: &DataType, right: &DataType) -> bool {
+        use arrow::datatypes::{
+            Decimal32Type, Decimal64Type, Decimal128Type, TimeUnit,
+            validate_decimal_precision_and_scale,
+        };
+        if left != right {
+            return false;
+        }
+        match *left {
+            DataType::Date32
+            | DataType::Date64
+            | DataType::Timestamp(_, _)
+            | DataType::Time32(TimeUnit::Second | TimeUnit::Millisecond)
+            | DataType::Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond)
+            | DataType::Duration(_) => true,
+            DataType::Decimal32(p, s) => {
+                validate_decimal_precision_and_scale::<Decimal32Type>(p, s).is_ok()
+            }
+            DataType::Decimal64(p, s) => {
+                validate_decimal_precision_and_scale::<Decimal64Type>(p, s).is_ok()
+            }
+            DataType::Decimal128(p, s) => {
+                validate_decimal_precision_and_scale::<Decimal128Type>(p, s).is_ok()
+            }
+            _ => left.is_integer(),
+        }
+    }
+
     /// Restricts eligible rows without changing the order of the time search.
     ///
     /// # Public Only for Internal Use:
@@ -5065,12 +5101,9 @@ impl AsOfJoin {
             }
             let left = bound.left.get_type(self.left.schema())?;
             let right = bound.right.get_type(self.right.schema())?;
-            if left != right
-                || !(left.is_integer()
-                    || matches!(left, DataType::Date32 | DataType::Date64))
-            {
+            if !Self::supports_bound(&left, &right) {
                 return plan_err!(
-                    "ASOF bound requires matching integer or date types, found {left} and {right}"
+                    "ASOF bound requires identical supported column types, found {left} and {right}"
                 );
             }
         }
@@ -7903,6 +7936,67 @@ mod tests {
             2
         );
         assert!(join.schema.field(2).is_nullable());
+        Ok(())
+    }
+
+    #[test]
+    fn asof_bound_preserves_type_metadata() -> Result<()> {
+        use DataType::{
+            Decimal32, Decimal64, Decimal128, Decimal256, Duration, Time32, Time64,
+            Timestamp,
+        };
+        use arrow::datatypes::TimeUnit::{Microsecond, Millisecond, Nanosecond, Second};
+
+        let input = |name, ty| {
+            let schema = Schema::new(vec![
+                Field::new("ts", DataType::Int64, false),
+                Field::new("v", ty, true),
+            ]);
+            table_scan(Some(name), &schema, None)?.build().map(Arc::new)
+        };
+        let bound = |left, right| {
+            AsOfJoin::try_new(
+                input("l", left)?,
+                input("r", right)?,
+                vec![],
+                AsOfMatch::new(col("l.ts"), Operator::GtEq, col("r.ts")),
+                JoinConstraint::On,
+            )?
+            .with_bound(Some(AsOfMatch::new(
+                col("l.v"),
+                Operator::Lt,
+                col("r.v"),
+            )))
+        };
+        let utc = Timestamp(Nanosecond, Some("UTC".into()));
+        for ty in [
+            utc.clone(),
+            Time32(Second),
+            Time64(Microsecond),
+            Duration(Millisecond),
+            Decimal32(9, 2),
+            Decimal64(18, -1),
+            Decimal128(38, 12),
+        ] {
+            bound(ty.clone(), ty)?;
+        }
+        for (left, right) in [
+            (utc.clone(), Timestamp(Nanosecond, None)),
+            (utc, Timestamp(Microsecond, Some("UTC".into()))),
+            (Duration(Second), Duration(Millisecond)),
+            (Time32(Microsecond), Time32(Microsecond)),
+            (Time64(Second), Time64(Second)),
+            (Decimal32(9, 2), Decimal64(9, 2)),
+            (Decimal128(15, 2), Decimal128(16, 2)),
+            (Decimal128(15, 2), Decimal128(15, 3)),
+            (Decimal128(39, 2), Decimal128(39, 2)),
+            (Decimal256(38, 2), Decimal256(38, 2)),
+        ] {
+            assert!(
+                bound(left.clone(), right.clone()).is_err(),
+                "{left}, {right}"
+            );
+        }
         Ok(())
     }
 

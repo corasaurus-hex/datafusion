@@ -66,11 +66,15 @@ use std::task::{Context, Poll};
 
 use arrow::array::{
     Array, ArrayRef, AsArray, DynComparator, RecordBatch, RecordBatchOptions,
-    downcast_integer, make_comparator, new_null_array,
+    downcast_integer, downcast_temporal, make_comparator, new_null_array,
 };
 use arrow::buffer::NullBuffer;
 use arrow::compute::{SortOptions, interleave};
-use arrow::datatypes::{DataType, Date32Type, Date64Type, Schema, SchemaRef};
+use arrow::datatypes::{
+    DataType, Decimal32Type, Decimal64Type, Decimal128Type, DurationMicrosecondType,
+    DurationMillisecondType, DurationNanosecondType, DurationSecondType, Schema,
+    SchemaRef, TimeUnit,
+};
 use datafusion_common::float_semantics;
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::TreeNodeRecursion;
@@ -81,7 +85,7 @@ use datafusion_common::{
 };
 use datafusion_execution::TaskContext;
 use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
-use datafusion_expr::Operator;
+use datafusion_expr::{AsOfJoin, Operator};
 use datafusion_physical_expr::PhysicalSortExpr;
 use datafusion_physical_expr::expressions::Column as PhysicalColumn;
 use datafusion_physical_expr::projection::{ProjectionMapping, ProjectionRef};
@@ -246,8 +250,8 @@ impl AsOfJoinExec {
     }
 
     /// Restricts eligible rows with `left.limit op right.value` without changing
-    /// the required sort order. Both operands must be columns of the same integer
-    /// type (signed or unsigned), Date32 or Date64. A NULL operand never matches.
+    /// the required sort order. Both columns must satisfy
+    /// [`AsOfJoin::supports_bound`]. A NULL operand never matches.
     ///
     /// # Public Only for Internal Use:
     ///
@@ -267,12 +271,9 @@ impl AsOfJoinExec {
             validate_expr_side(&expr.right, &right, "right bound")?;
             let left_type = expr.left.data_type(&left)?;
             let right_type = expr.right.data_type(&right)?;
-            if left_type != right_type
-                || !(left_type.is_integer()
-                    || matches!(left_type, DataType::Date32 | DataType::Date64))
-            {
+            if !AsOfJoin::supports_bound(&left_type, &right_type) {
                 return plan_err!(
-                    "AsOfJoinExec bound requires matching integer or date types, found {left_type} and {right_type}"
+                    "AsOfJoinExec bound requires identical supported column types, found {left_type} and {right_type}"
                 );
             }
         }
@@ -1163,9 +1164,17 @@ impl InputCursor {
         }
         Some(downcast_integer! {
             array.data_type() => (value),
-            DataType::Date32 => value!(Date32Type),
-            DataType::Date64 => value!(Date64Type),
-            _ => unreachable!("with_bound requires integer or date columns"),
+            DataType::Duration(TimeUnit::Second) => value!(DurationSecondType),
+            DataType::Duration(TimeUnit::Millisecond) => value!(DurationMillisecondType),
+            DataType::Duration(TimeUnit::Microsecond) => value!(DurationMicrosecondType),
+            DataType::Duration(TimeUnit::Nanosecond) => value!(DurationNanosecondType),
+            DataType::Decimal32(_, _) => value!(Decimal32Type),
+            DataType::Decimal64(_, _) => value!(Decimal64Type),
+            DataType::Decimal128(_, _) => value!(Decimal128Type),
+            ty => downcast_temporal! {
+                ty => (value),
+                _ => unreachable!("with_bound validated {ty}"),
+            },
         })
     }
 

@@ -166,6 +166,63 @@ fn asof_bound_cannot_be_silently_dropped() -> Result<()> {
 }
 
 #[test]
+fn asof_reader_checks_bound_metadata_against_both_children() -> Result<()> {
+    use arrow::datatypes::TimeUnit::Microsecond;
+    use datafusion_proto::bytes::{physical_plan_from_bytes, physical_plan_to_bytes};
+
+    let child = |ty| {
+        Arc::new(EmptyExec::new(Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Int64, false),
+            Field::new("v", ty, true),
+        ]))))
+    };
+    let comparison = |name, index| {
+        let column = || Arc::new(Column::new(name, index));
+        AsOfMatchExpr::new(column(), Operator::Gt, column())
+    };
+    let join = AsOfJoinExec::try_new(
+        child(DataType::Int64),
+        child(DataType::Int64),
+        vec![],
+        comparison("ts", 0),
+        None,
+    )?
+    .with_bound(Some(comparison("v", 1)))?;
+    let bytes = physical_plan_to_bytes(Arc::new(join))?;
+    let plan = protobuf::PhysicalPlanNode::decode(bytes).unwrap();
+    let ctx = SessionContext::new();
+    let read = |left, right| {
+        let mut plan = plan.clone();
+        let Some(PhysicalPlanType::AsOfJoinWithBound(node)) =
+            &mut plan.physical_plan_type
+        else {
+            unreachable!()
+        };
+        let join = node.join.as_mut().unwrap();
+        let encode = |ty| {
+            protobuf::PhysicalPlanNode::decode(physical_plan_to_bytes(child(ty)).unwrap())
+                .unwrap()
+        };
+        join.left = Some(Box::new(encode(left)));
+        join.right = Some(Box::new(encode(right)));
+        physical_plan_from_bytes(&plan.encode_to_vec(), &ctx.task_ctx())
+    };
+    let utc = DataType::Timestamp(Microsecond, Some("UTC".into()));
+    read(utc.clone(), utc.clone())?;
+    assert!(
+        read(
+            utc,
+            DataType::Timestamp(Microsecond, Some("Europe/Paris".into()))
+        )
+        .is_err()
+    );
+    let price = DataType::Decimal128(22, 4);
+    read(price.clone(), price.clone())?;
+    assert!(read(price, DataType::Decimal128(22, 3)).is_err());
+    Ok(())
+}
+
+#[test]
 fn roundtrip_nested_loop_join() -> Result<()> {
     let field_a = Field::new("col", DataType::Int64, false);
     let schema_left = Schema::new(vec![field_a.clone()]);

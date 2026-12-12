@@ -4285,40 +4285,48 @@ async fn roundtrip_optimized_lateral_asof() -> Result<()> {
     let mut config = SessionConfig::new();
     config.options_mut().optimizer.enable_top_down_decorrelation = true;
     let ctx = SessionContext::new_with_config(config);
-    let plan = ctx
-        .sql(
+    for ty in ["BIGINT", "TIMESTAMP(0)", "DECIMAL(30, 3)"] {
+        let sql = format!(
             "SELECT l.id, r.ts
-        FROM (VALUES (1, 10, 2), (2, 10, 4)) l(id, ts, upper_v)
-        ASOF JOIN LATERAL (
-            SELECT i.ts FROM (VALUES (7, 1), (9, 3)) i(ts, v)
-            WHERE i.v < l.upper_v
-        ) r MATCH_CONDITION (l.ts >= r.ts)",
-        )
-        .await?
-        .into_optimized_plan()?;
-    let bytes = logical_plan_to_bytes(&plan)?;
-    let decoded = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
-    assert_eq!(plan, decoded);
-    #[cfg(feature = "json")]
-    {
-        use datafusion_proto::bytes::{logical_plan_from_json, logical_plan_to_json};
-        let json = logical_plan_to_json(&plan)?;
-        assert_eq!(decoded, logical_plan_from_json(&json, &ctx.task_ctx())?);
+             FROM (VALUES (1, 10, CAST(2 AS {ty})), (2, 10, CAST(4 AS {ty}))) l(id, ts, upper_v)
+             ASOF JOIN LATERAL (
+                 SELECT i.ts FROM (VALUES (7, CAST(1 AS {ty})), (9, CAST(3 AS {ty}))) i(ts, v)
+                 WHERE i.v < l.upper_v
+             ) r MATCH_CONDITION (l.ts >= r.ts)"
+        );
+        let plan = ctx.sql(&sql).await?.into_optimized_plan()?;
+        assert!(plan.display_indent().to_string().contains("bound=["));
+        let bytes = logical_plan_to_bytes(&plan)?;
+        let decoded = logical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+        assert_eq!(plan, decoded);
+        #[cfg(feature = "json")]
+        {
+            use datafusion_proto::bytes::{logical_plan_from_json, logical_plan_to_json};
+            let json = logical_plan_to_json(&plan)?;
+            assert_eq!(decoded, logical_plan_from_json(&json, &ctx.task_ctx())?);
+        }
+        let physical = ctx.state().create_physical_plan(&decoded).await?;
+        #[cfg(feature = "json")]
+        let physical = {
+            use datafusion_proto::bytes::{
+                physical_plan_from_json, physical_plan_to_json,
+            };
+            physical_plan_from_json(&physical_plan_to_json(physical)?, &ctx.task_ctx())?
+        };
+        let bytes = physical_plan_to_bytes(physical)?;
+        let restored = physical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
+        datafusion::assert_batches_sorted_eq!(
+            [
+                "+----+----+",
+                "| id | ts |",
+                "+----+----+",
+                "| 1  | 7  |",
+                "| 2  | 9  |",
+                "+----+----+",
+            ],
+            &collect(restored, ctx.task_ctx()).await?
+        );
     }
-    let physical = ctx.state().create_physical_plan(&decoded).await?;
-    let bytes = physical_plan_to_bytes(physical)?;
-    let restored = physical_plan_from_bytes(&bytes, &ctx.task_ctx())?;
-    datafusion::assert_batches_sorted_eq!(
-        [
-            "+----+----+",
-            "| id | ts |",
-            "+----+----+",
-            "| 1  | 7  |",
-            "| 2  | 9  |",
-            "+----+----+",
-        ],
-        &collect(restored, ctx.task_ctx()).await?
-    );
     Ok(())
 }
 
