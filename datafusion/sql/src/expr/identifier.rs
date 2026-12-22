@@ -5,12 +5,13 @@
 use arrow::datatypes::FieldRef;
 use datafusion_common::datatype::DataTypeExt;
 use datafusion_common::{
-    Column, DFSchema, Result, Span, TableReference, assert_or_internal_err,
-    exec_datafusion_err, internal_err, not_impl_err, plan_datafusion_err, plan_err,
+    Column, DFSchema, DataFusionError, Result, SchemaError, Span, TableReference,
+    assert_or_internal_err, exec_datafusion_err, internal_err, not_impl_err,
+    plan_datafusion_err, plan_err,
 };
 use datafusion_expr::expr::LambdaVariable;
 use datafusion_expr::planner::PlannerResult;
-use datafusion_expr::{Case, Expr};
+use datafusion_expr::{Case, Expr, ExprSchemable};
 use sqlparser::ast::{CaseWhen, Expr as SQLExpr, Ident};
 use std::sync::Arc;
 
@@ -60,41 +61,32 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 return Ok(Expr::LambdaVariable(lambda_var));
             }
 
-            // Check for qualified field with unqualified name
-            if let Ok((qualifier, _)) =
-                schema.qualified_field_with_unqualified_name(normalize_ident.as_str())
-            {
-                let mut column = Column::new(
-                    qualifier.filter(|q| q.table() != UNNAMED_TABLE).cloned(),
-                    normalize_ident,
-                );
-                if self.options.collect_spans
-                    && let Some(span) = Span::try_from_sqlparser_span(id_span)
-                {
-                    column.spans_mut().add_span(span);
-                }
-                return Ok(Expr::Column(column));
-            }
-
-            // Check the outer query schema
-            for outer in planner_context.outer_schemas_iter() {
-                if let Ok((qualifier, field)) =
-                    outer.qualified_field_with_unqualified_name(normalize_ident.as_str())
-                {
-                    // Found an exact match on a qualified name in the outer plan schema, so this is an outer reference column
-                    return Ok(Expr::OuterReferenceColumn(
-                        Arc::clone(field),
-                        Column::from((qualifier, field)),
-                    ));
-                }
-            }
-
-            // Default case
             let mut column = Column::new_unqualified(normalize_ident);
             if self.options.collect_spans
                 && let Some(span) = Span::try_from_sqlparser_span(id_span)
             {
                 column.spans_mut().add_span(span);
+            }
+
+            // Several local matches also hide outer columns. Leave the name
+            // unqualified so that the caller can apply its USING keys or
+            // report the ambiguity.
+            if let Ok((qualifier, _)) =
+                schema.qualified_field_with_unqualified_name(&column.name)
+            {
+                column.relation =
+                    qualifier.filter(|q| q.table() != UNNAMED_TABLE).cloned();
+            } else if !schema.has_column_with_unqualified_name(&column.name)
+                && let Some(outer) = planner_context
+                    .outer_schemas_iter()
+                    .find(|outer| outer.has_column_with_unqualified_name(&column.name))
+            {
+                let (qualifier, field) =
+                    outer.qualified_field_with_unqualified_name(&column.name)?;
+                return Ok(Expr::OuterReferenceColumn(
+                    Arc::clone(field),
+                    Column::from((qualifier, field)),
+                ));
             }
             Ok(Expr::Column(column))
         }
@@ -136,26 +128,11 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 .map(|id| self.ident_normalizer.normalize(id))
                 .collect::<Vec<_>>();
 
-            let search_result = search_dfschema(&ids, schema);
-            match search_result {
+            let CompoundMatch { found, mistyped } = self.search_dfschema(&ids, schema)?;
+            match found {
                 // Found matching field with spare identifier(s) for nested field(s) in structure
-                Some((field, qualifier, nested_names)) if !nested_names.is_empty() => {
-                    // Found matching field with spare identifier(s) for nested field(s) in structure
-                    for planner in self.context_provider.get_expr_planners() {
-                        if let Ok(planner_result) = planner.plan_compound_identifier(
-                            field,
-                            qualifier,
-                            nested_names,
-                        ) {
-                            match planner_result {
-                                PlannerResult::Planned(expr) => {
-                                    return Ok(expr);
-                                }
-                                PlannerResult::Original(_args) => {}
-                            }
-                        }
-                    }
-                    plan_err!("could not parse compound identifier from {ids:?}")
+                Some(field) if !field.2.is_empty() => {
+                    self.plan_nested_identifier(&ids, field)
                 }
                 // Found matching field with no spare identifier(s)
                 Some((field, qualifier, _nested_names)) => {
@@ -171,12 +148,23 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                     // Return default where use all identifiers to not have a nested field
                     // this len check is because at 5 or more identifiers will have to have a nested field
                     if ids.len() >= 5 {
+                        if let Some(field) = mistyped {
+                            return self.plan_nested_identifier(&ids, field);
+                        }
                         not_impl_err!("compound identifier: {ids:?}")
                     } else {
-                        // Check the outer_query_schema and try to find a match
+                        let (relation, column_name) = form_identifier(&ids)?;
+                        let mut scope = schema;
                         for outer in planner_context.outer_schemas_iter() {
-                            let search_result = search_dfschema(&ids, outer);
-                            let result = match search_result {
+                            // A local relation can hide an outer namesake
+                            // even when the requested column is missing.
+                            if let Some(relation) = &relation
+                                && has_qualifier(scope, relation)
+                            {
+                                break;
+                            }
+                            scope = outer;
+                            let result = match self.search_dfschema(&ids, outer)?.found {
                                 // Found matching field with spare identifier(s) for nested field(s) in structure
                                 Some((field, qualifier, nested_names))
                                     if !nested_names.is_empty() =>
@@ -201,9 +189,10 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                             };
                             return result;
                         }
-                        // Safe unwrap as column name can never be empty or exceed the bounds
-                        let (relation, column_name) =
-                            form_identifier(&ids[0..ids.len()]).unwrap();
+                        // The type error says more than a missing column would.
+                        if let Some(field) = mistyped {
+                            return self.plan_nested_identifier(&ids, field);
+                        }
                         let mut column = Column::new(relation, column_name);
                         if self.options.collect_spans
                             && let Some(span) = ids_span
@@ -215,6 +204,70 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
                 }
             }
         }
+    }
+
+    /// Finds what `ids` names in one query. The same text can name a column of
+    /// a table or a field nested in a column. The nested reading counts only if
+    /// the column's type can supply the field. Otherwise an unrelated column
+    /// would hide an enclosing table that shares its name.
+    fn search_dfschema<'ids, 'schema>(
+        &self,
+        ids: &'ids [String],
+        schema: &'schema DFSchema,
+    ) -> Result<CompoundMatch<'ids, 'schema>> {
+        let mut mistyped = None;
+        for (qualifier, column, nested_names) in generate_schema_search_terms(ids) {
+            let has_field = |(qualifier, field)| {
+                nested_names.is_empty()
+                    || self
+                        .plan_nested_identifier(ids, (field, qualifier, nested_names))
+                        .and_then(|expr| expr.get_type(schema))
+                        .is_ok()
+            };
+            match schema.qualified_field_with_name(qualifier.as_ref(), column) {
+                Ok((qualifier, field)) => {
+                    let candidate = (field, qualifier, nested_names);
+                    if has_field((qualifier, field)) {
+                        return Ok(CompoundMatch {
+                            found: Some(candidate),
+                            mistyped: None,
+                        });
+                    }
+                    mistyped.get_or_insert(candidate);
+                }
+                Err(DataFusionError::SchemaError(err, _))
+                    if matches!(*err, SchemaError::FieldNotFound { .. }) => {}
+                // Types never choose between columns that share a name.
+                Err(err) => {
+                    if schema
+                        .qualified_fields_with_unqualified_name(column)
+                        .into_iter()
+                        .any(has_field)
+                    {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        Ok(CompoundMatch {
+            found: None,
+            mistyped,
+        })
+    }
+
+    fn plan_nested_identifier(
+        &self,
+        ids: &[String],
+        (field, qualifier, nested_names): FieldMatch,
+    ) -> Result<Expr> {
+        for planner in self.context_provider.get_expr_planners() {
+            if let Ok(PlannerResult::Planned(expr)) =
+                planner.plan_compound_identifier(field, qualifier, nested_names)
+            {
+                return Ok(expr);
+            }
+        }
+        plan_err!("could not parse compound identifier from {ids:?}")
     }
 
     pub(super) fn sql_case_identifier_to_expr(
@@ -265,6 +318,16 @@ impl<S: ContextProvider> SqlToRel<'_, S> {
     }
 }
 
+// A bare alias such as "person" cannot establish that "public.person"
+// is in this scope. TableReference::resolved_eq accepts either direction.
+fn has_qualifier(schema: &DFSchema, name: &TableReference) -> bool {
+    schema.iter().filter_map(|(q, _)| q).any(|q| {
+        q.table() == name.table()
+            && name.schema().is_none_or(|s| q.schema() == Some(s))
+            && name.catalog().is_none_or(|c| q.catalog() == Some(c))
+    })
+}
+
 // (relation, column name)
 fn form_identifier(idents: &[String]) -> Result<(Option<TableReference>, &String)> {
     match idents.len() {
@@ -294,20 +357,16 @@ fn form_identifier(idents: &[String]) -> Result<(Option<TableReference>, &String
     }
 }
 
-fn search_dfschema<'ids, 'schema>(
-    ids: &'ids [String],
-    schema: &'schema DFSchema,
-) -> Option<(
+type FieldMatch<'ids, 'schema> = (
     &'schema FieldRef,
     Option<&'schema TableReference>,
     &'ids [String],
-)> {
-    generate_schema_search_terms(ids).find_map(|(qualifier, column, nested_names)| {
-        let qualifier_and_field = schema
-            .qualified_field_with_name(qualifier.as_ref(), column)
-            .ok();
-        qualifier_and_field.map(|(qualifier, field)| (field, qualifier, nested_names))
-    })
+);
+
+struct CompoundMatch<'ids, 'schema> {
+    found: Option<FieldMatch<'ids, 'schema>>,
+    /// First column that matches by name but has no such nested field.
+    mistyped: Option<FieldMatch<'ids, 'schema>>,
 }
 
 // Possibilities we search with, in order from top to bottom for each len:

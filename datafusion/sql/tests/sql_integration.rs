@@ -4489,6 +4489,126 @@ fn exists_subquery() {
     );
 }
 
+#[rstest]
+#[case::local("k = o.k")]
+#[case::intermediate("EXISTS (SELECT 1 WHERE k = o.k)")]
+fn identifier_local_ambiguity(#[case] predicate: &str) {
+    let sql = format!(
+        "SELECT EXISTS (
+            SELECT 1 FROM (VALUES (1)) l(k) FULL JOIN (VALUES (2)) r(k) ON l.k = r.k
+            WHERE {predicate}
+        ) FROM (VALUES (1), (2), (3)) o(k)"
+    );
+    let err = logical_plan(&sql).expect_err("k is ambiguous between l and r");
+    assert_eq!(
+        err.strip_backtrace(),
+        "Schema error: Ambiguous reference to unqualified field k"
+    );
+}
+
+#[rstest]
+#[case::both_have_field("unnest_table l, unnest_table r")]
+#[case::one_has_field("unnest_table l, (VALUES (1)) r(struct_col)")]
+fn identifier_local_ambiguity_nested_field(#[case] from: &str) {
+    let sql = format!(
+        "SELECT EXISTS (SELECT 1 FROM {from} WHERE struct_col.field1 = 1)
+         FROM (VALUES (1)) struct_col(field1)"
+    );
+    let err = logical_plan(&sql).expect_err("struct_col is ambiguous between l and r");
+    assert_eq!(
+        err.strip_backtrace(),
+        "Schema error: Ambiguous reference to unqualified field struct_col"
+    );
+}
+
+#[rstest]
+#[case::one_column("SELECT 1 FROM (VALUES (1)) l(o) WHERE o.k = 1")]
+#[case::two_columns("SELECT 1 FROM (VALUES (1)) l(o), (VALUES (2)) r(o) WHERE o.k = 1")]
+#[case::using(
+    "SELECT 1 FROM (VALUES (1)) l(o) JOIN (VALUES (1)) r(o) USING (o) WHERE o.k = 1"
+)]
+#[case::struct_without_field(
+    "SELECT 1 FROM (SELECT struct_col AS o FROM unnest_table) l,
+                   (SELECT struct_col AS o FROM unnest_table) r WHERE o.k = 1"
+)]
+#[case::intermediate_one_column(
+    "SELECT 1 FROM (VALUES (1)) l(o) WHERE EXISTS (SELECT 1 WHERE o.k = 1)"
+)]
+#[case::intermediate_two_columns(
+    "SELECT 1 FROM (VALUES (1)) l(o), (VALUES (2)) r(o)
+     WHERE EXISTS (SELECT 1 WHERE o.k = 1)"
+)]
+fn identifier_outer_table_named_like_local_column(#[case] subquery: &str) {
+    let sql = format!("SELECT EXISTS ({subquery}) FROM (VALUES (1)) o(k)");
+    let plan = logical_plan(&sql).unwrap();
+    assert_contains!(
+        plan.display_indent().to_string(),
+        "Filter: outer_ref(o.k) = Int64(1)"
+    );
+}
+
+#[rstest]
+#[case::one_column(
+    "SELECT o.k FROM (VALUES (1)) l(o)",
+    "Cannot access field at argument 1: type Int64 is not Struct, Map, or Null"
+)]
+#[case::two_columns(
+    "SELECT o.k FROM (VALUES (1)) l(o), (VALUES (2)) r(o)",
+    "No field named o.k"
+)]
+fn identifier_nested_field_missing_everywhere(#[case] sql: &str, #[case] expected: &str) {
+    let err = logical_plan(sql).expect_err("nothing in scope supplies o.k");
+    assert_contains!(err.strip_backtrace(), expected);
+}
+
+#[rstest]
+#[case::local("SELECT 1 FROM (VALUES (1)) o(v) WHERE o.k = 1")]
+#[case::intermediate(
+    "SELECT 1 FROM (VALUES (1)) o(v) WHERE EXISTS (SELECT 1 WHERE o.k = 1)"
+)]
+fn identifier_local_table_hides_outer_table(#[case] subquery: &str) {
+    let sql = format!("SELECT EXISTS ({subquery}) FROM (VALUES (2)) o(k)");
+    let err = logical_plan(&sql).expect_err("the nearer o has no column k");
+    assert_contains!(err.strip_backtrace(), "No field named o.k");
+}
+
+#[rstest]
+#[case::table_shares_last_part(
+    "SELECT EXISTS (SELECT 1 FROM (VALUES (1)) person(v)
+                    WHERE public.person.id = 1) FROM public.person"
+)]
+#[case::table_shares_schema_name(
+    "SELECT EXISTS (SELECT 1 FROM (VALUES (1)) public(person)
+                    WHERE public.person.id = 1) FROM public.person"
+)]
+fn identifier_schema_qualified_outer_table(#[case] sql: &str) {
+    let plan = logical_plan(sql).unwrap();
+    assert_contains!(
+        plan.display_indent().to_string(),
+        "Filter: outer_ref(public.person.id) = Int64(1)"
+    );
+}
+
+#[test]
+fn identifier_projected_using_key_is_local() {
+    let sql = "SELECT (SELECT id FROM person l JOIN person r USING (id)) FROM person o";
+    let plan = logical_plan(sql).unwrap();
+    assert_contains!(plan.display_indent().to_string(), "Projection: l.id");
+}
+
+#[test]
+fn identifier_sibling_scopes() {
+    let sql = "SELECT
+        EXISTS (SELECT 1 FROM person p WHERE p.id = id) AS local_match,
+        EXISTS (SELECT 1 FROM j1 p WHERE EXISTS (
+            SELECT 1 FROM j2 WHERE j2_id = id
+        )) AS outer_match
+        FROM person o";
+    let plan = logical_plan(sql).unwrap().display_indent().to_string();
+    assert_contains!(&plan, "Filter: p.id = p.id");
+    assert_contains!(&plan, "Filter: j2.j2_id = outer_ref(o.id)");
+}
+
 #[test]
 fn exists_subquery_schema_outer_schema_overlap() {
     // both the outer query and the schema select from unaliased "person"

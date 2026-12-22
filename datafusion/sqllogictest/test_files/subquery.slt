@@ -5035,6 +5035,51 @@ DROP TABLE c26234;
 statement ok
 DROP TABLE t26234;
 
+# Several inner columns share a bare name with a column of the outer table.
+# The name must not skip them and bind to the outer column.
+query error DataFusion error: Schema error: Ambiguous reference to unqualified field k
+SELECT o.k, EXISTS (
+    SELECT 1 FROM (VALUES (1)) l(k) FULL JOIN (VALUES (2)) r(k) ON l.k = r.k
+    WHERE k = o.k
+) FROM (VALUES (1), (2), (3)) o(k);
+
+query IBB
+SELECT o.k,
+    EXISTS (SELECT 1 FROM (VALUES (1)) l(k) FULL JOIN (VALUES (2)) r(k) ON l.k = r.k
+            WHERE l.k = o.k) AS left_hit,
+    EXISTS (SELECT 1 FROM (VALUES (1)) l(k) FULL JOIN (VALUES (2)) r(k) ON l.k = r.k
+            WHERE r.k = o.k) AS right_hit
+FROM (VALUES (1), (2), (3)) o(k) ORDER BY o.k;
+----
+1 true false
+2 false true
+3 false false
+
+# Inner columns named `o` have no field `k`, so `o.k` still names the outer table
+query IBBB
+SELECT o.k,
+    EXISTS (SELECT 1 FROM (VALUES (1)) l(o) WHERE o.k = 1) AS one,
+    EXISTS (SELECT 1 FROM (VALUES (1)) l(o) CROSS JOIN (VALUES (2)) r(o) WHERE o.k = 1) AS two,
+    o.k IN (SELECT l.o FROM (VALUES (1)) l(o) JOIN (VALUES (1)) r(o) USING (o)
+            WHERE "o"."k" = 1) AS merged
+FROM (VALUES (1), (2)) o(k) ORDER BY o.k;
+----
+1 true true true
+2 false false false
+
+# An inner struct column that has the field comes before the outer table
+query IB
+SELECT o.k, EXISTS (SELECT 1 FROM (SELECT {k: 2} AS o) l WHERE o.k = 2)
+FROM (VALUES (1), (2)) o(k) ORDER BY o.k;
+----
+1 true
+2 true
+
+query error DataFusion error: Schema error: Ambiguous reference to unqualified field o
+SELECT EXISTS (
+    SELECT 1 FROM (SELECT {k: 2} AS o) l CROSS JOIN (SELECT {k: 3} AS o) r WHERE o.k = 2
+) FROM (VALUES (1)) o(k);
+
 
 
 # Two equal `SubqueryAlias` nodes in one subquery share an entry in the
