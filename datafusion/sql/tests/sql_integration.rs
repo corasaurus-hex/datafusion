@@ -5988,6 +5988,51 @@ Projection: j1_outer.j1_id, j1_outer.j1_string, j2.j1_id, j2.j1_string, j2.j2_id
     );
 }
 
+// Shows that `Subquery::outer_ref_columns` can be non-empty for an uncorrelated
+// subquery. This test fails at the final assertion.
+#[test]
+fn uncorrelated_exists_containing_lateral_has_no_outer_refs() {
+    // The `LATERAL` refers to `j2`, but `j2` is defined inside this subquery too.
+    // Nothing here refers to a relation outside the subquery.
+    let subquery = "SELECT 1 FROM j2 CROSS JOIN LATERAL (
+        SELECT j3_id FROM j3 WHERE j3_id = j2_id
+    ) AS l";
+
+    // PASSES: the subquery plans on its own, with no enclosing query, so it is
+    // uncorrelated.
+    logical_plan(subquery).unwrap();
+
+    // PASSES: put the same subquery in an `EXISTS` and find that expression in the
+    // plan. The outer query only has `j1`, which the subquery never mentions.
+    let sql = format!("SELECT * FROM j1 WHERE EXISTS ({subquery})");
+    let LogicalPlan::Projection(projection) = logical_plan(&sql).unwrap() else {
+        panic!("expected Projection")
+    };
+    let LogicalPlan::Filter(filter) = projection.input.as_ref() else {
+        panic!("expected Filter")
+    };
+    let Expr::Exists(exists) = &filter.predicate else {
+        panic!("expected EXISTS")
+    };
+
+    let outer_refs: Vec<String> = exists
+        .subquery
+        .outer_ref_columns
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+
+    // FAILS: `outer_ref_columns` contains `outer_ref(j2.j2_id)`, which is the
+    // `LATERAL` referring to `j2` inside the subquery, not a reference to the outer
+    // query. `all_out_ref_exprs` picks it up because it follows `inputs()`, which
+    // includes the `LATERAL` subquery.
+    assert!(
+        !outer_refs.contains(&"outer_ref(j2.j2_id)".to_string()),
+        "`j2` is defined inside the EXISTS subquery, but the subquery's \
+         outer_ref_columns lists it as an outer reference: {outer_refs:?}"
+    );
+}
+
 #[test]
 fn test_correlated_recursive_scalar_subquery_with_level_3_scalar_subquery_referencing_level1_relation()
  {
